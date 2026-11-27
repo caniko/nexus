@@ -1,4 +1,8 @@
-use super::{App, Error, Result, render};
+use super::{
+    App, Error, Result,
+    public::{ReviewSummary, subject_label},
+    render,
+};
 use crate::{
     auth::Browser,
     db::{Action, Entry, PublicationApproval, Token},
@@ -74,7 +78,15 @@ struct Logout<'a> {
 pub async fn logout_page(State(app): State<App>, headers: HeaderMap) -> Result<Html<String>> {
     let browser = session(&app, &headers).await?;
     render(Logout {
-        page: app.page("admin"),
+        page: app
+            .page(
+                "logout",
+                "/auth/logout",
+                "Sign out",
+                "Sign out of this browser session.",
+            )
+            .with_session(Some(&browser))
+            .private(true),
         csrf: browser.session.csrf,
     })
 }
@@ -111,6 +123,8 @@ struct Dashboard<'a> {
 
 struct ReviewRow {
     entry: Entry,
+    summary: ReviewSummary,
+    label: &'static str,
     metadata_sha: String,
     disclosure: bool,
 }
@@ -216,7 +230,7 @@ async fn dashboard(
     let reviews = reviews
         .into_iter()
         .map(|entry| -> Result<_> {
-            let disclosure = app.track(&entry.track_id)?.disclosure;
+            let track = app.track(&entry.track_id)?;
             let metadata_sha = entry
                 .dandiset_id
                 .as_ref()
@@ -225,14 +239,24 @@ async fn dashboard(
                 .map(|(sha, _)| sha.clone())
                 .unwrap_or_default();
             Ok(ReviewRow {
+                summary: ReviewSummary::new(track, &entry),
+                label: subject_label(track),
                 entry,
                 metadata_sha,
-                disclosure,
+                disclosure: track.disclosure,
             })
         })
         .collect::<Result<_>>()?;
     render(Dashboard {
-        page: app.page("admin"),
+        page: app
+            .page(
+                "admin",
+                &selected.map_or_else(|| "/admin".into(), |track| format!("/admin/{}", track.id)),
+                "Reviewer console",
+                "Review queued records and manage publication.",
+            )
+            .with_session(Some(&browser))
+            .private(true),
         csrf: browser.session.csrf,
         admin: browser.admin,
         principal_id: browser.principal.id,
@@ -464,7 +488,15 @@ pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Result<Html<S
     let browser = reviewer(&app, &headers).await?;
     let list = app.store.tokens(&browser.principal.id).await?;
     render(Tokens {
-        page: app.page("admin"),
+        page: app
+            .page(
+                "admin",
+                "/admin/tokens",
+                "Workload tokens",
+                "Manage upload tokens.",
+            )
+            .with_session(Some(&browser))
+            .private(true),
         csrf: browser.session.csrf,
         tokens: list.into_iter().map(Into::into).collect(),
     })
@@ -529,7 +561,15 @@ pub async fn mint(
         .mint(browser.credential(), tracks, subjects, expires)
         .await?;
     render(Secret {
-        page: app.page("admin"),
+        page: app
+            .page(
+                "admin",
+                "/admin/tokens",
+                "New workload token",
+                "Copy a newly issued upload token.",
+            )
+            .with_session(Some(&browser))
+            .private(true),
         token,
     })
 }

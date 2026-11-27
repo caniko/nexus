@@ -1,12 +1,15 @@
 {% extends "base.html" %}
-{% block title %}Reviewer console · {{ page.site.title }}{% endblock %}
 {% block content %}
 <h1>Reviewer console</h1>
 <p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a></p>
 <ul>{% for track in tracks %}<li><a href="/admin/{{ track.id }}">{{ track.title }}</a></li>{% endfor %}</ul>
 <h2>Reviews</h2>
+<p>Publishing makes a review public. It does not verify its findings.</p>
 <ul>{% for row in reviews %}{% let entry = row.entry %}
-<li><a href="/{{ entry.track_id }}/reviews/{{ entry.id }}">{{ entry.id }}</a> · {{ entry.state }}{% if entry.published_at.is_some() %} · Published{% endif %}
+{% let summary = row.summary %}
+<li>{% if let Some(id) = entry.dandiset_id %}{{ row.label }} {{ id }}: {% endif %}<a href="/{{ entry.track_id }}/reviews/{{ entry.id }}">{{ summary.label }}</a> · {{ entry.state }}
+  {% include "review-summary.html" %}
+  <details><summary>Review SHA-256</summary><code class="hash">{{ entry.id }}</code></details>
   <form method="post" action="/admin/{{ entry.track_id }}/reviews/{{ entry.id }}/state">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     {% if entry.published_at.is_some() %}
@@ -16,7 +19,7 @@
     {% if entry.state == "accepted" %}
       <input type="hidden" name="dandiset_meta_sha256" value="{{ row.metadata_sha }}">
       {% if !row.metadata_sha.is_empty() %}
-      <p>Review <a href="#metadata-{{ entry.track_id }}-{{ row.metadata_sha }}">metadata revision {{ row.metadata_sha }}</a> before publishing.</p>
+      <p>Check the <a href="#metadata-{{ entry.track_id }}-{{ row.metadata_sha }}">metadata revision</a> before publishing.</p>
       {% endif %}
       {% if admin && row.disclosure %}
       <label><input type="checkbox" name="override_hold" value="true"> Override active disclosure hold</label>
@@ -44,7 +47,8 @@
 {% endif %}
 <h2>Audit bundles</h2>
 <ul>{% for entry in audits %}
-<li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.id }}</a>
+<li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.document["title"].as_str().unwrap_or("Audit bundle") }}</a>
+  <details><summary>Bundle SHA-256</summary><code class="hash">{{ entry.id }}</code></details>
   <form method="post" action="/admin/{{ entry.track_id }}/bundles/{{ entry.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     {% if entry.published_at.is_some() %}<button name="action" value="unpublish">Unpublish</button>

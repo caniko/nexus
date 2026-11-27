@@ -5,14 +5,14 @@ mod public;
 mod svg;
 
 use crate::{
-    auth::Auth,
+    auth::{Auth, Browser},
     db::{NexusStore, StoreError},
 };
 use askama::Template;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -186,7 +186,16 @@ impl App {
         self.auth.as_deref().ok_or(Error::NotFound)
     }
 
-    fn page<'a>(&'a self, active: &'a str) -> Page<'a> {
+    async fn browser_session(&self, headers: &HeaderMap) -> Result<Option<Browser>> {
+        match &self.auth {
+            Some(auth) if !headers.contains_key(header::AUTHORIZATION) => {
+                auth.browser(headers).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn page<'a>(&'a self, active: &'a str, path: &str, title: &str, description: &str) -> Page<'a> {
         Page {
             site: &self.config.site,
             navigation: self
@@ -197,6 +206,16 @@ impl App {
                 .collect(),
             active,
             static_mode: self.is_static(),
+            canonical_url: format!("{}{path}", feeds::origin(self)),
+            title: if title.is_empty() {
+                self.config.site.title.clone()
+            } else {
+                format!("{title} · {}", self.config.site.title)
+            },
+            description: description.to_owned(),
+            signed_in: false,
+            reviewer: false,
+            private: false,
         }
     }
 
@@ -231,6 +250,25 @@ struct Page<'a> {
     navigation: Vec<&'a TrackConfig>,
     active: &'a str,
     static_mode: bool,
+    canonical_url: String,
+    title: String,
+    description: String,
+    signed_in: bool,
+    reviewer: bool,
+    private: bool,
+}
+
+impl Page<'_> {
+    fn with_session(mut self, browser: Option<&Browser>) -> Self {
+        self.signed_in = browser.is_some();
+        self.reviewer = browser.is_some_and(Browser::reviewer);
+        self
+    }
+
+    fn private(mut self, private: bool) -> Self {
+        self.private = private;
+        self
+    }
 }
 
 const CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
@@ -312,6 +350,7 @@ fn render(view: impl Template) -> Result<Html<String>> {
 pub(crate) fn public_routes() -> Router<App> {
     Router::new()
         .route("/", get(public::home))
+        .route("/favicon.svg", get(public::favicon))
         .route("/style.css", get(public::style))
         .route("/fonts/{name}", get(public::font))
         .route("/method", get(public::method))

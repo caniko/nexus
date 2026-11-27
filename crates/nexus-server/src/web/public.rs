@@ -18,7 +18,7 @@ use nexus_core::{TrackConfig, TrackKind};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Template)]
 #[template(path = "home.html")]
@@ -41,7 +41,8 @@ struct Tracker<'a> {
     page: Page<'a>,
     track: &'a TrackConfig,
     subject_route: &'static str,
-    rows: Vec<TrackerRow>,
+    rows: Vec<TrackerRow<'a>>,
+    label: &'static str,
     score: Vec<(String, String)>,
     previous: Option<String>,
     next: Option<String>,
@@ -51,7 +52,7 @@ struct Tracker<'a> {
     plot: String,
 }
 
-struct TrackerRow {
+struct TrackerRow<'a> {
     id: String,
     review: String,
     name: String,
@@ -60,6 +61,8 @@ struct TrackerRow {
     open: String,
     units: String,
     good: String,
+    evidence: String,
+    summary: Option<&'a ReviewSummary>,
 }
 
 #[derive(Template)]
@@ -72,11 +75,13 @@ struct Dataset<'a> {
     title: String,
     metadata: Vec<(String, String)>,
     raw: String,
-    entries: Vec<Entry>,
+    entries: Vec<(&'a Entry, ReviewSummary)>,
     timeline: Vec<(String, String)>,
     citation: Citation,
     findings: Vec<Finding>,
     metadata_sha: String,
+    selected_path: String,
+    selected_label: String,
 }
 
 #[derive(Template)]
@@ -85,10 +90,12 @@ struct Detail<'a> {
     page: Page<'a>,
     track: &'a TrackConfig,
     subject_route: &'static str,
+    label: &'static str,
     title: String,
     id: String,
     dandiset_id: Option<String>,
     status: &'static str,
+    summary: Option<ReviewSummary>,
     report: String,
     artifacts: Vec<(String, String)>,
     findings: Vec<Finding>,
@@ -102,7 +109,6 @@ struct Detail<'a> {
 struct Citation {
     path: String,
     bib: String,
-    archive: Option<String>,
     doi: Option<String>,
 }
 
@@ -124,9 +130,76 @@ struct Finding {
     units: String,
     verified: bool,
     statement: String,
-    evidence: Vec<(String, String)>,
+    evidence: Vec<(String, String, String)>,
 }
 
+pub(super) struct ReviewSummary {
+    pub(super) label: String,
+    pub(super) verification: String,
+    pub(super) selection: String,
+    pub(super) tiers: String,
+    pub(super) archive: Option<String>,
+    pub(super) draft: bool,
+}
+
+impl ReviewSummary {
+    pub(super) fn new(track: &TrackConfig, entry: &Entry) -> Self {
+        let doc = &entry.document;
+        let version = display(&doc["dandiset"]["version"]);
+        let created = doc["created_at"].as_str().unwrap_or("Date unavailable");
+        let date = created.split_once('T').map_or(created, |(date, _)| date);
+        let status = if entry.published_at.is_some() {
+            "Published"
+        } else {
+            "Private"
+        };
+        let findings = items(&doc["findings"]);
+        let verified = findings
+            .iter()
+            .filter(|f| f["human_verified"] == true)
+            .count();
+        let verification = if findings.is_empty() {
+            "No findings to verify".into()
+        } else {
+            format!("{verified} of {} findings human-verified", findings.len())
+        };
+        let selection = match (
+            doc["asset_selection"]["policy"].as_str(),
+            doc["asset_selection"]["scope"].as_str(),
+        ) {
+            (Some("all"), Some("nwb")) => "All NWB assets",
+            (Some("sample"), Some("nwb")) => "Sample of NWB assets",
+            (Some("all"), _) => "All assets in the archive",
+            (Some("sample"), _) => "Sample of assets in the archive",
+            _ => "Not recorded",
+        };
+        let tiers = items(&doc["assets"])
+            .iter()
+            .map(|asset| asset["evidence_level"].as_str().unwrap_or("Not recorded"))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ");
+        // DANDI IDs and versions are validated when DANDI reviews are ingested.
+        let archive = entry
+            .dandiset_id
+            .as_ref()
+            .filter(|_| track.kind == TrackKind::Dandi)
+            .map(|id| format!("https://dandiarchive.org/dandiset/{id}/{version}"));
+        Self {
+            label: format!("{version} · {date} · {status}"),
+            verification,
+            selection: selection.into(),
+            tiers: if tiers.is_empty() {
+                "Not recorded".into()
+            } else {
+                tiers
+            },
+            archive,
+            draft: version == "draft",
+        }
+    }
+}
 struct Metric {
     name: String,
     headings: Vec<String>,
@@ -184,8 +257,18 @@ pub async fn style() -> impl IntoResponse {
     )
 }
 
-pub async fn home(State(app): State<App>) -> Result<Html<String>> {
-    let page = app.page("");
+pub async fn favicon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("../../templates/favicon.svg"),
+    )
+}
+
+pub async fn home(State(app): State<App>, headers: HeaderMap) -> Result<Html<String>> {
+    let browser = app.browser_session(&headers).await?;
+    let page = app
+        .page("", "/", "", &app.config().site.tagline)
+        .with_session(browser.as_ref());
     let mut counts = [
         ("Subjects reviewed", 0),
         ("Assets reviewed", 0),
@@ -207,19 +290,44 @@ pub async fn home(State(app): State<App>) -> Result<Html<String>> {
     })
 }
 
-pub async fn method(State(app): State<App>) -> Result<Html<String>> {
-    method_page(&app, None)
+pub async fn method(State(app): State<App>, headers: HeaderMap) -> Result<Html<String>> {
+    method_page(&app, None, &headers).await
 }
 
 pub async fn track_method(
     State(app): State<App>,
     Path(slug): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Html<String>> {
-    method_page(&app, Some(app.track(&slug)?))
+    method_page(&app, Some(app.track(&slug)?), &headers).await
 }
 
-fn method_page(app: &App, track: Option<&TrackConfig>) -> Result<Html<String>> {
-    let page = app.page(track.map_or("method", |track| track.id.as_str()));
+async fn method_page(
+    app: &App,
+    track: Option<&TrackConfig>,
+    headers: &HeaderMap,
+) -> Result<Html<String>> {
+    let browser = app.browser_session(headers).await?;
+    let (active, path, title, description) = match track {
+        Some(track) => (
+            track.id.as_str(),
+            format!("/{}/method", track.id),
+            format!("{} method", track.title),
+            format!(
+                "How to verify, interpret, and cite records in {}.",
+                track.title
+            ),
+        ),
+        None => (
+            "method",
+            "/method".into(),
+            "Method".into(),
+            "How to verify records, interpret evidence, and cite published results.".into(),
+        ),
+    };
+    let page = app
+        .page(active, &path, &title, &description)
+        .with_session(browser.as_ref());
     let methods = page
         .navigation
         .iter()
@@ -287,6 +395,14 @@ fn subject_route(track: &TrackConfig) -> &'static str {
     }
 }
 
+pub(super) fn subject_label(track: &TrackConfig) -> &'static str {
+    if track.kind == TrackKind::Dandi {
+        "Dandiset"
+    } else {
+        "Subject"
+    }
+}
+
 fn superseded_ids(entries: &[Entry]) -> HashSet<&str> {
     entries
         .iter()
@@ -298,10 +414,20 @@ pub async fn track_index(
     State(app): State<App>,
     Path(slug): Path<String>,
     Query(query): Query<TrackerQuery>,
+    headers: HeaderMap,
 ) -> Result<Html<String>> {
     let track = app.track(&slug)?;
+    let browser = app.browser_session(&headers).await?;
+    let page = app
+        .page(
+            &track.id,
+            &format!("/{}", track.id),
+            &track.title,
+            &track.description,
+        )
+        .with_session(browser.as_ref());
     if track.kind == TrackKind::Audit {
-        return audit_index(&app, track, query).await;
+        return audit_index(&app, track, query, page).await;
     }
     const PAGE_SIZE: u32 = 100;
     let offset = i64::from(query.page) * i64::from(PAGE_SIZE);
@@ -322,6 +448,10 @@ pub async fn track_index(
         app.store.public_impact(track),
         app.store.entries(track, true, None),
     )?;
+    let summaries: HashMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), ReviewSummary::new(track, entry)))
+        .collect();
     let mut rows: Vec<_> = rows
         .into_iter()
         .map(|row| {
@@ -332,15 +462,18 @@ pub async fn track_index(
                     .expect("tracker column");
                 row[index].clone().unwrap_or_else(|| "N/A".into())
             };
+            let review = get("review_id");
             TrackerRow {
                 id: get("dandiset_id"),
-                review: get("review_id"),
+                summary: summaries.get(review.as_str()),
+                review,
                 name: get("dandiset_name"),
                 version: get("version"),
                 path: get("path"),
                 open: get("open_status"),
                 units: get("units_before"),
                 good: get("good_before"),
+                evidence: get("evidence_level"),
             }
         })
         .collect();
@@ -407,7 +540,11 @@ pub async fn track_index(
         .collect();
     let counts = [
         (
-            "Subjects reviewed",
+            if track.kind == TrackKind::Dandi {
+                "Dandisets reviewed"
+            } else {
+                "Subjects reviewed"
+            },
             impact["dandisets_reviewed"].as_u64().unwrap_or(0),
         ),
         (
@@ -433,9 +570,10 @@ pub async fn track_index(
         ));
     }
     render(Tracker {
-        page: app.page(&track.id),
+        page,
         track,
         subject_route: subject_route(track),
+        label: subject_label(track),
         rows,
         score,
         previous,
@@ -456,7 +594,7 @@ pub async fn dandiset(
     headers: HeaderMap,
 ) -> Result<Html<String>> {
     let track = app.kind_track(&slug, TrackKind::Dandi)?;
-    dataset(&app, track, id, headers, "Dandiset").await
+    dataset(&app, track, id, headers).await
 }
 
 pub async fn subject(
@@ -465,7 +603,7 @@ pub async fn subject(
     headers: HeaderMap,
 ) -> Result<Html<String>> {
     let track = app.review_track(&slug)?;
-    dataset(&app, track, id, headers, "Subject").await
+    dataset(&app, track, id, headers).await
 }
 
 async fn dataset(
@@ -473,13 +611,13 @@ async fn dataset(
     track: &TrackConfig,
     id: String,
     headers: HeaderMap,
-    label: &'static str,
 ) -> Result<Html<String>> {
     #[cfg(feature = "brick-dandi")]
     if track.kind == TrackKind::Dandi && !valid_dandiset(&id) {
         return Err(Error::NotFound);
     }
-    let public = !preview(app, &headers).await?;
+    let browser = app.browser_session(&headers).await?;
+    let public = !browser.as_ref().is_some_and(crate::auth::Browser::reviewer);
     let entries = app.store.entries(track, public, Some(&id)).await?;
     let superseded = superseded_ids(&entries);
     let first = entries
@@ -518,18 +656,34 @@ async fn dataset(
         nexus_core::sha256(raw.as_bytes())
     };
     render(Dataset {
-        page: app.page(&track.id),
+        page: app
+            .page(
+                &track.id,
+                &format!("/{}/{}/{id}", track.id, subject_route(track)),
+                &format!("{} {id}", subject_label(track)),
+                &format!(
+                    "Review records, evidence, and metadata for {} {id}.",
+                    subject_label(track)
+                ),
+            )
+            .with_session(browser.as_ref())
+            .private(!public),
         track,
-        label,
+        label: subject_label(track),
         id,
         title,
         metadata: metadata_pairs(&highlights),
         raw,
-        entries,
+        entries: entries
+            .iter()
+            .map(|entry| (entry, ReviewSummary::new(track, entry)))
+            .collect(),
         timeline,
         citation,
         findings,
         metadata_sha,
+        selected_path: feeds::entry_path(track, &first.id),
+        selected_label: ReviewSummary::new(track, first).label,
     })
 }
 
@@ -567,17 +721,6 @@ pub async fn bundle(
     headers: HeaderMap,
 ) -> Result<Html<String>> {
     detail(&app, id, headers, app.kind_track(&slug, TrackKind::Audit)?).await
-}
-
-async fn preview(app: &App, headers: &HeaderMap) -> Result<bool> {
-    if app.is_static() || headers.contains_key(header::AUTHORIZATION) {
-        return Ok(false);
-    }
-    Ok(app
-        .auth()?
-        .browser(headers)
-        .await?
-        .is_some_and(|b| b.reviewer()))
 }
 
 fn canonical(value: &Value) -> Result<String> {
@@ -624,11 +767,6 @@ fn entry_citation(
     entry: &Entry,
     metadata: Option<&Value>,
 ) -> Citation {
-    let archive = entry
-        .dandiset_id
-        .as_ref()
-        .filter(|_| track.kind == TrackKind::Dandi)
-        .map(|id| format!("https://dandiarchive.org/dandiset/{id}"));
     let doi = metadata
         .and_then(|m| doi_link(&m["doi"]))
         .or_else(|| doi_link(&entry.document["dandiset"]["doi"]))
@@ -638,19 +776,23 @@ fn entry_citation(
         return Citation {
             path: String::new(),
             bib: String::new(),
-            archive,
             doi,
         };
     }
     Citation {
         path,
         bib: feeds::citation_text(app, track, entry, true),
-        archive,
         doi,
     }
 }
 
 fn review_findings(doc: &Value) -> Vec<Finding> {
+    let mut paths = HashMap::<_, Vec<_>>::new();
+    for file in items(&doc["files"]) {
+        if let (Some(hash), Some(path)) = (file["sha256"].as_str(), file["path"].as_str()) {
+            paths.entry(hash).or_default().push(path);
+        }
+    }
     items(&doc["findings"])
         .iter()
         .map(|f| Finding {
@@ -662,7 +804,13 @@ fn review_findings(doc: &Value) -> Vec<Finding> {
             statement: f["statement_md"].as_str().map(markdown).unwrap_or_default(),
             evidence: items(&f["evidence"])
                 .iter()
-                .map(|e| (display(&e["artifact_sha256"]), display(&e["pointer"])))
+                .map(|e| {
+                    let hash = display(&e["artifact_sha256"]);
+                    let path = paths
+                        .get(hash.as_str())
+                        .map_or_else(|| "Evidence artifact".into(), |paths| paths.join(", "));
+                    (hash, path, display(&e["pointer"]))
+                })
                 .collect(),
         })
         .collect()
@@ -677,7 +825,8 @@ async fn detail(
     if !valid_sha(&id) {
         return Err(Error::NotFound);
     }
-    let public_only = !preview(app, &headers).await?;
+    let browser = app.browser_session(&headers).await?;
+    let public_only = !browser.as_ref().is_some_and(crate::auth::Browser::reviewer);
     let entry = app
         .store
         .entry(track, &id, public_only)
@@ -712,7 +861,6 @@ async fn detail(
         ("Created at", &doc["created_at"]),
         ("Reviewed version", &doc["dandiset"]["version"]),
         ("Asset selection policy", &doc["asset_selection"]["policy"]),
-        ("Selection scope", &doc["asset_selection"]["scope"]),
         ("Supersedes", &doc["supersedes"]),
     ] {
         if !value.is_null() {
@@ -761,11 +909,21 @@ async fn detail(
     #[cfg(not(feature = "brick-audit"))]
     let metrics = Vec::new();
     render(Detail {
-        page: app.page(&track.id),
+        page: app
+            .page(
+                &track.id,
+                &feeds::entry_path(track, &id),
+                &title,
+                &format!("Report, provenance, and supporting evidence for {title}."),
+            )
+            .with_session(browser.as_ref())
+            .private(entry.published_at.is_none()),
         track,
         subject_route: subject_route(track),
+        label: subject_label(track),
         title,
         id,
+        summary: (track.kind != TrackKind::Audit).then(|| ReviewSummary::new(track, &entry)),
         dandiset_id: entry.dandiset_id,
         status: if entry.published_at.is_some() {
             "Published"
@@ -807,7 +965,12 @@ fn markdown(input: &str) -> String {
     output
 }
 
-async fn audit_index(app: &App, track: &TrackConfig, query: TrackerQuery) -> Result<Html<String>> {
+async fn audit_index(
+    app: &App,
+    track: &TrackConfig,
+    query: TrackerQuery,
+    page: Page<'_>,
+) -> Result<Html<String>> {
     let mut entries = app.store.entries(track, true, None).await?;
     let counts = [
         ("Published bundles", entries.len() as u64),
@@ -855,7 +1018,7 @@ async fn audit_index(app: &App, track: &TrackConfig, query: TrackerQuery) -> Res
         }),
     }
     render(Audit {
-        page: app.page(&track.id),
+        page,
         track,
         query,
         statuses: vec!["published".into()],
@@ -999,7 +1162,10 @@ pub async fn get_artifact(
     if !valid_sha(&sha) {
         return Err(Error::NotFound);
     }
-    let public_only = !preview(&app, &headers).await?;
+    let public_only = !app
+        .browser_session(&headers)
+        .await?
+        .is_some_and(|b| b.reviewer());
     let blob = app
         .store
         .artifact(track, &sha, public_only)

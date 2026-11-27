@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% block title %}{{ track.title }} · {{ page.site.title }}{% endblock %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Review ledger</p>
 <h1>{{ track.title }}</h1>
@@ -14,16 +13,22 @@
 </details>
 <p class="links"><a href="/{{ track.id }}/data/results.tsv">Raw results (TSV)</a> · <a href="/{{ track.id }}/data/results.spreadsheet.tsv">Spreadsheet-safe results</a> · <a href="/{{ track.id }}/data/impact.json">Impact (JSON)</a></p>
 <h2>Published review results</h2>
+<p class="aside">Published does not mean human-verified. Verification applies to individual findings. Selection scope and evidence tier show what the review covered, not the quality of the whole {{ label|lower }}.</p>
 {% include "filters.html" %}
 <div class="scroll" tabindex="0" role="region" aria-label="Published review results">
 <table class="ledger">
-<thead><tr><th scope="col">Subject</th><th scope="col">Version</th><th scope="col">Asset</th><th scope="col">Open status</th><th scope="col">Units before</th><th scope="col">Good before</th></tr></thead>
+<thead><tr><th scope="col">{{ label }}</th><th scope="col">Review</th><th scope="col">Asset</th><th scope="col">Evidence tier</th><th scope="col">Open status</th><th scope="col">Units before</th><th scope="col">Good before</th></tr></thead>
 <tbody>{% for row in rows %}
-<tr><td><a href="/{{ track.id }}/{{ subject_route }}/{{ row.id }}">{{ row.name }}</a></td><td>{{ row.version }}</td>
-<td><a href="/{{ track.id }}/reviews/{{ row.review }}">{{ row.path }}</a>
-  <details><summary>Record ID</summary><code class="hash">{{ row.review }}</code></details></td>
+<tr><th scope="row"><a href="/{{ track.id }}/{{ subject_route }}/{{ row.id }}">{{ row.name }}</a></th>
+<td>{% if let Some(summary) = row.summary %}
+  <a href="/{{ track.id }}/reviews/{{ row.review }}">{{ summary.label }}</a>
+  <div>{{ summary.verification }} · {{ summary.selection }}</div>
+  {% include "archive.html" %}
+{% else %}<a href="/{{ track.id }}/reviews/{{ row.review }}">{{ row.version }} · Published review</a>{% endif %}
+  <details><summary>Review SHA-256</summary><code class="hash">{{ row.review }}</code></details></td>
+<td>{{ row.path }}</td><td>{{ row.evidence }}</td>
 <td><span class="tag {{ row.open }}">{{ row.open }}</span></td><td class="num">{{ row.units }}</td><td class="num">{{ row.good }}</td></tr>
-{% else %}<tr><td colspan="6">No published results match this view.</td></tr>{% endfor %}</tbody>
+{% else %}<tr><td colspan="7">No published results match this view.</td></tr>{% endfor %}</tbody>
 </table>
 </div>
 {% if previous.is_some() || next.is_some() %}

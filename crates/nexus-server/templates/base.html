@@ -4,7 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% if page.static_mode %}<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'">{% endif %}
-  <title>{% block title %}{{ page.site.title }}{% endblock %}</title>
+  <title>{{ page.title }}</title>
+  <meta name="description" content="{{ page.description }}">
+  <link rel="canonical" href="{{ page.canonical_url }}">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  {% if page.private %}
+  <meta name="robots" content="noindex, nofollow">
+  {% else %}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="{{ page.site.title }}">
+  <meta property="og:title" content="{{ page.title }}">
+  <meta property="og:description" content="{{ page.description }}">
+  <meta property="og:url" content="{{ page.canonical_url }}">
+  {% endif %}
   <link rel="stylesheet" href="/style.css">
   <link rel="alternate" type="application/atom+xml" href="/feed.xml" title="{{ page.site.title }}">
 </head>
@@ -17,9 +29,12 @@
     {% for item in page.navigation %}<a href="/{{ item.id }}"{% if page.active == item.id.as_str() %} aria-current="location"{% endif %}>{{ item.short_title }}</a>{% endfor %}
     <a href="/method"{% if page.active == "method" %} aria-current="page"{% endif %}>Method</a>
     {% if !page.static_mode %}
-    <a href="/admin"{% if page.active == "admin" %} aria-current="location"{% endif %}>Reviewer console</a>
-    <a href="/auth/login">Sign in</a>
+    {% if page.signed_in %}
+    {% if page.reviewer %}<a href="/admin"{% if page.active == "admin" %} aria-current="location"{% endif %}>Reviewer console</a>{% endif %}
     <a href="/auth/logout">Sign out</a>
+    {% else %}
+    <a href="/auth/login">Sign in</a>
+    {% endif %}
     {% endif %}
   </nav>
 </header>

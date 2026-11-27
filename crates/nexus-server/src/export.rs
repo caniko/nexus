@@ -41,6 +41,7 @@ pub async fn render_static_site(
     }
     for path in [
         "/style.css",
+        "/favicon.svg",
         "/sitemap.xml",
         "/robots.txt",
         "/llms.txt",

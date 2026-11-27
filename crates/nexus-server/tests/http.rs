@@ -113,6 +113,8 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
     let older_id = id(&older.doc);
     let mut newer = older.clone();
     newer.doc["supersedes"] = json!(older_id);
+    newer.doc["asset_selection"]["scope"] = json!("nwb");
+    newer.doc["asset_selection"]["policy"] = json!("sample");
     newer.doc["findings"][0]["statement_md"] = json!("Replacement finding");
     // Find a replacement whose hash loses the old timestamp/ID tie-break.
     let newer_id = (0..256)
@@ -156,8 +158,10 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
     let subject = text(subject).await;
     assert!(index.contains("<dt>Findings recorded</dt><dd>1</dd>"));
     assert!(index.contains("; Findings: 1; Human-verified findings: 1;"));
+    assert!(index.contains("Sample of NWB assets"));
+    assert!(subject.contains("href=\"http://127.0.0.1:8780/reviews/dandisets/000123\""));
     assert!(subject.contains(&format!(
-        "href=\"/reviews/reviews/{newer_id}\">latest published review"
+        "<p>Source: <a href=\"/reviews/reviews/{newer_id}\">0.261001.1234 · 2026-10-04 · Published"
     )));
     assert!(subject.contains("Replacement finding"));
     assert!(!subject.contains("Superseded finding"));
@@ -167,6 +171,36 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
 async fn editorial_public_routes() {
     let (oidc, _server) = mock_oidc().await;
     let router = app(Arc::new(MemoryStore::default()), &oidc, false).await;
+    let tracker = send(
+        &router,
+        request(Method::GET, "/reviews?q=not-a-canonical-query")
+            .header(header::HOST, "untrusted.example"),
+        Body::empty(),
+    )
+    .await;
+    assert_strict_html(&tracker);
+    let tracker = text(tracker).await;
+    assert!(tracker.contains("<link rel=\"canonical\" href=\"http://127.0.0.1:8780/reviews\">"));
+    let home = text(get(&router, "/", None).await).await;
+    assert_eq!(
+        hidden(&home, "<meta name=\"description\" content=\"", '"'),
+        "Open evidence for scientific work."
+    );
+    let description = hidden(&tracker, "<meta name=\"description\" content=\"", '"');
+    assert!(!description.is_empty());
+    assert_ne!(description, "Open evidence for scientific work.");
+    assert!(tracker.contains("property=\"og:title\""));
+    assert!(tracker.contains("property=\"og:description\""));
+    assert!(tracker.contains("property=\"og:url\" content=\"http://127.0.0.1:8780/reviews\""));
+    assert!(tracker.contains("href=\"/favicon.svg\""));
+    assert!(tracker.contains("href=\"/auth/login\""));
+    assert!(!tracker.contains("href=\"/auth/logout\""));
+    assert!(!tracker.contains("href=\"/admin\""));
+    assert!(!tracker.contains("untrusted.example"));
+    let icon = get(&router, "/favicon.svg", None).await;
+    assert_strict_html(&icon);
+    assert_eq!(icon.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    assert!(text(icon).await.starts_with("<svg "));
     for (path, marker) in [
         ("/style.css", "tartan-layout"),
         ("/method", "SHA-256"),
@@ -213,6 +247,14 @@ async fn editorial_public_routes() {
                 .starts_with(b"wOF2")
         );
     }
+}
+
+fn assert_strict_html(response: &axum::response::Response) {
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    );
 }
 
 async fn begin(router: &Router, oidc: &Mock) -> (String, String) {
@@ -495,7 +537,16 @@ async fn upload_scope_disclosure_and_rendering() {
         404
     );
 
-    let review = review_fixture("000123");
+    let mut review = review_fixture("000123");
+    let mut unverified = review.doc["findings"][0].clone();
+    unverified["id"] = json!("f02");
+    unverified["human_verified"] = json!(false);
+    unverified["metric"] = json!("quality_labels");
+    unverified["n_units"] = json!(10);
+    review.doc["findings"]
+        .as_array_mut()
+        .unwrap()
+        .push(unverified);
     let rid = id(&review.doc);
     let review_api = format!("/api/v1/reviews/reviews/{rid}");
     let review_page = format!("/reviews/reviews/{rid}");
@@ -562,18 +613,64 @@ async fn upload_scope_disclosure_and_rendering() {
         "/reviews/artifacts/{}",
         sha256(&review.files["artifacts/report.html"])
     );
-    assert_eq!(get(&nexus, &review_page, None).await.status(), 404);
+    let unpublished = get(&nexus, &review_page, None).await;
+    assert_eq!(unpublished.status(), 404);
+    assert_strict_html(&unpublished);
+    assert!(!text(unpublished).await.contains(&rid));
     assert_eq!(get(&nexus, &artifact, None).await.status(), 404);
     assert_eq!(get(&nexus, &artifact, Some(cookie)).await.status(), 200);
-    assert!(
-        text(get(&nexus, "/admin", Some(cookie)).await)
-            .await
-            .contains(&rid)
-    );
+    let bearer_and_cookie = send(
+        &nexus,
+        request(Method::GET, &review_page)
+            .header(header::AUTHORIZATION, format!("Bearer {workload}"))
+            .header(header::COOKIE, cookie),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(bearer_and_cookie.status(), 404);
+    for path in [
+        "/",
+        "/method",
+        "/reviews",
+        "/audits",
+        "/admin",
+        "/admin/tokens",
+        "/auth/logout",
+    ] {
+        let response = get(&nexus, path, Some(cookie)).await;
+        assert_strict_html(&response);
+        let html = text(response).await;
+        assert!(html.contains("href=\"/auth/logout\""), "{path}");
+        assert!(!html.contains("href=\"/auth/login\""), "{path}");
+        assert!(html.contains("href=\"/admin\""), "{path}");
+    }
+    let dashboard = text(get(&nexus, "/admin", Some(cookie)).await).await;
+    assert!(dashboard.contains("0.261001.1234 · 2026-10-04 · Private"));
+    assert!(dashboard.contains(&format!("<code class=\"hash\">{rid}</code>")));
     let preview = text(get(&nexus, &review_page, Some(cookie)).await).await;
     assert!(preview.contains("Private preview"));
+    assert!(preview.contains("content=\"noindex, nofollow\""));
+    assert!(!preview.contains("property=\"og:title\""));
     assert!(!preview.contains("<script>"));
     assert!(!preview.contains("href=\"javascript:"));
+    oidc.ordinary_browser.store(true, Ordering::Relaxed);
+    let ordinary = login_cookie(&nexus, &oidc).await;
+    let html = text(get(&nexus, "/reviews", Some(&ordinary)).await).await;
+    assert!(html.contains("href=\"/auth/logout\""));
+    assert!(!html.contains("href=\"/auth/login\""));
+    assert!(!html.contains("href=\"/admin\""));
+    assert_eq!(get(&nexus, "/admin", Some(&ordinary)).await.status(), 403);
+    assert_eq!(
+        form(&nexus, "/auth/logout", &ordinary, &[("csrf", "wrong")])
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        get(&nexus, &review_page, Some(&ordinary)).await.status(),
+        404
+    );
+    assert_eq!(get(&nexus, &artifact, Some(&ordinary)).await.status(), 404);
     let state = format!("/admin/reviews/reviews/{rid}/state");
     assert_eq!(
         form(
@@ -618,7 +715,31 @@ async fn upload_scope_disclosure_and_rendering() {
         .status(),
         303
     );
-    assert_eq!(get(&nexus, &review_page, None).await.status(), 200);
+    let response = get(&nexus, &review_page, None).await;
+    assert_eq!(response.status(), 200);
+    assert_strict_html(&response);
+    let html = text(response).await;
+    for label in [
+        "Published does not mean human-verified",
+        "1 of 2 findings human-verified",
+        "Not human verified",
+        "All assets in the archive",
+        "spike_times",
+        "https://dandiarchive.org/dandiset/000123/0.261001.1234",
+        "artifacts/report.html</a>",
+        "artifacts/report.html · quality_labels · 10 units assessed</a>",
+        "Evidence location: <code>#evidence</code>",
+    ] {
+        assert!(html.contains(label), "{label}");
+    }
+    let dataset = text(get(&nexus, "/reviews/dandisets/000123", None).await).await;
+    assert!(dataset.contains("0.261001.1234 · 2026-10-04 · Published"));
+    assert!(dataset.contains("Dandiset ID"));
+    let tracker = text(get(&nexus, "/reviews", None).await).await;
+    assert!(tracker.contains("Published does not mean human-verified"));
+    assert!(tracker.contains("1 of 2 findings human-verified"));
+    assert!(tracker.contains("All assets in the archive"));
+    assert!(tracker.contains("spike_times"));
     let download = get(&nexus, &artifact, None).await;
     assert_eq!(download.status(), 200);
     assert_eq!(
@@ -979,22 +1100,26 @@ async fn store_roundtrip(store: Arc<dyn NexusStore>) {
 }
 
 async fn session(nexus: &Router, oidc: &Mock) -> (String, String) {
-    let (callback, binding) = begin(nexus, oidc).await;
-    let login = get(nexus, &callback, Some(&binding)).await;
-    assert_eq!(login.status(), 303);
-    let cookie = login.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
+    let cookie = login_cookie(nexus, oidc).await;
     let csrf = hidden(
         &text(get(nexus, "/admin", Some(&cookie)).await).await,
         "name=\"csrf\" value=\"",
         '"',
     );
     (cookie, csrf)
+}
+
+async fn login_cookie(nexus: &Router, oidc: &Mock) -> String {
+    let (callback, binding) = begin(nexus, oidc).await;
+    let login = get(nexus, &callback, Some(&binding)).await;
+    assert_eq!(login.status(), 303);
+    login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
 }
 
 async fn audit_routes(store: Arc<dyn NexusStore>) -> (String, String) {
@@ -1961,6 +2086,7 @@ async fn custom_tracks(store: Arc<dyn NexusStore>) {
     }
     for path in [
         "style.css",
+        "favicon.svg",
         "fonts/ibm-plex-mono-medium.woff2",
         "feed.xml",
         "robots.txt",

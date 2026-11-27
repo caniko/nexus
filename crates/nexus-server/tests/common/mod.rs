@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -32,6 +32,7 @@ pub struct Mock {
     pub exchange_count: AtomicUsize,
     pub jwks_count: AtomicUsize,
     pub device_polls: AtomicUsize,
+    pub ordinary_browser: AtomicBool,
     pub nonce: Mutex<Option<(String, String)>>,
 }
 
@@ -98,7 +99,12 @@ async fn exchange(
         c["azp"] = json!("nexus-web");
         c["typ"] = json!("Id");
         c["nonce"] = json!(nonce);
-        c["groups"] = json!(["nexus-reviewers"]);
+        if s.ordinary_browser.load(Ordering::Relaxed) {
+            c["sub"] = json!("ordinary-person");
+            c["groups"] = json!([]);
+        } else {
+            c["groups"] = json!(["nexus-reviewers"]);
+        }
     });
     (StatusCode::OK, Json(json!({"id_token":id})))
 }
@@ -121,6 +127,7 @@ pub async fn mock_oidc() -> (Arc<Mock>, JoinHandle<()>) {
         exchange_count: AtomicUsize::new(0),
         jwks_count: AtomicUsize::new(0),
         device_polls: AtomicUsize::new(0),
+        ordinary_browser: AtomicBool::new(false),
         nonce: Mutex::new(None),
     });
     let handler = Router::new()

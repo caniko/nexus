@@ -31,7 +31,7 @@ pub(crate) fn subject_paths(track: &TrackConfig, entries: &[Entry]) -> BTreeSet<
         .collect()
 }
 
-fn origin(app: &App) -> &str {
+pub(super) fn origin(app: &App) -> &str {
     app.config().site.public_origin.trim_end_matches('/')
 }
 

@@ -1,29 +1,29 @@
 {% extends "base.html" %}
-{% block title %}{{ label }} {{ id }} · {{ page.site.title }}{% endblock %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / <a href="/{{ track.id }}">{{ track.short_title }}</a> / {{ label }} {{ id }}</p>
 <h1>{{ title }}</h1>
 <div class="cardrow tartan-responsive-grid">
-  <div class="mini tartan-surface"><span class="eyebrow">Subject ID</span><br><code class="hash">{{ id }}</code></div>
+  <div class="mini tartan-surface"><span class="eyebrow">{{ label }} ID</span><br><code class="hash">{{ id }}</code></div>
   <div class="mini tartan-surface"><span class="eyebrow">Review records</span><br><span class="num">{{ entries.len() }}</span></div>
 </div>
 <h2>Metadata highlights</h2>
-{% if raw.is_empty() %}<p class="aside">No separate subject metadata is available.</p>{% else %}
+{% if raw.is_empty() %}<p class="aside">No separate metadata is available.</p>{% else %}
 <dl class="kv">{% for (key, value) in metadata %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}
   <dt>Metadata SHA-256</dt><dd><code class="hash">{{ metadata_sha }}</code></dd>
 </dl>
 {% endif %}
 <h2>Reviews</h2>
-<ul class="clauses">{% for entry in entries %}<li class="ok"><a class="hash" href="/{{ track.id }}/reviews/{{ entry.id }}">{{ entry.id }}</a>
-{% if entry.published_at.is_some() %}<span class="tag pass">Published</span>{% else %}<span class="tag marginal">Private</span>{% endif %}
-<p>{{ entry.document["findings"].as_array().map_or(0, Vec::len) }} recorded findings · See the review for evidence and verification.</p></li>{% endfor %}</ul>
+<p>Published does not mean human-verified. Verification applies to individual findings.</p>
+<ul class="clauses">{% for (entry, summary) in entries %}<li class="ok"><a href="/{{ track.id }}/reviews/{{ entry.id }}">{{ summary.label }}</a>
+{% include "review-summary.html" %}
+<details><summary>Review SHA-256</summary><code class="hash">{{ entry.id }}</code></details></li>{% endfor %}</ul>
 <h2>Findings from the selected review</h2>
-{% if !citation.path.is_empty() %}<p>Source: <a href="{{ citation.path }}">latest published review</a>.</p>{% endif %}
+<p>Source: <a href="{{ selected_path }}">{{ selected_label }}</a>.</p>
 {% include "clauses.html" %}
 {% if track.disclosure %}<h2>Disclosure history</h2>
 <ol>{% for (at, status) in timeline %}<li><time datetime="{{ at }}">{{ at }}</time> — {{ status }}</li>
 {% else %}<li>No disclosure history available.</li>{% endfor %}</ol>{% endif %}
-<p class="aside">Reviews are versioned. Read the evidence on the individual review before generalizing a finding to the subject.</p>
+<p class="aside">Read the evidence on the individual review before generalizing a finding to the whole {{ label|lower }}.</p>
 {% include "citation.html" %}
 {% if !raw.is_empty() %}<details class="fullnote"><summary>Raw canonical JSON</summary><pre>{{ raw }}</pre></details>{% endif %}
 {% endblock %}
