@@ -1,0 +1,51 @@
+[package]
+name = "nexus-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["brick-subject-review", "brick-dandi", "brick-audit", "brick-disclosure", "otlp"]
+# The current review wire format is supplied by the DANDI core brick.
+brick-subject-review = ["nexus-core/brick-dandi"]
+brick-dandi = ["brick-subject-review", "nexus-core/brick-dandi"]
+brick-audit = ["nexus-core/brick-audit"]
+brick-disclosure = ["nexus-core/brick-disclosure"]
+otlp = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry"]
+
+[dependencies]
+anyhow.workspace = true
+askama = "0.15"
+async-trait = "0.1"
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+getrandom = "0.4"
+hex.workspace = true
+hmac = "0.12"
+http-body-util = "0.1"
+jsonwebtoken = "9.3"
+nexus-core = { path = "../nexus-core", default-features = false }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json", "migrate", "macros"] }
+subtle = "2"
+tartan-ui-assets.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { workspace = true, features = ["set-header", "timeout"] }
+tower_governor.workspace = true
+tracing.workspace = true
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

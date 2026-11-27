@@ -1,0 +1,19 @@
+{
+  "schema_version": "1",
+  "dandiset_id": "000006",
+  "name": "Mouse anterior lateral motor cortex (ALM) in delay response task",
+  "doi": "10.48324/dandi.000006/0.220126.1855",
+  "pinned_version": "0.220126.1855",
+  "updated_at": "2026-11-25T00:00:00Z",
+  "dandi_raw_metadata": {
+    "id": "DANDI:000006/0.220126.1855",
+    "version": "0.220126.1855"
+  },
+  "unique_metadata": {},
+  "assets_summary": {
+    "n_assets_total": 53,
+    "n_nwb_assets": 53,
+    "total_size_bytes": 139600500,
+    "encodings": { "hdf5": 53 }
+  }
+}

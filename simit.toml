@@ -1,0 +1,14 @@
+[ci]
+runner = "ubuntu-24.04"
+workspace = true
+workspace_strategy = "aggregate"
+runtime = "nix"
+provider = "actions"
+platform = "github"
+push_branches = ["trunk"]
+all_features = false
+
+[[ci.required_gates]]
+id = "selective-bricks"
+run = "nix develop -c bash -e -c 'for brick in brick-subject-review brick-dandi brick-audit brick-disclosure; do cargo test --locked -p nexus-core -p nexus-server --no-default-features --features \"nexus-server/$brick\"; done'"
+timeout_minutes = 30

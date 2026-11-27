@@ -1,0 +1,115 @@
+# Deploy Nexus
+
+## HTTPS and upstream transport
+
+Terminate public TLS at your ingress. Set `NEXUS_PUBLIC_URL` to the public
+HTTPS origin and bind Nexus to loopback. If the ingress and Nexus are on
+different hosts, the upstream hop must be **authenticated and encrypted**.
+Use TLS to a dedicated upstream reverse proxy on the application host,
+require certificate verification against the upstream hostname and trusted
+CA, and restrict upstream access to the ingress (prefer mutual TLS). The
+upstream proxy alone can forward over loopback to Nexus.
+
+Do not use an unencrypted relay, even as a fallback on a private LAN: session
+cookies, bearer tokens, and embargoed bundles all transit this hop. Never
+disable certificate verification or expose the bare application port on
+another interface. Do not log authorization headers, cookies, or upload
+bodies at either proxy.
+
+## PostgreSQL
+
+Create the `nexus` role and database, with the role owning only that database.
+Run Nexus and its migration unit as the matching unprivileged `nexus` OS user.
+Use a local Unix socket and order the `pg_hba.conf` rule before broader rules:
+
+```text
+local nexus nexus peer
+```
+
+Set `NEXUS_DATABASE_URL=postgresql://nexus@/nexus?host=/run/postgresql`
+or use `postgres:///nexus?host=/run/postgresql` with `PGUSER=nexus`. Run
+`nexus-server db migrate` before starting `nexus-server serve`. The optional
+NixOS module, `services.nexus`, can create the local role and database and
+order migration before startup. Keep database backups private and test restores.
+
+The initial schema is for a fresh database. It does not migrate databases
+created by pre-release Nexus builds.
+
+## OpenID Connect
+
+Set `NEXUS_OIDC_ISSUER` to the exact discovery issuer, including any trailing
+slash. Register two clients:
+
+- **Browser:** authorization code with PKCE (S256); set the exact callback to
+  `https://nexus.example.org/auth/callback`. Configure the signed reviewer
+  group claim and set `NEXUS_REVIEWER_GROUP` to match.
+- **Upload:** public device authorization client with the upload scope
+  (`reviews:write` by default). Do not grant refresh or offline access.
+  Set `NEXUS_WEB_CLIENT_ID` and `NEXUS_UPLOAD_CLIENT_ID` separately.
+
+Keep administrator subjects explicit and limited. For production, use Secure
+cookies and do not enable the local insecure-cookie switch.
+
+## systemd credentials
+
+Store secrets outside the repository and the Nix store. Create a stable
+session key of at least 32 random bytes. If the browser client is confidential,
+provide its secret separately. Give the service credentials at runtime:
+
+```ini
+[Service]
+User=nexus
+Group=nexus
+LoadCredential=session_key:/etc/nexus/credentials/session_key
+# Only for a confidential browser client:
+# LoadCredential=oidc_client_secret:/etc/nexus/credentials/oidc_client_secret
+```
+
+The server reads those names from `CREDENTIALS_DIRECTORY`. Alternatively it
+accepts explicit paths through `NEXUS_SESSION_KEY_FILE` and
+`NEXUS_OIDC_CLIENT_SECRET_FILE`. Do not pass the secret values as environment
+variables or command-line arguments.
+
+## `nexus.toml`
+
+Set `NEXUS_CONFIG=/etc/nexus/nexus.toml` (or pass `serve --config PATH`).
+See the [README example](../README.md#configuration) for site metadata,
+tracks, authentication, and telemetry. Command-line options override the
+corresponding environment variables, which override TOML. Keep database
+passwords, OIDC secrets, and tokens out of TOML.
+
+If you omit tracks, the standard build serves `reviews` (DANDI, with
+disclosure) and `audits` (manifest and Markdown report). Track IDs appear in
+public, upload, and reviewer URLs; keep IDs stable after publishing. The
+reviewer console can mint workload tokens restricted to track IDs, subject
+IDs, or both. A token restricted to subjects cannot upload a subjectless
+audit bundle. Tokens default to the `nxs_` prefix.
+
+Set `NEXUS_OTLP_ENDPOINT` to the collector's HTTP/protobuf traces URL
+(for example `https://collector.example.org/v1/traces`). Without an endpoint,
+Nexus logs locally. Export requires the `otlp` build feature, enabled by
+default. Use `RUST_LOG` to control verbosity.
+
+`NEXUS_RATE_LIMIT_RPS` (default 50) and `NEXUS_RATE_LIMIT_BURST` (default 100)
+set one request budget per server process. `/healthz` and `/readyz` are exempt.
+If clients need separate quotas, configure them at the ingress.
+
+Before opening ingress, verify `/readyz` both locally and through HTTPS, verify
+login and a restricted upload, and confirm that the upload is not public.
+
+## Static publication
+
+`nexus build --config nexus.toml --store ./store --out ./dist` writes the public
+site into a new or empty directory. Publish the whole directory at the root of
+`site.public_origin`; the site uses root-relative links. An export does not
+include the reviewer console or live search controls. If rendering fails,
+discard the partial tree.
+Use a stable source during an export rather than publishing or withdrawing
+records concurrently.
+
+Artifact files are byte-for-byte copies under SHA-256 names. The live server
+forces these files to download. A static host must do the same, without sniffing
+them as HTML or SVG. Verify that behavior on the deployed origin before
+publishing untrusted artifacts. If the host cannot enforce downloads, use the
+live server instead. The static HTML includes a CSP meta tag; only a host
+response header can enforce `frame-ancestors`.

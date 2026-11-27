@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/nexus-core", "crates/nexus-server", "crates/nexus-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "EUPL-1.2"
+repository = "https://github.com/caniko/nexus"
+
+[workspace.metadata.crane]
+name = "nexus"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
+csv = "1"
+hex = "0.4"
+nexus-core = { path = "crates/nexus-core" }
+opentelemetry = "0.31"
+opentelemetry_sdk = "0.31"
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-rustls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip", "raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tartan-ui-assets = { git = "https://github.com/caniko/tartan-ui.git", rev = "9becac255b7ef3e75401279682617e7f9d836662" }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "limit", "trace"] }
+tower_governor = "0.8"
+tracing = "0.1"
+tracing-opentelemetry = "0.32"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"

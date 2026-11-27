@@ -1,0 +1,9 @@
+<section class="aside" aria-label="Citation">
+  <h2>Citation</h2>
+  {% if !citation.path.is_empty() %}
+  <p><a download href="{{ citation.path }}/citation.cff">CITATION.cff</a> · <a download href="{{ citation.path }}/citation.bib">BibTeX</a></p>
+  <pre>{{ citation.bib }}</pre>
+  {% else %}<p>Citation downloads are available after publication.</p>{% endif %}
+  {% if let Some(url) = citation.archive %}<p><a href="{{ url }}">DANDI Archive record</a></p>{% endif %}
+  {% if let Some(url) = citation.doi %}<p><a href="{{ url }}">DOI</a></p>{% endif %}
+</section>

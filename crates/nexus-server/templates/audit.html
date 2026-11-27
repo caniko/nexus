@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ track.title }} · {{ page.site.title }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">Overview</a> / Audit ledger</p>
+<h1>{{ track.title }}</h1>
+<p class="lede">{{ track.description }}</p>
+<p class="links"><a href="/{{ track.id }}/method">Method</a> · <a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+{% include "counts.html" %}
+<figure class="plot">{{ plot|safe }}<figcaption>Published bundles and configured metric tables. <span class="leg">● Recorded count</span></figcaption></figure>
+<h2>Published bundles</h2>
+{% include "filters.html" %}
+<div class="scroll" tabindex="0" role="region" aria-label="Published audit bundles">
+  <table class="ledger">
+    <thead><tr><th scope="col">Bundle</th><th scope="col">Created</th><th scope="col">Status</th><th scope="col" class="num">Artifacts</th></tr></thead>
+    <tbody>{% for (id, title, date, files) in bundles %}
+      <tr><th scope="row"><a href="/{{ track.id }}/bundles/{{ id }}">{{ title }}</a><details><summary>Record ID</summary><code class="hash">{{ id }}</code></details></th>
+      <td><time datetime="{{ date }}">{{ date }}</time></td><td><span class="tag pass">Published</span></td><td class="num">{{ files }}</td></tr>
+    {% else %}<tr><td colspan="4">No published bundles match this view.</td></tr>{% endfor %}</tbody>
+  </table>
+</div>
+{% endblock %}

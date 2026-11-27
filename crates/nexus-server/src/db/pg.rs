@@ -1,0 +1,896 @@
+use super::*;
+#[cfg(feature = "brick-dandi")]
+use nexus_core::bundle::merge_unique_metadata;
+use nexus_core::parse_json;
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+
+pub struct PgStore(pub PgPool);
+
+impl PgStore {
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        Ok(Self(
+            PgPoolOptions::new()
+                .max_connections(12)
+                .acquire_timeout(std::time::Duration::from_secs(5))
+                .connect(url)
+                .await?,
+        ))
+    }
+
+    pub async fn migrate(&self) -> anyhow::Result<()> {
+        sqlx::migrate!("../../migrations").run(&self.0).await?;
+        Ok(())
+    }
+}
+
+// Shared by review, publication and outreach writes. This protects the
+// cross-table gate even when one side does not exist yet. ponytail: lock per
+// Dandiset if independent moderation writes ever become a bottleneck.
+async fn disclosure_lock(tx: &mut Transaction<'_, Postgres>, track: &TrackConfig) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(810479122, hashtext($1))")
+        .bind(&track.id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+fn found(rows: sqlx::postgres::PgQueryResult) -> Result<()> {
+    if rows.rows_affected() == 0 {
+        Err(StoreError::NotFound)
+    } else {
+        Ok(())
+    }
+}
+
+const REVIEW_COLS: &str =
+    "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
+const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
+
+#[derive(sqlx::FromRow)]
+struct StoredEntry {
+    track_id: String,
+    id: String,
+    owner: String,
+    dandiset_id: Option<String>,
+    state: String,
+    published_at: Option<i64>,
+    document: String,
+}
+
+impl StoredEntry {
+    fn decode(self) -> Result<Entry> {
+        Ok(Entry {
+            track_id: self.track_id,
+            id: self.id,
+            owner: self.owner,
+            dandiset_id: self.dandiset_id,
+            state: self.state,
+            published_at: self.published_at,
+            document: parse_json(self.document.as_bytes())?,
+        })
+    }
+}
+
+async fn check_credential(
+    tx: &mut Transaction<'_, Postgres>,
+    credential: Credential<'_>,
+) -> Result<Option<Token>> {
+    let disabled: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT disabled_at FROM principals WHERE id=$1 FOR SHARE")
+            .bind(credential.principal_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if disabled != Some(None) {
+        return Err(StoreError::Unauthorized);
+    }
+    if let Some(id) = credential.session_id {
+        let expiry: Option<i64> = sqlx::query_scalar(
+            "SELECT expires_at FROM web_sessions WHERE id=$1 AND principal_id=$2 FOR SHARE",
+        )
+        .bind(id)
+        .bind(credential.principal_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if expiry.is_none_or(|at| at <= nexus_core::now()) {
+            return Err(StoreError::Unauthorized);
+        }
+    }
+    let token = if let Some(id) = credential.token_id {
+        let token: Token = sqlx::query_as(
+            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,track_scope,revoked_at,expires_at
+             FROM api_tokens WHERE id=$1 AND principal_id=$2 FOR SHARE",
+        )
+        .bind(id)
+        .bind(credential.principal_id)
+        .fetch_optional(&mut **tx)
+        .await?.ok_or(StoreError::Unauthorized)?;
+        if token.revoked_at.is_some() || token.expires_at.is_some_and(|t| t <= nexus_core::now()) {
+            return Err(StoreError::Unauthorized);
+        }
+        Some(token)
+    } else {
+        None
+    };
+    credential.check_expiry()?;
+    Ok(token)
+}
+
+#[cfg(any(
+    feature = "brick-subject-review",
+    feature = "brick-audit",
+    feature = "brick-disclosure"
+))]
+async fn check_write(
+    tx: &mut Transaction<'_, Postgres>,
+    credential: Credential<'_>,
+    track: &TrackConfig,
+    subject: Option<&str>,
+) -> Result<()> {
+    if let Some(token) = check_credential(tx, credential).await? {
+        token.check_scope(&track.id, subject)?;
+    }
+    Ok(())
+}
+
+fn entries_sql(kind: TrackKind, suffix: &str) -> String {
+    let (columns, table) = if kind == TrackKind::Audit {
+        (AUDIT_COLS, "audit_bundles")
+    } else {
+        (REVIEW_COLS, "reviews")
+    };
+    format!("SELECT {columns} FROM {table} {suffix}")
+}
+
+async fn feedback_docs(
+    executor: impl sqlx::PgExecutor<'_>,
+    track: &TrackConfig,
+    subject: Option<&str>,
+    public_only: bool,
+) -> Result<Vec<Value>> {
+    if !cfg!(feature = "brick-disclosure") || !track.disclosure {
+        return Ok(vec![]);
+    }
+    let relation = if public_only {
+        "v_public_feedback"
+    } else {
+        "feedback"
+    };
+    sqlx::query_scalar::<_, String>(&format!(
+        "SELECT document::text FROM {relation} WHERE track_id=$1
+         AND ($2::text IS NULL OR dandiset_id=$2) ORDER BY id COLLATE \"C\""
+    ))
+    .bind(&track.id)
+    .bind(subject)
+    .fetch_all(executor)
+    .await?
+    .into_iter()
+    .map(|doc| parse_json(doc.as_bytes()).map_err(Into::into))
+    .collect()
+}
+
+#[async_trait]
+impl NexusStore for PgStore {
+    async fn ready(&self) -> Result<()> {
+        let migrated: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.audit_bundles') IS NOT NULL")
+                .fetch_one(&self.0)
+                .await?;
+        if !migrated {
+            return Err(StoreError::Backend(anyhow::anyhow!(
+                "database not migrated"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>> {
+        Ok(sqlx::query_as(
+            "SELECT id, issuer, subject, disabled_at FROM principals WHERE issuer=$1 AND subject=$2",
+        )
+        .bind(issuer)
+        .bind(subject)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    async fn principal(&self, id: &str) -> Result<Option<Principal>> {
+        Ok(
+            sqlx::query_as("SELECT id, issuer, subject, disabled_at FROM principals WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?,
+        )
+    }
+
+    async fn provision_principal(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Principal> {
+        Ok(sqlx::query_as(
+            "INSERT INTO principals (id,issuer,subject) VALUES ($1,$2,$3)
+            ON CONFLICT (issuer,subject) DO UPDATE SET subject=EXCLUDED.subject
+            RETURNING id,issuer,subject,disabled_at",
+        )
+        .bind(id)
+        .bind(issuer)
+        .bind(subject)
+        .fetch_one(&self.0)
+        .await?)
+    }
+
+    async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        // Lock both rows in one order so mutual or self-offboarding cannot
+        // deadlock while upgrading the acting principal's shared lock.
+        sqlx::query("SELECT id FROM principals WHERE id IN ($1,$2) ORDER BY id FOR NO KEY UPDATE")
+            .bind(actor.principal_id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        check_credential(&mut tx, actor).await?;
+        found(
+            sqlx::query(
+                "UPDATE principals SET disabled_at=COALESCE(disabled_at,$2)
+                         WHERE id=$1",
+            )
+            .bind(id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?,
+        )?;
+        sqlx::query("DELETE FROM web_sessions WHERE principal_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn create_session(&self, v: Session, now: i64) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("DELETE FROM web_sessions WHERE expires_at<=$1")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        found(
+            sqlx::query(
+                "INSERT INTO web_sessions (id,principal_id,csrf,reviewer,expires_at)
+            SELECT $1,id,$3,$4,$5 FROM principals WHERE id=$2 AND disabled_at IS NULL",
+            )
+            .bind(v.id)
+            .bind(v.principal_id)
+            .bind(v.csrf)
+            .bind(v.reviewer)
+            .bind(v.expires_at)
+            .execute(&mut *tx)
+            .await?,
+        )?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn session(&self, id: &str) -> Result<Option<Session>> {
+        Ok(sqlx::query_as("SELECT id::text, principal_id, csrf, reviewer, expires_at FROM web_sessions WHERE id=$1")
+            .bind(id).fetch_optional(&self.0).await?)
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM web_sessions WHERE id=$1")
+            .bind(id)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
+    async fn create_token(&self, actor: Credential<'_>, v: Token) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        check_credential(&mut tx, actor).await?;
+        if v.principal_id != actor.principal_id {
+            return Err(StoreError::Unauthorized);
+        }
+        sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
+            .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn token(&self, id: &str) -> Result<Option<Token>> {
+        Ok(sqlx::query_as(
+            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope
+            FROM api_tokens WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_optional(&self.0)
+        .await?)
+    }
+
+    async fn tokens(&self, principal: &str) -> Result<Vec<Token>> {
+        Ok(sqlx::query_as(
+            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope
+            FROM api_tokens WHERE principal_id=$1 ORDER BY id",
+        )
+        .bind(principal)
+        .fetch_all(&self.0)
+        .await?)
+    }
+
+    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        check_credential(&mut tx, actor).await?;
+        found(
+            sqlx::query(
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3) WHERE id=$1 AND principal_id=$2",
+            )
+            .bind(id)
+            .bind(actor.principal_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?,
+        )?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
+    async fn put(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        value: Package,
+    ) -> Result<bool> {
+        let (id, upload, files) = value.parts(track.kind)?;
+        let audit = track.kind == TrackKind::Audit;
+        let canonical = value.canonical_json();
+        let mut tx = self.0.begin().await?;
+        if !audit {
+            disclosure_lock(&mut tx, track).await?;
+        }
+        check_write(&mut tx, credential, track, value.subject()).await?;
+        let inserted = match &value {
+            #[cfg(feature = "brick-subject-review")]
+            Package::Review(r) => {
+                let ident = &r.review.dandiset.id;
+                if let Some(previous) = &r.review.supersedes {
+                    let exists: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM reviews WHERE id=$1 AND dandiset_id=$2 AND track_id=$3)",
+                    )
+                    .bind(previous)
+                    .bind(ident)
+                    .bind(&track.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !exists || previous == id {
+                        return Err(StoreError::Conflict);
+                    }
+                }
+                sqlx::query("INSERT INTO dandisets (id,track_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                    .bind(ident)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+                #[cfg(feature = "brick-disclosure")]
+                {
+                let pending: Vec<String> = sqlx::query_scalar(
+                    "SELECT f.document::text FROM feedback f JOIN feedback_reviews fr ON (fr.track_id,fr.feedback_id)=(f.track_id,f.id)
+                     WHERE fr.review_id=$1 AND fr.track_id=$2",
+                )
+                .bind(id)
+                .bind(&track.id)
+                .fetch_all(&mut *tx)
+                .await?;
+                for doc in pending {
+                    let record: FeedbackRecord =
+                        serde_json::from_value(parse_json(doc.as_bytes())?)
+                            .map_err(nexus_core::Error::from)?;
+                    record.check_review(id, &r.review)?;
+                }
+                }
+                sqlx::query(
+                    "INSERT INTO reviews (id,dandiset_id,owner,document,supersedes,created_at,track_id)
+                    VALUES ($1,$2,$3,$4::text::json,$5,$6::text::timestamptz,$7) ON CONFLICT (track_id,id) DO NOTHING",
+                )
+                .bind(id)
+                .bind(ident)
+                .bind(credential.principal_id)
+                .bind(canonical)
+                .bind(&r.review.supersedes)
+                .bind(upload.doc["created_at"].as_str())
+                .bind(&track.id)
+                .execute(&mut *tx)
+                .await?
+            }
+            #[cfg(feature = "brick-audit")]
+            Package::Audit(p) => {
+                sqlx::query(
+                    "INSERT INTO audit_bundles (id,owner,document,created_at,track_id)
+                VALUES ($1,$2,$3::text::json,$4::text::timestamptz,$5) ON CONFLICT (track_id,id) DO NOTHING",
+                )
+                .bind(id)
+                .bind(credential.principal_id)
+                .bind(canonical)
+                .bind(&p.manifest.created_at)
+                .bind(&track.id)
+                .execute(&mut *tx)
+                .await?
+            }
+        };
+        if inserted.rows_affected() == 0 {
+            let select = if audit {
+                "SELECT document::text FROM audit_bundles WHERE id=$1 AND track_id=$2"
+            } else {
+                "SELECT document::text FROM reviews WHERE id=$1 AND track_id=$2"
+            };
+            let old: String = sqlx::query_scalar(select)
+                .bind(id)
+                .bind(&track.id)
+                .fetch_one(&mut *tx)
+                .await?;
+            return replay(&old, canonical);
+        }
+        #[cfg(feature = "brick-subject-review")]
+        if let Some(r) = value.review() {
+            let ident = &r.review.dandiset.id;
+            for (ordinal, model) in upload.doc["models"]
+                .as_array()
+                .expect("validated document")
+                .iter()
+                .enumerate()
+            {
+                sqlx::query("INSERT INTO review_models VALUES ($1,$2,$3,$4)")
+                    .bind(id)
+                    .bind(ordinal as i64)
+                    .bind(model)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let mut assets: Vec<_> = upload.doc["assets"]
+                .as_array()
+                .expect("validated document")
+                .iter()
+                .collect();
+            assets.sort_unstable_by_key(|a| a["asset_id"].as_str());
+            for asset in assets {
+                let asset_id = asset["asset_id"].as_str();
+                sqlx::query("INSERT INTO assets VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+                    .bind(ident)
+                    .bind(asset_id)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+                // Bind text explicitly: SQLx's Value parameter defaults to JSONB,
+                // which normalizes scientific notation before casting to JSON.
+                sqlx::query("INSERT INTO review_assets VALUES ($1,$2,$3,$4::text::json,$5)")
+                    .bind(id)
+                    .bind(ident)
+                    .bind(asset_id)
+                    .bind(asset.to_string())
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for f in upload.doc["findings"]
+                .as_array()
+                .expect("validated document")
+            {
+                sqlx::query("INSERT INTO findings VALUES ($1,$2,$3,$4,$5,$6)")
+                    .bind(id)
+                    .bind(f["id"].as_str())
+                    .bind(f["asset_id"].as_str())
+                    .bind(f["human_verified"].as_bool())
+                    .bind(f)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for i in upload.doc["improvements"]
+                .as_array()
+                .expect("validated document")
+            {
+                sqlx::query("INSERT INTO improvements VALUES ($1,$2,$3,$4,$5)")
+                    .bind(id)
+                    .bind(i["id"].as_str())
+                    .bind(i["asset_id"].as_str())
+                    .bind(i)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        let mut artifacts: Vec<_> = files.iter().collect();
+        artifacts.sort_unstable_by_key(|f| &f.sha256);
+        for file in artifacts {
+            sqlx::query("INSERT INTO artifacts VALUES ($1,$2) ON CONFLICT DO NOTHING")
+                .bind(&file.sha256)
+                .bind(&upload.files[&file.path])
+                .execute(&mut *tx)
+                .await?;
+            let statement = if audit {
+                "INSERT INTO audit_artifacts VALUES ($1,$2,$3,$4,$5)"
+            } else {
+                "INSERT INTO review_artifacts VALUES ($1,$2,$3,$4,$5)"
+            };
+            sqlx::query(statement)
+                .bind(id)
+                .bind(&file.path)
+                .bind(&file.kind)
+                .bind(&file.sha256)
+                .bind(&track.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        credential.check_expiry()?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn entries(
+        &self,
+        track: &TrackConfig,
+        public_only: bool,
+        dandiset: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        let statement = if track.kind == TrackKind::Audit {
+            "WHERE track_id=$3 AND (NOT $1 OR published_at IS NOT NULL) AND $2::text IS NULL ORDER BY id"
+        } else {
+            "WHERE track_id=$3 AND (NOT $1 OR published_at IS NOT NULL) AND ($2::text IS NULL OR dandiset_id=$2) ORDER BY id"
+        };
+        sqlx::query_as::<_, StoredEntry>(&entries_sql(track.kind, statement))
+            .bind(public_only)
+            .bind(dandiset)
+            .bind(&track.id)
+            .fetch_all(&self.0)
+            .await?
+            .into_iter()
+            .map(StoredEntry::decode)
+            .collect()
+    }
+
+    async fn entry(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+        public_only: bool,
+    ) -> Result<Option<Entry>> {
+        sqlx::query_as::<_, StoredEntry>(&entries_sql(
+            track.kind,
+            "WHERE id=$1 AND (NOT $2 OR published_at IS NOT NULL) AND track_id=$3",
+        ))
+        .bind(id)
+        .bind(public_only)
+        .bind(&track.id)
+        .fetch_optional(&self.0)
+        .await?
+        .map(StoredEntry::decode)
+        .transpose()
+    }
+
+    async fn moderate(
+        &self,
+        actor: Credential<'_>,
+        track: &TrackConfig,
+        id: &str,
+        action: Action,
+        now: i64,
+        approval: PublicationApproval<'_>,
+    ) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        disclosure_lock(&mut tx, track).await?;
+        check_credential(&mut tx, actor).await?;
+        let entry: StoredEntry = sqlx::query_as(&entries_sql(
+            track.kind,
+            "WHERE id=$1 AND track_id=$2 FOR UPDATE",
+        ))
+        .bind(id)
+        .bind(&track.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let entry = entry.decode()?;
+        let open = if cfg!(feature = "brick-disclosure")
+            && track.disclosure
+            && matches!(action, Action::Publish)
+        {
+            sqlx::query_scalar(
+                "SELECT EXISTS (
+                 SELECT 1 FROM feedback f JOIN feedback_reviews fr ON (fr.track_id,fr.feedback_id)=(f.track_id,f.id)
+                  WHERE fr.review_id=$1 AND fr.dandiset_id=$2 AND fr.track_id=$4 AND (
+                     f.status='drafted' OR (f.status IN ('sent','reminded','acknowledged','accepted')
+                     AND $3 < GREATEST(f.extension_until_epoch, f.publish_eligible_epoch))))",
+            )
+            .bind(id)
+            .bind(&entry.dandiset_id)
+            .bind(now)
+            .bind(&track.id)
+            .fetch_one(&mut *tx)
+            .await?
+        } else {
+            false
+        };
+        let override_by = open.then(|| override_hold(&approval)).flatten();
+        let (state, publication) = transition(
+            &entry,
+            track.kind,
+            action,
+            now,
+            open && override_by.is_none(),
+        )?;
+        match track.kind {
+            TrackKind::Dandi | TrackKind::SubjectReview => {
+                let new_publication = entry.published_at.is_none() && publication.is_some();
+                let snapshot = if new_publication {
+                    let metadata = sqlx::query_scalar(
+                        "SELECT document FROM dandisets WHERE id=$1 AND track_id=$2 FOR SHARE",
+                    )
+                    .bind(&entry.dandiset_id)
+                    .bind(&track.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    approve_snapshot(metadata, approval.dandiset_meta_sha256)?
+                } else {
+                    None
+                };
+                let name = snapshot
+                    .as_ref()
+                    .map(|doc| parse_json(doc.as_bytes()))
+                    .transpose()?
+                    .as_ref()
+                    .and_then(snapshot_name);
+                if let Some(reason) = override_by {
+                    sqlx::query("INSERT INTO review_hold_overrides VALUES ($1,$2,$3,$4,$5)")
+                        .bind(id)
+                        .bind(actor.principal_id)
+                        .bind(now)
+                        .bind(reason)
+                        .bind(&track.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                sqlx::query("UPDATE reviews SET state=$2,published_at=$3,
+                    publication_order=CASE WHEN $3::bigint IS NULL THEN NULL WHEN $4 THEN nextval('review_publication_order') ELSE publication_order END,
+                    published_dandiset_snapshot_text=CASE WHEN $3 IS NULL THEN NULL WHEN $4 THEN $5 ELSE published_dandiset_snapshot_text END,
+                    published_dandiset_name=CASE WHEN $3 IS NULL THEN NULL WHEN $4 THEN $6 ELSE published_dandiset_name END
+                     WHERE id=$1 AND track_id=$7")
+                    .bind(id)
+                    .bind(state)
+                    .bind(publication)
+                    .bind(new_publication)
+                    .bind(snapshot)
+                    .bind(name)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            TrackKind::Audit => {
+                sqlx::query("UPDATE audit_bundles SET published_at=$2 WHERE id=$1 AND track_id=$3")
+                    .bind(id)
+                    .bind(publication)
+                    .bind(&track.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn metadata(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+        public_only: bool,
+    ) -> Result<Option<Value>> {
+        let statement = if public_only {
+            "SELECT published_dandiset_snapshot_text FROM v_public_dandiset_metadata
+                WHERE dandiset_id=$1 AND track_id=$2 AND published_dandiset_snapshot_text IS NOT NULL"
+        } else {
+            "SELECT document FROM dandisets WHERE id=$1 AND track_id=$2 AND document IS NOT NULL"
+        };
+        sqlx::query_scalar::<_, String>(statement)
+            .bind(id)
+            .bind(&track.id)
+            .fetch_optional(&self.0)
+            .await?
+            .map(|doc| parse_json(doc.as_bytes()).map_err(Into::into))
+            .transpose()
+    }
+
+    #[cfg(feature = "brick-dandi")]
+    async fn put_metadata(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        mut m: DandisetMetadata,
+    ) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        check_write(&mut tx, credential, track, Some(&m.id)).await?;
+        sqlx::query("INSERT INTO dandisets (id,track_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(&m.id)
+            .bind(&track.id)
+            .execute(&mut *tx)
+            .await?;
+        let old: Option<String> = sqlx::query_scalar(
+            "SELECT document FROM dandisets WHERE id=$1 AND track_id=$2 FOR UPDATE",
+        )
+        .bind(&m.id)
+        .bind(&track.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(old) = &old {
+            merge_unique_metadata(&parse_json(old.as_bytes())?, &mut m.doc);
+        }
+        DandisetMetadata::validate(&m.id, m.doc.clone())?;
+        let document = canonical_text(&m.doc)?;
+        parse_json(document.as_bytes())?;
+        sqlx::query("UPDATE dandisets SET document=$2 WHERE id=$1 AND track_id=$3")
+            .bind(m.id)
+            .bind(document)
+            .bind(&track.id)
+            .execute(&mut *tx)
+            .await?;
+        credential.check_expiry()?;
+        tx.commit().await?;
+        Ok(old.is_none())
+    }
+
+    async fn artifact(
+        &self,
+        track: &TrackConfig,
+        sha: &str,
+        public_only: bool,
+    ) -> Result<Option<Blob>> {
+        let (relation, table, id) = if track.kind == TrackKind::Audit {
+            ("audit_artifacts", "audit_bundles", "bundle_id")
+        } else {
+            ("review_artifacts", "reviews", "review_id")
+        };
+        let sql = format!("SELECT a.path,a.kind,b.data FROM {relation} a JOIN {table} r ON (r.track_id,r.id)=(a.track_id,a.{id})
+            JOIN artifacts b ON a.sha256=b.sha256
+            WHERE a.sha256=$1 AND (NOT $2 OR r.published_at IS NOT NULL) AND a.track_id=$3
+            ORDER BY (a.kind='report_html' OR a.path ~* '\\.html?$') DESC, a.path COLLATE \"C\" DESC LIMIT 1");
+        Ok(sqlx::query_as(&sql)
+            .bind(sha)
+            .bind(public_only)
+            .bind(&track.id)
+            .fetch_optional(&self.0)
+            .await?)
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    async fn put_feedback(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        record: FeedbackRecord,
+        timers: Timers,
+        doc: Value,
+    ) -> Result<bool> {
+        if !track.disclosure {
+            return Err(StoreError::NotFound);
+        }
+        let mut tx = self.0.begin().await?;
+        disclosure_lock(&mut tx, track).await?;
+        check_write(&mut tx, credential, track, Some(&record.subject_id)).await?;
+        let id = &record.feedback_id;
+        let old: Option<String> =
+            sqlx::query_scalar("SELECT document::text FROM feedback WHERE id=$1 AND track_id=$2")
+                .bind(id)
+                .bind(&track.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(old) = &old {
+            let old = parse_json(old.as_bytes())?;
+            FeedbackRecord::check_update(&old, &doc)?;
+            if old == doc {
+                return Ok(false);
+            }
+        }
+        #[cfg(feature = "brick-subject-review")]
+        {
+            let rows: Vec<(String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT id::text,document::text,published_at FROM reviews WHERE id::text=ANY($1) AND track_id=$2",
+        )
+        .bind(&record.subject.review_ids)
+        .bind(&track.id)
+        .fetch_all(&mut *tx)
+        .await?;
+            for (id, review, published) in rows {
+                let review = serde_json::from_value(parse_json(review.as_bytes())?)
+                    .map_err(nexus_core::Error::from)?;
+                record.check_review(&id, &review)?;
+                if published.is_some()
+                    && active_hold(doc["status"].as_str(), timers, nexus_core::now())
+                {
+                    return Err(StoreError::Conflict);
+                }
+            }
+        }
+        sqlx::query("INSERT INTO dandisets (id,track_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(&record.subject_id)
+            .bind(&track.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO feedback VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            ON CONFLICT (track_id,id) DO UPDATE SET document=EXCLUDED.document, status=EXCLUDED.status,
+            first_notified_epoch=EXCLUDED.first_notified_epoch, reminder_due_epoch=EXCLUDED.reminder_due_epoch,
+            publish_eligible_epoch=EXCLUDED.publish_eligible_epoch, extension_until_epoch=EXCLUDED.extension_until_epoch")
+            .bind(id).bind(&record.subject_id).bind(&doc).bind(doc["status"].as_str())
+            .bind(timers.first).bind(timers.due).bind(timers.eligible).bind(timers.extension).bind(&track.id).execute(&mut *tx).await?;
+        for (ordinal, event) in record.events.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO feedback_events VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(ordinal as i64)
+            .bind(nexus_core::epoch(&event.at)?)
+            .bind(&doc["events"][ordinal])
+            .bind(&track.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM feedback_reviews WHERE feedback_id=$1 AND track_id=$2")
+            .bind(id)
+            .bind(&track.id)
+            .execute(&mut *tx)
+            .await?;
+        for review in record.subject.review_ids {
+            sqlx::query("INSERT INTO feedback_reviews VALUES ($1,$2,$3,$4)")
+                .bind(id)
+                .bind(review)
+                .bind(&record.subject_id)
+                .bind(&track.id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        credential.check_expiry()?;
+        tx.commit().await?;
+        Ok(old.is_none())
+    }
+
+    async fn feedback(
+        &self,
+        track: &TrackConfig,
+        dandiset: Option<&str>,
+        public_only: bool,
+    ) -> Result<Vec<Value>> {
+        feedback_docs(&self.0, track, dandiset, public_only).await
+    }
+
+    async fn public_results(
+        &self,
+        track: &TrackConfig,
+        limit: Option<i64>,
+        offset: i64,
+    ) -> Result<Vec<ResultRow>> {
+        let columns = RESULT_COLUMNS
+            .iter()
+            .map(|col| format!("{col}::text"))
+            .collect::<Vec<_>>()
+            .join(",");
+        Ok(sqlx::query_scalar(&format!(
+            r#"SELECT ARRAY[{columns}] FROM v_result_table
+               WHERE track_id=$3 ORDER BY dandiset_id COLLATE "C", review_id COLLATE "C", asset_id COLLATE "C" LIMIT $1 OFFSET $2"#
+        )).bind(limit).bind(offset).bind(&track.id).fetch_all(&self.0).await?)
+    }
+
+    async fn public_impact(&self, track: &TrackConfig) -> Result<Value> {
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let entries = sqlx::query_as::<_, StoredEntry>(&format!(
+            "SELECT {REVIEW_COLS} FROM v_latest_reviews WHERE track_id=$1 ORDER BY dandiset_id COLLATE \"C\", id COLLATE \"C\""
+        )).bind(&track.id).fetch_all(&mut *tx).await?
+            .into_iter().map(StoredEntry::decode).collect::<Result<Vec<_>>>()?;
+        let feedback = feedback_docs(&mut *tx, track, None, true).await?;
+        tx.commit().await?;
+        Ok(impact::score(
+            &entries.iter().collect::<Vec<_>>(),
+            &feedback.iter().collect::<Vec<_>>(),
+        ))
+    }
+}

@@ -1,0 +1,20 @@
+{% if !page.static_mode %}
+<form method="get" class="filters" action="/{{ track.id }}">
+  <label>Search <input type="search" name="q" value="{{ query.q }}"></label>
+  <label>Status <select name="status">
+    <option value="">All statuses</option>
+    {% for status in statuses %}<option value="{{ status }}"{% if query.status.eq_ignore_ascii_case(status) %} selected{% endif %}>{{ status }}</option>{% endfor %}
+  </select></label>
+  <label>Sort <select name="sort">
+    <option value="">Default order</option>
+    <option value="title"{% if query.sort == "title" %} selected{% endif %}>Title A–Z</option>
+    {% if track.kind == nexus_core::TrackKind::Audit %}
+    <option value="oldest"{% if query.sort == "oldest" %} selected{% endif %}>Oldest publication</option>
+    {% else %}
+    <option value="units"{% if query.sort == "units" %} selected{% endif %}>Most units first</option>
+    <option value="status"{% if query.sort == "status" %} selected{% endif %}>Status</option>
+    {% endif %}
+  </select></label>
+  <button type="submit">Apply</button> <a href="/{{ track.id }}">Clear</a>
+</form>
+{% endif %}

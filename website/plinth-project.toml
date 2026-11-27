@@ -1,0 +1,25 @@
+[site]
+title = "Nexus"
+description = "Publish scientific reviews, audits, and verifiable evidence."
+base_url = "/nexus/"
+footer_note = "Nexus is open source under EUPL-1.2."
+
+[[nav]]
+label = "Source"
+href = "https://github.com/caniko/nexus"
+
+[[pages]]
+slug = "index"
+title = "Nexus"
+description = "A publishing platform for scientific impact efforts."
+
+[[pages.sections]]
+type = "hero"
+title = "Nexus"
+tagline = "Publish the evidence behind scientific work."
+subtitle = "Organize reviews and audits into tracks, verify their evidence bundles, and publish results when they are ready."
+
+[[pages.sections.ctas]]
+label = "View source"
+href = "https://github.com/caniko/nexus"
+primary = true

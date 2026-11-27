@@ -1,0 +1,36 @@
+[package]
+name = "nexus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+default-run = "nexus"
+
+[[bin]]
+name = "nexus"
+path = "src/main.rs"
+
+[features]
+default = ["static-export"]
+static-export = ["dep:nexus-server"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+libc = "0.2"
+nexus-core.workspace = true
+nexus-server = { path = "../nexus-server", optional = true, default-features = false, features = ["brick-dandi", "brick-audit", "brick-disclosure"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+hex.workspace = true
+jsonwebtoken = "9.3"
+nexus-server = { path = "../nexus-server", default-features = false, features = ["brick-dandi", "brick-audit", "brick-disclosure"] }
+sha2.workspace = true

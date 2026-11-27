@@ -1,0 +1,29 @@
+[package]
+name = "nexus-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["brick-subject-review", "brick-dandi", "brick-audit", "brick-disclosure"]
+brick-subject-review = []
+brick-dandi = ["brick-subject-review", "dep:html5ever", "dep:jsonschema", "dep:percent-encoding"]
+brick-audit = ["dep:csv"]
+brick-disclosure = ["dep:jsonschema"]
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+csv = { workspace = true, optional = true }
+hex.workspace = true
+html5ever = { version = "0.39", optional = true }
+jsonschema = { version = "0.50", default-features = false, optional = true }
+percent-encoding = { version = "2", optional = true }
+ryu = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror = "2"
+toml.workspace = true
+url.workspace = true

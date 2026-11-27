@@ -1,0 +1,447 @@
+mod oidc;
+
+use crate::{
+    db::{Credential, NexusStore, Principal, Session, StoreError, Token},
+    web::Error,
+};
+use anyhow::{Context, Result, ensure};
+use axum::http::{HeaderMap, HeaderValue, header};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use hmac::{Hmac, Mac};
+use nexus_core::{now, sha256};
+use serde::Serialize;
+use sha2::Sha256;
+use std::{collections::BTreeSet, sync::Arc};
+use subtle::ConstantTimeEq;
+use url::Url;
+
+const SESSION_TTL: i64 = 8 * 3600;
+
+pub struct AuthConfig {
+    pub token_prefix: String,
+    pub issuer: String,
+    pub web_client_id: String,
+    pub upload_client_id: String,
+    pub upload_scope: String,
+    pub web_client_secret: Option<String>,
+    pub redirect: Url,
+    pub session_key: Vec<u8>,
+    pub insecure_cookies: bool,
+    pub reviewer_group: String,
+    pub admin_subjects: BTreeSet<String>,
+}
+
+pub struct Auth {
+    pub config: AuthConfig,
+    oidc: oidc::Oidc,
+    mac: Hmac<Sha256>,
+    store: Arc<dyn NexusStore>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Actor {
+    pub principal_id: String,
+    #[serde(skip)]
+    pub(crate) token_id: Option<String>,
+    #[serde(skip)]
+    token_expires_at: Option<i64>,
+    pub auth_kind: &'static str,
+    pub scopes: Vec<String>,
+    pub track_scope: Option<Vec<String>>,
+    pub subject_allowlist: Option<Vec<String>>,
+}
+
+impl Actor {
+    pub fn credential(&self) -> Credential<'_> {
+        Credential {
+            token_id: self.token_id.as_deref(),
+            token_expires_at: self.token_expires_at,
+            ..Credential::principal(&self.principal_id)
+        }
+    }
+
+    pub fn permits_track(&self, track_id: &str) -> bool {
+        crate::db::permits(self.track_scope.as_deref(), Some(track_id))
+    }
+
+    pub fn permits_subject(&self, subject: Option<&str>) -> bool {
+        crate::db::permits(self.subject_allowlist.as_deref(), subject)
+    }
+}
+
+pub struct Browser {
+    pub principal: Principal,
+    pub session: Session,
+    pub admin: bool,
+}
+
+impl Browser {
+    pub(crate) fn credential(&self) -> Credential<'_> {
+        Credential {
+            session_id: Some(&self.session.id),
+            ..Credential::principal(&self.principal.id)
+        }
+    }
+
+    pub fn reviewer(&self) -> bool {
+        self.admin || self.session.reviewer
+    }
+
+    pub fn csrf(&self, supplied: &str) -> Result<(), Error> {
+        if bool::from(self.session.csrf.as_bytes().ct_eq(supplied.as_bytes())) {
+            Ok(())
+        } else {
+            Err(Error::Forbidden)
+        }
+    }
+}
+
+pub(super) fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).context("OS random source unavailable")?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn encoded_32(value: &str) -> bool {
+    value.len() == 43
+        && URL_SAFE_NO_PAD
+            .decode(value)
+            .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut found = None;
+    for value in headers.get_all(header::COOKIE) {
+        for member in value.to_str().ok()?.split(';') {
+            if let Some((key, val)) = member.trim().split_once('=')
+                && key == name
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
+impl Auth {
+    pub async fn new(config: AuthConfig, store: Arc<dyn NexusStore>) -> Result<Self> {
+        ensure!(
+            config.session_key.len() >= 32,
+            "session signing key must be at least 32 bytes"
+        );
+        ensure!(
+            !config.web_client_id.is_empty()
+                && !config.upload_client_id.is_empty()
+                && config.web_client_id != config.upload_client_id,
+            "OIDC web and upload clients must be distinct"
+        );
+        ensure!(
+            !config.upload_scope.is_empty()
+                && config.upload_scope.bytes().all(|b| b.is_ascii_graphic())
+                && !config.reviewer_group.trim().is_empty(),
+            "invalid authorization configuration"
+        );
+        nexus_core::endpoint(config.redirect.as_str(), config.insecure_cookies)?;
+        ensure!(
+            config.redirect.path() == "/auth/callback" && config.redirect.query().is_none(),
+            "OIDC callback must end with /auth/callback"
+        );
+        let dev = config.insecure_cookies;
+        ensure!(
+            !dev || (config.redirect.scheme() == "http"
+                && config.redirect.host_str() == Some("127.0.0.1")),
+            "insecure cookies require a 127.0.0.1 HTTP callback"
+        );
+        let oidc = oidc::Oidc::discover(&config, dev).await?;
+        let mac = Hmac::new_from_slice(&config.session_key)?;
+        let config = AuthConfig {
+            session_key: Vec::new(),
+            ..config
+        };
+        Ok(Self {
+            oidc,
+            config,
+            mac,
+            store,
+        })
+    }
+
+    fn session_name(&self) -> &'static str {
+        if self.config.insecure_cookies {
+            "nexus_dev_session"
+        } else {
+            "__Host-nexus_session"
+        }
+    }
+
+    fn binding_name(&self) -> &'static str {
+        if self.config.insecure_cookies {
+            "nexus_dev_oidc"
+        } else {
+            "__Host-nexus_oidc"
+        }
+    }
+
+    fn header_cookie(&self, name: &str, value: &str, age: i64) -> HeaderValue {
+        let secure = if self.config.insecure_cookies {
+            ""
+        } else {
+            "; Secure"
+        };
+        HeaderValue::from_str(&format!(
+            "{name}={value}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{secure}"
+        ))
+        .expect("only internal cookie names and values")
+    }
+
+    pub fn clear_session(&self) -> HeaderValue {
+        self.header_cookie(self.session_name(), "", 0)
+    }
+    pub fn clear_binding(&self) -> HeaderValue {
+        self.header_cookie(self.binding_name(), "", 0)
+    }
+
+    pub async fn begin(&self) -> Result<(Url, HeaderValue), Error> {
+        let (url, binding) = self.oidc.begin(&self.config).await.map_err(|err| {
+            tracing::error!(error = ?err, "could not start OIDC login");
+            Error::Unavailable
+        })?;
+        Ok((
+            url,
+            self.header_cookie(
+                self.binding_name(),
+                &binding,
+                oidc::STATE_TTL.as_secs() as i64,
+            ),
+        ))
+    }
+
+    pub async fn callback(
+        &self,
+        headers: &HeaderMap,
+        code: &str,
+        state: &str,
+    ) -> Result<HeaderValue, Error> {
+        let binding = cookie(headers, self.binding_name())
+            .filter(|b| encoded_32(b))
+            .ok_or(Error::Unauthorized)?;
+        let claims = self
+            .oidc
+            .callback(&self.config, code, state, binding)
+            .await
+            .map_err(|err| {
+                tracing::debug!(error = ?err, "OIDC callback failed");
+                Error::Unauthorized
+            })?;
+        let principal = self
+            .store
+            .provision_principal(
+                &random().map_err(Error::internal)?,
+                &self.config.issuer,
+                &claims.sub,
+            )
+            .await?;
+        if principal.disabled_at.is_some() {
+            return Err(Error::Unauthorized);
+        }
+        let raw = random().map_err(Error::internal)?;
+        let mut mac = self.mac.clone();
+        mac.update(raw.as_bytes());
+        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let now = now();
+        self.store
+            .create_session(
+                Session {
+                    id: sha256(raw.as_bytes()),
+                    principal_id: principal.id,
+                    csrf: random().map_err(Error::internal)?,
+                    reviewer: claims.groups.contains(&self.config.reviewer_group),
+                    expires_at: now + SESSION_TTL,
+                },
+                now,
+            )
+            .await?;
+        if let Some(previous) = self.session_id(headers) {
+            self.store.delete_session(&previous).await?;
+        }
+        Ok(self.header_cookie(
+            self.session_name(),
+            &format!("{raw}.{signature}"),
+            SESSION_TTL,
+        ))
+    }
+
+    fn session_id(&self, headers: &HeaderMap) -> Option<String> {
+        let (raw, signature) = cookie(headers, self.session_name())?.split_once('.')?;
+        if !encoded_32(raw) || !encoded_32(signature) {
+            return None;
+        }
+        let mut mac = self.mac.clone();
+        mac.update(raw.as_bytes());
+        mac.verify_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?)
+            .ok()?;
+        Some(sha256(raw.as_bytes()))
+    }
+
+    pub async fn browser(&self, headers: &HeaderMap) -> Result<Option<Browser>, Error> {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return Err(Error::Forbidden);
+        }
+        let Some(id) = self.session_id(headers) else {
+            return Ok(None);
+        };
+        let Some(session) = self
+            .store
+            .session(&id)
+            .await?
+            .filter(|s| s.expires_at > now())
+        else {
+            return Ok(None);
+        };
+        let Some(principal) = self
+            .store
+            .principal(&session.principal_id)
+            .await?
+            .filter(|p| p.disabled_at.is_none() && p.issuer == self.config.issuer)
+        else {
+            return Ok(None);
+        };
+        let admin = self.config.admin_subjects.contains(&principal.subject);
+        Ok(Some(Browser {
+            principal,
+            session,
+            admin,
+        }))
+    }
+
+    pub async fn actor(&self, headers: &HeaderMap) -> Result<Actor, Error> {
+        let mut headers = headers.get_all(header::AUTHORIZATION).iter();
+        let raw = headers
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+            .map(|(_, t)| t)
+            .filter(|t| !t.is_empty() && t.len() <= 16 * 1024)
+            .ok_or(Error::Unauthorized)?;
+        if headers.next().is_some() {
+            return Err(Error::Unauthorized);
+        }
+        let actor = if let Some(token) = raw.strip_prefix(&self.config.token_prefix) {
+            let (id, secret) = token.split_once('_').ok_or(Error::Unauthorized)?;
+            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || !encoded_32(secret) {
+                return Err(Error::Unauthorized);
+            }
+            let candidate = sha256(secret.as_bytes());
+            let token = self.store.token(id).await?.ok_or(Error::Unauthorized)?;
+            if !bool::from(token.digest.as_bytes().ct_eq(candidate.as_bytes()))
+                || token.revoked_at.is_some()
+                || token.expires_at.is_some_and(|t| t <= now())
+            {
+                return Err(Error::Unauthorized);
+            }
+            let principal = self.store.principal(&token.principal_id).await?;
+            let principal = active(principal)?;
+            Actor {
+                principal_id: principal.id,
+                token_id: Some(token.id),
+                token_expires_at: None,
+                auth_kind: "workload",
+                scopes: token.scopes,
+                track_scope: token.track_scope,
+                subject_allowlist: token.subject_allowlist,
+            }
+        } else {
+            let claims = self.oidc.access(&self.config, raw).await.map_err(|err| {
+                tracing::debug!(error = ?err, "OIDC access token validation failed");
+                Error::Unauthorized
+            })?;
+            let principal = active(
+                self.store
+                    .principal_by_subject(&self.config.issuer, &claims.sub)
+                    .await?,
+            )?;
+            Actor {
+                principal_id: principal.id,
+                token_id: None,
+                token_expires_at: Some(i64::try_from(claims.exp).map_err(|_| Error::Unauthorized)?),
+                auth_kind: "oidc",
+                scopes: claims
+                    .scope
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(' ')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                track_scope: None,
+                subject_allowlist: None,
+            }
+        };
+        if !actor.scopes.contains(&self.config.upload_scope) {
+            return Err(Error::Forbidden);
+        }
+        Ok(actor)
+    }
+
+    pub async fn mint(
+        &self,
+        actor: Credential<'_>,
+        track_scope: Option<Vec<String>>,
+        subject_allowlist: Option<Vec<String>>,
+        expires_at: Option<i64>,
+    ) -> Result<String, Error> {
+        for list in [&track_scope, &subject_allowlist].into_iter().flatten() {
+            if list.len() > 256
+                || list.iter().any(|id| {
+                    id.is_empty()
+                        || id.len() > 128
+                        || !id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                })
+            {
+                return Err(Error::Bad("invalid token scope"));
+            }
+        }
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|err| {
+            tracing::error!(error = ?err, "could not generate workload token ID");
+            Error::Unavailable
+        })?;
+        let id = hex::encode(id);
+        let secret = random().map_err(Error::internal)?;
+        self.store
+            .create_token(
+                actor,
+                Token {
+                    id: id.clone(),
+                    principal_id: actor.principal_id.to_owned(),
+                    digest: sha256(secret.as_bytes()),
+                    scopes: vec![self.config.upload_scope.clone()],
+                    track_scope,
+                    subject_allowlist,
+                    expires_at,
+                    revoked_at: None,
+                },
+            )
+            .await
+            .map_err(|e| {
+                if matches!(e, StoreError::NotFound) {
+                    Error::Unauthorized
+                } else {
+                    e.into()
+                }
+            })?;
+        Ok(format!("{}{id}_{secret}", self.config.token_prefix))
+    }
+}
+
+fn active(principal: Option<Principal>) -> Result<Principal, Error> {
+    principal
+        .filter(|p| p.disabled_at.is_none())
+        .ok_or(Error::Unauthorized)
+}

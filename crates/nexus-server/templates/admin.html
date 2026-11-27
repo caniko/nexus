@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Reviewer console · {{ page.site.title }}{% endblock %}
+{% block content %}
+<h1>Reviewer console</h1>
+<p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a></p>
+<ul>{% for track in tracks %}<li><a href="/admin/{{ track.id }}">{{ track.title }}</a></li>{% endfor %}</ul>
+<h2>Reviews</h2>
+<ul>{% for row in reviews %}{% let entry = row.entry %}
+<li><a href="/{{ entry.track_id }}/reviews/{{ entry.id }}">{{ entry.id }}</a> · {{ entry.state }}{% if entry.published_at.is_some() %} · Published{% endif %}
+  <form method="post" action="/admin/{{ entry.track_id }}/reviews/{{ entry.id }}/state">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if entry.published_at.is_some() %}
+    <button name="action" value="unpublish">Unpublish</button>
+    {% else %}
+    <button name="action" value="accept">Accept</button><button name="action" value="reject">Reject</button>
+    {% if entry.state == "accepted" %}
+      <input type="hidden" name="dandiset_meta_sha256" value="{{ row.metadata_sha }}">
+      {% if !row.metadata_sha.is_empty() %}
+      <p>Review <a href="#metadata-{{ entry.track_id }}-{{ row.metadata_sha }}">metadata revision {{ row.metadata_sha }}</a> before publishing.</p>
+      {% endif %}
+      {% if admin && row.disclosure %}
+      <label><input type="checkbox" name="override_hold" value="true"> Override active disclosure hold</label>
+      <label>Override reason <input name="override_reason"></label>
+      {% endif %}
+      <button name="action" value="publish">Publish</button>
+    {% endif %}
+    {% endif %}
+  </form></li>
+{% else %}<li>No reviews queued.</li>{% endfor %}</ul>
+{% for (track, id, sha, doc) in metadata %}
+<details class="fullnote" id="metadata-{{ track }}-{{ sha }}"><summary>{{ track }} / {{ id }} metadata · <code class="hash">{{ sha }}</code></summary><pre>{{ doc }}</pre></details>
+{% endfor %}
+{% if let Some(track) = disclosure_track %}
+<h2>Disclosure queue</h2>
+<ul>{% for item in disclosure %}
+  <li><strong>{{ item.id }} · {{ item.bucket }}</strong> ({{ item.status }}). Reminder: {{ item.reminder_due }}. Grace ends: {{ item.eligible }}.</li>
+{% else %}<li>No disclosure records.</li>{% endfor %}</ul>
+<form method="post" action="/admin/{{ track.id }}/feedback">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="feedback">Record feedback for {{ track.title }} (complete <a href="/{{ track.id }}/schema/feedback-1.json">v1 JSON document</a>)</label>
+  <textarea id="feedback" name="record" rows="7" required></textarea>
+  <button>Save feedback record</button>
+</form>
+{% endif %}
+<h2>Audit bundles</h2>
+<ul>{% for entry in audits %}
+<li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.id }}</a>
+  <form method="post" action="/admin/{{ entry.track_id }}/bundles/{{ entry.id }}/publish">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if entry.published_at.is_some() %}<button name="action" value="unpublish">Unpublish</button>
+    {% else %}<button name="action" value="publish">Publish</button>{% endif %}
+  </form></li>
+{% else %}<li>No bundles queued.</li>{% endfor %}</ul>
+{% if admin %}
+<h2>Offboard a principal</h2>
+<form method="post" action="/admin/principals/disable">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label for="disable-principal">Principal ID to disable</label><input id="disable-principal" name="principal" required>
+  <button>Disable principal</button>
+</form>
+{% endif %}
+{% endblock %}

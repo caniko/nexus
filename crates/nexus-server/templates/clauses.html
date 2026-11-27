@@ -1,0 +1,12 @@
+<ul class="clauses">
+{% for finding in findings %}
+  <li class="fired"><span class="tag fired">Fired</span> <strong>{{ finding.code }}</strong>
+  {% if finding.verified %}<span class="tag pass">Human verified</span>{% else %}<span class="tag marginal">Not human verified</span>{% endif %}
+  {{ finding.statement|safe }}
+  <dl class="kv"><dt>Clause ID</dt><dd>{{ finding.id }}</dd><dt>Metric</dt><dd>{{ finding.metric }}</dd><dt>Units</dt><dd>{{ finding.units }}</dd></dl>
+  {% for (hash, pointer) in finding.evidence %}<p>Evidence: <a download href="/{{ track.id }}/artifacts/{{ hash }}">{{ pointer }}</a> · <code class="hash">{{ hash }}</code></p>{% endfor %}
+  </li>
+{% else %}
+  <li class="ok"><span class="tag pass">No findings recorded</span> This does not establish that every possible check passed.</li>
+{% endfor %}
+</ul>

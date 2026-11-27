@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="eyebrow">Published evidence · Overview</p>
+<h1>{{ page.site.title }}</h1>
+<p class="lede">{{ page.site.tagline }}</p>
+{% include "counts.html" %}
+<figure class="plot">{{ plot|safe }}<figcaption>Published portfolio coverage. A subject in more than one track is counted per track. <span class="leg">● Published count</span></figcaption></figure>
+<h2>Ledgers</h2>
+<div class="cardrow tartan-responsive-grid">
+  {% for track in page.navigation %}
+  <article class="mini tartan-surface"><h3><a href="/{{ track.id }}">{{ track.title }}</a></h3><p>{{ track.description }}</p><a href="/{{ track.id }}/method">Track methodology</a></article>
+  {% else %}
+  <p>No ledgers are enabled.</p>
+  {% endfor %}
+</div>
+{% endblock %}

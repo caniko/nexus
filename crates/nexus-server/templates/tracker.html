@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{{ track.title }} · {{ page.site.title }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">Overview</a> / Review ledger</p>
+<h1>{{ track.title }}</h1>
+<p class="lede">{{ track.description }}</p>
+<p class="links"><a href="/{{ track.id }}/method">Method</a> · <a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+{% include "counts.html" %}
+<h2>Scientific impact</h2>
+<figure class="plot">{{ plot|safe }}<figcaption>Published findings and verification{% if track.disclosure %}, with disclosure notifications shown separately{% endif %}. <span class="leg">● Recorded count</span></figcaption></figure>
+<p class="aside">Each refractory metric uses only good units from assets that reported that measurement. Unmeasured values are N/A.</p>
+<details class="fullnote"><summary>Full impact scorecard</summary>
+  <dl class="kv">{% for (label, value) in score %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+</details>
+<p class="links"><a href="/{{ track.id }}/data/results.tsv">Raw results (TSV)</a> · <a href="/{{ track.id }}/data/results.spreadsheet.tsv">Spreadsheet-safe results</a> · <a href="/{{ track.id }}/data/impact.json">Impact (JSON)</a></p>
+<h2>Published review results</h2>
+{% include "filters.html" %}
+<div class="scroll" tabindex="0" role="region" aria-label="Published review results">
+<table class="ledger">
+<thead><tr><th scope="col">Subject</th><th scope="col">Version</th><th scope="col">Asset</th><th scope="col">Open status</th><th scope="col">Units before</th><th scope="col">Good before</th></tr></thead>
+<tbody>{% for row in rows %}
+<tr><td><a href="/{{ track.id }}/{{ subject_route }}/{{ row.id }}">{{ row.name }}</a></td><td>{{ row.version }}</td>
+<td><a href="/{{ track.id }}/reviews/{{ row.review }}">{{ row.path }}</a>
+  <details><summary>Record ID</summary><code class="hash">{{ row.review }}</code></details></td>
+<td><span class="tag {{ row.open }}">{{ row.open }}</span></td><td class="num">{{ row.units }}</td><td class="num">{{ row.good }}</td></tr>
+{% else %}<tr><td colspan="6">No published results match this view.</td></tr>{% endfor %}</tbody>
+</table>
+</div>
+{% if previous.is_some() || next.is_some() %}
+<nav aria-label="Result pages">
+  {% if let Some(url) = previous %}<a href="{{ url }}">Previous results</a>{% endif %}
+  {% if let Some(url) = next %}<a href="{{ url }}">Next results</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,628 @@
+use super::*;
+#[cfg(feature = "brick-dandi")]
+use nexus_core::bundle::merge_unique_metadata;
+use nexus_core::parse_json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::sync::RwLock;
+
+#[derive(Default)]
+pub struct MemoryStore(RwLock<Data>);
+
+#[derive(Default)]
+struct Data {
+    principals: HashMap<String, Principal>,
+    by_subject: HashMap<(String, String), String>,
+    sessions: HashMap<String, Session>,
+    tokens: BTreeMap<String, Token>,
+    tracks: HashMap<String, TrackData>,
+    artifacts: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct TrackData {
+    reviews: BTreeMap<String, Entry>,
+    metadata: HashMap<String, Value>,
+    snapshots: HashMap<String, Snapshot>,
+    publication_order: usize,
+    #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
+    canonical: HashMap<String, String>,
+    #[cfg(feature = "brick-disclosure")]
+    feedback: BTreeMap<String, (FeedbackRecord, Timers, Value)>,
+}
+
+struct Snapshot {
+    order: usize,
+    text: Option<String>,
+    name: Option<String>,
+}
+
+impl Data {
+    fn check_credential(&self, credential: Credential<'_>) -> Result<()> {
+        credential.check_expiry()?;
+        if self
+            .principals
+            .get(credential.principal_id)
+            .is_none_or(|p| p.disabled_at.is_some())
+            || credential.session_id.is_some_and(|id| {
+                self.sessions.get(id).is_none_or(|s| {
+                    s.principal_id != credential.principal_id || s.expires_at <= nexus_core::now()
+                })
+            })
+            || credential.token_id.is_some_and(|id| {
+                self.tokens.get(id).is_none_or(|t| {
+                    t.principal_id != credential.principal_id
+                        || t.revoked_at.is_some()
+                        || t.expires_at.is_some_and(|at| at <= nexus_core::now())
+                })
+            })
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "brick-subject-review",
+        feature = "brick-audit",
+        feature = "brick-disclosure"
+    ))]
+    fn check_write(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        subject: Option<&str>,
+    ) -> Result<()> {
+        self.check_credential(credential)?;
+        if let Some(id) = credential.token_id {
+            self.tokens[id].check_scope(&track.id, subject)?;
+        }
+        Ok(())
+    }
+}
+
+impl TrackData {
+    fn snapshot(&self, id: &str) -> Option<&Snapshot> {
+        self.reviews
+            .values()
+            .filter(|r| r.dandiset_id.as_deref() == Some(id))
+            .filter_map(|r| self.snapshots.get(&r.id))
+            .max_by_key(|snapshot| snapshot.order)
+    }
+
+    fn latest(&self) -> Vec<&Entry> {
+        let superseded: HashSet<_> = self
+            .reviews
+            .values()
+            .filter(|r| r.published_at.is_some())
+            .filter_map(|r| r.document["supersedes"].as_str())
+            .collect();
+        let mut latest: Vec<_> = self
+            .reviews
+            .values()
+            .filter(|r| r.published_at.is_some() && !superseded.contains(r.id.as_str()))
+            .collect();
+        latest.sort_unstable_by_key(|r| (&r.dandiset_id, &r.id));
+        latest
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    fn feedback_is_public(&self, record: &FeedbackRecord, doc: &Value) -> bool {
+        matches!(
+            doc["status"].as_str(),
+            Some("republished" | "no_response_published")
+        ) && record.subject.review_ids.iter().all(|id| {
+            self.reviews.get(id).is_some_and(|r| {
+                r.published_at.is_some() && r.dandiset_id.as_ref() == Some(&record.subject_id)
+            })
+        })
+    }
+}
+
+#[async_trait]
+impl NexusStore for MemoryStore {
+    async fn ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>> {
+        let d = self.0.read().await;
+        Ok(d.by_subject
+            .get(&(issuer.to_owned(), subject.to_owned()))
+            .and_then(|id| d.principals.get(id))
+            .cloned())
+    }
+
+    async fn principal(&self, id: &str) -> Result<Option<Principal>> {
+        Ok(self.0.read().await.principals.get(id).cloned())
+    }
+
+    async fn provision_principal(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Principal> {
+        let mut d = self.0.write().await;
+        let key = (issuer.to_owned(), subject.to_owned());
+        if let Some(id) = d.by_subject.get(&key) {
+            return Ok(d.principals[id].clone());
+        }
+        if d.principals.contains_key(id) {
+            return Err(StoreError::Conflict);
+        }
+        let principal = Principal {
+            id: id.to_owned(),
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+            disabled_at: None,
+        };
+        d.by_subject.insert(key, id.to_owned());
+        d.principals.insert(id.to_owned(), principal.clone());
+        Ok(principal)
+    }
+
+    async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        let mut d = self.0.write().await;
+        d.check_credential(actor)?;
+        d.principals
+            .get_mut(id)
+            .ok_or(StoreError::NotFound)?
+            .disabled_at
+            .get_or_insert(now);
+        d.sessions.retain(|_, session| session.principal_id != id);
+        Ok(())
+    }
+
+    async fn create_session(&self, value: Session, now: i64) -> Result<()> {
+        let mut d = self.0.write().await;
+        d.sessions.retain(|_, s| s.expires_at > now);
+        if d.sessions.contains_key(&value.id) {
+            return Err(StoreError::Conflict);
+        }
+        if d.principals
+            .get(&value.principal_id)
+            .is_none_or(|p| p.disabled_at.is_some())
+        {
+            return Err(StoreError::NotFound);
+        }
+        d.sessions.insert(value.id.clone(), value);
+        Ok(())
+    }
+
+    async fn session(&self, id: &str) -> Result<Option<Session>> {
+        Ok(self.0.read().await.sessions.get(id).cloned())
+    }
+
+    async fn delete_session(&self, id: &str) -> Result<()> {
+        self.0.write().await.sessions.remove(id);
+        Ok(())
+    }
+
+    async fn create_token(&self, actor: Credential<'_>, token: Token) -> Result<()> {
+        let mut d = self.0.write().await;
+        d.check_credential(actor)?;
+        if token.principal_id != actor.principal_id {
+            return Err(StoreError::Unauthorized);
+        }
+        if d.tokens.contains_key(&token.id) {
+            return Err(StoreError::Conflict);
+        }
+        d.tokens.insert(token.id.clone(), token);
+        Ok(())
+    }
+
+    async fn token(&self, id: &str) -> Result<Option<Token>> {
+        Ok(self.0.read().await.tokens.get(id).cloned())
+    }
+
+    async fn tokens(&self, principal: &str) -> Result<Vec<Token>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .tokens
+            .values()
+            .filter(|t| t.principal_id == principal)
+            .cloned()
+            .collect())
+    }
+
+    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        let mut d = self.0.write().await;
+        d.check_credential(actor)?;
+        d.tokens
+            .get_mut(id)
+            .filter(|t| t.principal_id == actor.principal_id)
+            .ok_or(StoreError::NotFound)?
+            .revoked_at
+            .get_or_insert(now);
+        Ok(())
+    }
+
+    #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
+    async fn put(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        value: Package,
+    ) -> Result<bool> {
+        let (id, upload, files) = value.parts(track.kind)?;
+        let canonical = value.canonical_json();
+        let mut data = self.0.write().await;
+        data.check_write(credential, track, value.subject())?;
+        let Data {
+            tracks, artifacts, ..
+        } = &mut *data;
+        let d = tracks.entry(track.id.clone()).or_default();
+        if let Some(old) = d.canonical.get(id) {
+            return replay(old, canonical);
+        }
+        let dandiset_id = value.subject().map(str::to_owned);
+        #[cfg(feature = "brick-subject-review")]
+        if let Some(r) = value.review() {
+            let ident = &r.review.dandiset.id;
+            #[cfg(feature = "brick-disclosure")]
+            for (record, _, _) in d
+                .feedback
+                .values()
+                .filter(|(record, _, _)| record.subject.review_ids.iter().any(|rid| rid == id))
+            {
+                record.check_review(id, &r.review)?;
+            }
+            if let Some(supersedes) = &r.review.supersedes
+                && d.reviews
+                    .get(supersedes)
+                    .and_then(|r| r.dandiset_id.as_ref())
+                    != Some(ident)
+            {
+                return Err(StoreError::Conflict);
+            }
+        }
+        credential.check_expiry()?;
+        for file in files {
+            artifacts
+                .entry(file.sha256.clone())
+                .or_insert_with(|| upload.files[&file.path].clone());
+        }
+        d.reviews.insert(
+            id.to_owned(),
+            Entry {
+                track_id: track.id.clone(),
+                id: id.to_owned(),
+                owner: credential.principal_id.to_owned(),
+                dandiset_id,
+                state: "pending".into(),
+                published_at: None,
+                document: upload.doc.clone(),
+            },
+        );
+        d.canonical.insert(id.to_owned(), canonical.to_owned());
+        Ok(true)
+    }
+
+    async fn entries(
+        &self,
+        track: &TrackConfig,
+        public_only: bool,
+        dandiset: Option<&str>,
+    ) -> Result<Vec<Entry>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .tracks
+            .get(&track.id)
+            .into_iter()
+            .flat_map(|d| d.reviews.values())
+            .filter(|e| {
+                (!public_only || e.published_at.is_some())
+                    && dandiset.is_none_or(|id| e.dandiset_id.as_deref() == Some(id))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn entry(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+        public_only: bool,
+    ) -> Result<Option<Entry>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .tracks
+            .get(&track.id)
+            .and_then(|d| d.reviews.get(id))
+            .filter(|e| !public_only || e.published_at.is_some())
+            .cloned())
+    }
+
+    async fn moderate(
+        &self,
+        actor: Credential<'_>,
+        track: &TrackConfig,
+        id: &str,
+        action: Action,
+        now: i64,
+        approval: PublicationApproval<'_>,
+    ) -> Result<()> {
+        let mut data = self.0.write().await;
+        data.check_credential(actor)?;
+        let d = data.tracks.get_mut(&track.id).ok_or(StoreError::NotFound)?;
+        let entry = d.reviews.get(id).ok_or(StoreError::NotFound)?;
+        #[cfg(feature = "brick-disclosure")]
+        let open = track.disclosure
+            && matches!(action, Action::Publish)
+            && d.feedback.values().any(|(record, timers, doc)| {
+                entry.dandiset_id.as_ref() == Some(&record.subject_id)
+                    && record.subject.review_ids.iter().any(|v| v == id)
+                    && active_hold(doc["status"].as_str(), *timers, now)
+            });
+        #[cfg(not(feature = "brick-disclosure"))]
+        let open = false;
+        let override_by = open.then(|| override_hold(&approval)).flatten();
+        let (state, publication) = transition(
+            entry,
+            track.kind,
+            action,
+            now,
+            open && override_by.is_none(),
+        )?;
+        if track.kind != TrackKind::Audit {
+            if publication.is_none() {
+                d.snapshots.remove(id);
+            } else if entry.published_at.is_none() {
+                let doc = entry
+                    .dandiset_id
+                    .as_ref()
+                    .and_then(|ident| d.metadata.get(ident));
+                let text = approve_snapshot(
+                    doc.map(canonical_text).transpose()?,
+                    approval.dandiset_meta_sha256,
+                )?;
+                let name = doc.and_then(snapshot_name);
+                d.publication_order += 1;
+                let order = d.publication_order;
+                d.snapshots
+                    .insert(id.to_owned(), Snapshot { order, text, name });
+            }
+        }
+        let entry = d.reviews.get_mut(id).ok_or(StoreError::NotFound)?;
+        entry.state = state.to_owned();
+        entry.published_at = publication;
+        if override_by.is_some() {
+            tracing::info!(
+                principal = actor.principal_id,
+                track = track.id,
+                review = id,
+                at = now,
+                "review disclosure hold overridden"
+            );
+        }
+        Ok(())
+    }
+
+    async fn metadata(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+        public_only: bool,
+    ) -> Result<Option<Value>> {
+        let data = self.0.read().await;
+        let Some(d) = data.tracks.get(&track.id) else {
+            return Ok(None);
+        };
+        if public_only {
+            d.snapshot(id)
+                .and_then(|snapshot| snapshot.text.as_deref())
+                .map(|doc| parse_json(doc.as_bytes()).map_err(Into::into))
+                .transpose()
+        } else {
+            Ok(d.metadata.get(id).cloned())
+        }
+    }
+
+    #[cfg(feature = "brick-dandi")]
+    async fn put_metadata(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        mut metadata: DandisetMetadata,
+    ) -> Result<bool> {
+        let mut data = self.0.write().await;
+        data.check_write(credential, track, Some(&metadata.id))?;
+        let d = data.tracks.entry(track.id.clone()).or_default();
+        if let Some(old) = d.metadata.get(&metadata.id) {
+            merge_unique_metadata(old, &mut metadata.doc);
+        }
+        DandisetMetadata::validate(&metadata.id, metadata.doc.clone())?;
+        let canonical = canonical_text(&metadata.doc)?;
+        let document = parse_json(canonical.as_bytes())?;
+        credential.check_expiry()?;
+        Ok(d.metadata.insert(metadata.id, document).is_none())
+    }
+
+    async fn artifact(
+        &self,
+        track: &TrackConfig,
+        sha: &str,
+        public_only: bool,
+    ) -> Result<Option<Blob>> {
+        let d = self.0.read().await;
+        let row = d
+            .tracks
+            .get(&track.id)
+            .into_iter()
+            .flat_map(|d| d.reviews.values())
+            .filter(|e| !public_only || e.published_at.is_some())
+            .filter_map(|e| e.document["files"].as_array())
+            .flatten()
+            .filter(|f| f["sha256"] == sha)
+            .max_by_key(|f| {
+                (
+                    f["kind"] == "report_html" || f["path"].as_str().is_some_and(is_html),
+                    f["path"].as_str(),
+                )
+            });
+        Ok(row.and_then(|row| {
+            Some(Blob {
+                path: row["path"].as_str()?.to_owned(),
+                kind: row["kind"].as_str()?.to_owned(),
+                data: d.artifacts.get(sha)?.clone(),
+            })
+        }))
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    async fn put_feedback(
+        &self,
+        credential: Credential<'_>,
+        track: &TrackConfig,
+        record: FeedbackRecord,
+        timers: Timers,
+        doc: Value,
+    ) -> Result<bool> {
+        if !track.disclosure {
+            return Err(StoreError::NotFound);
+        }
+        let mut data = self.0.write().await;
+        data.check_write(credential, track, Some(&record.subject_id))?;
+        let d = data.tracks.entry(track.id.clone()).or_default();
+        if let Some((_, _, old)) = d.feedback.get(&record.feedback_id) {
+            FeedbackRecord::check_update(old, &doc)?;
+            if old == &doc {
+                return Ok(false);
+            }
+        }
+        #[cfg(feature = "brick-subject-review")]
+        for id in &record.subject.review_ids {
+            if let Some(entry) = d.reviews.get(id) {
+                let review = serde_json::from_value(entry.document.clone())
+                    .map_err(nexus_core::Error::from)?;
+                record.check_review(id, &review)?;
+                if entry.published_at.is_some()
+                    && active_hold(doc["status"].as_str(), timers, nexus_core::now())
+                {
+                    return Err(StoreError::Conflict);
+                }
+            }
+        }
+        credential.check_expiry()?;
+        Ok(d.feedback
+            .insert(record.feedback_id.clone(), (record, timers, doc))
+            .is_none())
+    }
+
+    async fn feedback(
+        &self,
+        track: &TrackConfig,
+        dandiset: Option<&str>,
+        public_only: bool,
+    ) -> Result<Vec<Value>> {
+        #[cfg(not(feature = "brick-disclosure"))]
+        {
+            let _ = (track, dandiset, public_only);
+            Ok(vec![])
+        }
+        #[cfg(feature = "brick-disclosure")]
+        {
+            let data = self.0.read().await;
+            let Some(d) = data.tracks.get(&track.id).filter(|_| track.disclosure) else {
+                return Ok(vec![]);
+            };
+            Ok(d.feedback
+                .values()
+                .filter(|(record, _, f)| {
+                    dandiset.is_none_or(|id| record.subject_id == id)
+                        && (!public_only || d.feedback_is_public(record, f))
+                })
+                .map(|(_, _, doc)| doc.clone())
+                .collect())
+        }
+    }
+
+    async fn public_results(
+        &self,
+        track: &TrackConfig,
+        limit: Option<i64>,
+        offset: i64,
+    ) -> Result<Vec<ResultRow>> {
+        let data = self.0.read().await;
+        let Some(d) = data.tracks.get(&track.id) else {
+            return Ok(vec![]);
+        };
+        let mut names = HashMap::new();
+        let cell = |v: &Value| match v {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => Some(v.to_string()),
+        };
+        d.latest()
+            .into_iter()
+            .flat_map(|r| {
+                let mut assets: Vec<_> = items(&r.document["assets"]).iter().collect();
+                assets.sort_unstable_by_key(|a| a["asset_id"].as_str());
+                assets.into_iter().map(move |a| (r, a))
+            })
+            .skip(offset as usize)
+            .take(limit.map_or(usize::MAX, |n| n as usize))
+            .map(|(r, asset)| {
+                let doc = &r.document;
+                let id = r.dandiset_id.as_deref().expect("review has Dandiset");
+                let name = names
+                    .entry(id)
+                    .or_insert_with(|| d.snapshot(id).and_then(|snapshot| snapshot.name.as_ref()));
+                let findings = || {
+                    items(&doc["findings"])
+                        .iter()
+                        .filter(|f| f["asset_id"] == asset["asset_id"])
+                };
+                Ok(RESULT_COLUMNS
+                    .iter()
+                    .map(|&column| match column {
+                        "review_id" => Some(r.id.clone()),
+                        "dandiset_id" => Some(id.to_owned()),
+                        "dandiset_name" => name
+                            .cloned()
+                            .or_else(|| cell(&doc["dandiset"]["name"]))
+                            .or_else(|| Some(id.to_owned())),
+                        "version" => cell(&doc["dandiset"]["version"]),
+                        "created_at" | "mode" => cell(&doc[column]),
+                        "n_findings" => Some(findings().count().to_string()),
+                        "n_verified_findings" => Some(
+                            findings()
+                                .filter(|f| f["human_verified"] == true)
+                                .count()
+                                .to_string(),
+                        ),
+                        _ => cell(&asset[column]),
+                    })
+                    .collect())
+            })
+            .collect()
+    }
+
+    async fn public_impact(&self, track: &TrackConfig) -> Result<Value> {
+        let data = self.0.read().await;
+        let Some(d) = data.tracks.get(&track.id) else {
+            return Ok(impact::score(&[], &[]));
+        };
+        #[cfg(feature = "brick-disclosure")]
+        let feedback: Vec<_> = d
+            .feedback
+            .values()
+            .filter(|(record, _, doc)| track.disclosure && d.feedback_is_public(record, doc))
+            .map(|(_, _, doc)| doc)
+            .collect();
+        #[cfg(not(feature = "brick-disclosure"))]
+        let feedback = vec![];
+        Ok(impact::score(&d.latest(), &feedback))
+    }
+}
+
+pub(super) fn is_html(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}

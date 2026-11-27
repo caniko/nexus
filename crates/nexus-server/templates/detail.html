@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · {{ page.site.title }}{% endblock %}
+{% block content %}
+<p class="crumb"><a href="/">Overview</a> / <a href="/{{ track.id }}">{{ track.short_title }}</a>
+{% if let Some(dataset) = dandiset_id %} / <a href="/{{ track.id }}/{{ subject_route }}/{{ dataset }}">Subject {{ dataset }}</a>{% endif %}</p>
+<h1>{{ title }}</h1>
+<div class="cardrow tartan-responsive-grid">
+  <div class="mini tartan-surface"><span class="eyebrow">Publication</span><br><span class="tag {% if status == "Published" %}pass{% else %}marginal{% endif %}">{{ status }}</span></div>
+  <div class="mini tartan-surface"><span class="eyebrow">Artifacts</span><br><span class="num">{{ artifacts.len() }}</span></div>
+  {% if !assets.is_empty() %}<div class="mini tartan-surface"><span class="eyebrow">Reviewed assets</span><br><span class="num">{{ assets.len() }}</span></div>{% endif %}
+</div>
+<h2>Provenance</h2>
+<dl class="kv"><dt>SHA-256</dt><dd><code class="hash">{{ id }}</code></dd>
+  {% for (label, value) in provenance %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
+</dl>
+<p class="aside">To verify the manifest or its artifacts, follow the <a href="/{{ track.id }}/method">track methodology</a>. The digest identifies this record; it is not an endorsement of every result.</p>
+<section aria-label="Report" class="report">{{ report|safe }}</section>
+{% if !findings.is_empty() || !assets.is_empty() %}
+<h2>QC findings</h2>
+{% include "clauses.html" %}
+{% endif %}
+{% if !assets.is_empty() %}
+<h2>Asset QC and curation</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Asset QC and curation">
+<table class="ledger">
+<thead><tr><th scope="col">Asset</th><th scope="col">Status</th><th scope="col">Evidence</th><th scope="col">Before</th><th scope="col">After</th>
+<th scope="col">Contaminated good units</th><th scope="col">Screen-flagged good units</th><th scope="col">Merge / split / remove / relabel</th></tr></thead>
+<tbody>{% for asset in assets %}<tr><th scope="row">{{ asset.path }}</th><td><span class="tag {{ asset.status }}">{{ asset.status }}</span></td><td>{{ asset.evidence }}</td><td class="num">{{ asset.before }}</td>
+<td class="num">{{ asset.after }}</td><td class="num">{{ asset.measured }}</td><td class="num">{{ asset.screened }}</td><td class="num">{{ asset.changes }}</td></tr>{% endfor %}</tbody>
+</table>
+</div>
+{% endif %}
+{% for metric in metrics %}
+<h2>Metrics · {{ metric.name }}</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Metrics: {{ metric.name }}">
+  <table class="ledger">
+    <thead><tr>{% for heading in metric.headings %}<th scope="col">{{ heading }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for row in metric.rows %}<tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table>
+</div>
+{% endfor %}
+<h2>Artifacts</h2><ul>{% for (path, hash) in artifacts %}<li><a download="{{ path }}" href="/{{ track.id }}/artifacts/{{ hash }}">{{ path }}</a> · <code class="hash">{{ hash }}</code></li>{% endfor %}</ul>
+{% include "citation.html" %}
+<details class="fullnote"><summary>Raw canonical JSON</summary><pre>{{ raw }}</pre></details>
+{% endblock %}

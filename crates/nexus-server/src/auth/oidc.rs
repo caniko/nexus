@@ -1,0 +1,438 @@
+use super::{AuthConfig, random};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation, decode,
+    errors::ErrorKind,
+    jwk::{Jwk, KeyAlgorithm, KeyOperations, PublicKeyUse},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+use url::Url;
+
+const KEY_TTL: Duration = Duration::from_secs(600);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+pub(super) const STATE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Deserialize)]
+struct Discovery {
+    issuer: String,
+    authorization_endpoint: String,
+    token_endpoint: String,
+    jwks_uri: String,
+    #[serde(default)]
+    code_challenge_methods_supported: Vec<String>,
+}
+
+struct Pending {
+    nonce: String,
+    verifier: String,
+    binding: String,
+    expires: Instant,
+}
+
+struct KeyCache {
+    keys: HashMap<String, (Algorithm, DecodingKey)>,
+    fetched: Instant,
+    attempted: Option<Instant>,
+}
+
+pub(super) struct Oidc {
+    client: reqwest::Client,
+    authorize: Url,
+    token: Url,
+    jwks: Url,
+    keys: Mutex<KeyCache>,
+    pending: Mutex<HashMap<String, Pending>>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    kid: String,
+    alg: Algorithm,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::One(value) => value == expected,
+            Self::Many(values) => values.iter().any(|a| a == expected),
+        }
+    }
+    fn only(&self, expected: &str) -> bool {
+        match self {
+            Self::One(a) => a == expected,
+            Self::Many(a) => a.len() == 1 && a[0] == expected,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Claims {
+    iss: String,
+    pub sub: String,
+    pub exp: u64,
+    nbf: Option<u64>,
+    #[serde(default, deserialize_with = "present_claim")]
+    aud: Option<Audience>,
+    #[serde(default, deserialize_with = "present_claim")]
+    azp: Option<String>,
+    typ: Option<String>,
+    cnf: Option<serde::de::IgnoredAny>,
+    nonce: Option<String>,
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<String>,
+}
+
+fn present_claim<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+async fn limited(response: reqwest::Response) -> Result<Value> {
+    let mut response = response
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
+    let mut result = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        ensure!(
+            result.len() + chunk.len() <= 1024 * 1024,
+            "OIDC response too large"
+        );
+        result.extend_from_slice(&chunk);
+    }
+    // Log only the outer parse error: serde's cause may include response data.
+    nexus_core::parse_json(&result).map_err(|err| anyhow::anyhow!("invalid OIDC response: {err}"))
+}
+
+fn signing_algorithm(jwk: &Jwk) -> Option<Algorithm> {
+    if jwk
+        .common
+        .public_key_use
+        .as_ref()
+        .is_some_and(|use_| *use_ != PublicKeyUse::Signature)
+        || jwk
+            .common
+            .key_operations
+            .as_ref()
+            .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
+    {
+        return None;
+    }
+    Some(match jwk.common.key_algorithm? {
+        KeyAlgorithm::RS256 => Algorithm::RS256,
+        KeyAlgorithm::RS384 => Algorithm::RS384,
+        KeyAlgorithm::RS512 => Algorithm::RS512,
+        KeyAlgorithm::PS256 => Algorithm::PS256,
+        KeyAlgorithm::PS384 => Algorithm::PS384,
+        KeyAlgorithm::PS512 => Algorithm::PS512,
+        KeyAlgorithm::ES256 => Algorithm::ES256,
+        KeyAlgorithm::ES384 => Algorithm::ES384,
+        KeyAlgorithm::EdDSA => Algorithm::EdDSA,
+        _ => return None,
+    })
+}
+
+impl Oidc {
+    pub async fn discover(config: &AuthConfig, loopback: bool) -> Result<Self> {
+        let issuer = nexus_core::endpoint(&config.issuer, loopback)?;
+        ensure!(issuer.query().is_none(), "issuer cannot have a query");
+        let discovery = format!(
+            "{}/.well-known/openid-configuration",
+            config.issuer.trim_end_matches('/')
+        );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        let discovery: Discovery =
+            serde_json::from_value(limited(client.get(discovery).send().await?).await?)?;
+        ensure!(
+            discovery.issuer == config.issuer,
+            "discovered issuer does not exactly match NEXUS_OIDC_ISSUER"
+        );
+        ensure!(
+            discovery.code_challenge_methods_supported.is_empty()
+                || discovery
+                    .code_challenge_methods_supported
+                    .iter()
+                    .any(|m| m == "S256"),
+            "issuer does not support S256"
+        );
+        let endpoint = |raw: &str| -> Result<Url> {
+            let url = nexus_core::endpoint(raw, loopback)?;
+            ensure!(
+                url.origin() == issuer.origin(),
+                "OIDC endpoint must be on issuer origin"
+            );
+            Ok(url)
+        };
+        let jwks = endpoint(&discovery.jwks_uri)?;
+        let keys = Self::fetch_keys(&client, &jwks).await?;
+        Ok(Self {
+            client,
+            authorize: endpoint(&discovery.authorization_endpoint)?,
+            token: endpoint(&discovery.token_endpoint)?,
+            jwks,
+            keys: Mutex::new(KeyCache {
+                keys,
+                fetched: Instant::now(),
+                attempted: None,
+            }),
+            pending: Default::default(),
+        })
+    }
+
+    async fn fetch_keys(
+        client: &reqwest::Client,
+        uri: &Url,
+    ) -> Result<HashMap<String, (Algorithm, DecodingKey)>> {
+        let response = client
+            .get(uri.clone())
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let doc = limited(response).await?;
+        let rows = doc["keys"].as_array().context("missing JWKS keys")?;
+        let mut keys = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let Some(kid) = row["kid"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+            else {
+                continue;
+            };
+            ensure!(seen.insert(kid), "duplicate JWKS kid");
+            let Ok(jwk) = serde_json::from_value::<Jwk>(row.clone()) else {
+                continue;
+            };
+            let Some(alg) = signing_algorithm(&jwk) else {
+                continue;
+            };
+            let key = DecodingKey::from_jwk(&jwk)?;
+            keys.insert(kid.to_owned(), (alg, key));
+        }
+        ensure!(
+            !keys.is_empty(),
+            "issuer returned no supported public signing key"
+        );
+        Ok(keys)
+    }
+
+    async fn key(&self, kid: &str) -> Result<(Algorithm, DecodingKey)> {
+        let mut cache = self.keys.lock().await;
+        if cache.fetched.elapsed() < KEY_TTL
+            && let Some(key) = cache.keys.get(kid)
+        {
+            return Ok(key.clone());
+        }
+        ensure!(
+            cache
+                .attempted
+                .is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL),
+            "JWKS refresh throttled"
+        );
+        cache.attempted = Some(Instant::now());
+        cache.keys = Self::fetch_keys(&self.client, &self.jwks).await?;
+        cache.fetched = Instant::now();
+        cache.keys.get(kid).cloned().context("unknown signing key")
+    }
+
+    async fn verify(&self, config: &AuthConfig, raw: &str) -> Result<Claims> {
+        ensure!(
+            !raw.is_empty() && raw.len() <= 16 * 1024,
+            "invalid JWT size"
+        );
+        let mut parts = raw.split('.');
+        let mut part = || -> Result<Value> {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(parts.next().context("missing JWT part")?)
+                .map_err(|_| anyhow::anyhow!("invalid JWT base64"))?;
+            nexus_core::parse_json(&bytes).map_err(|err| anyhow::anyhow!("invalid JWT JSON: {err}"))
+        };
+        let header = part()?;
+        ensure!(
+            !header
+                .as_object()
+                .is_some_and(|h| h.contains_key("crit") || h.contains_key("b64")),
+            "unsupported JOSE extension"
+        );
+        // Deserialization errors can quote untrusted token values.
+        let header: Header = serde_json::from_value(header)
+            .map_err(|err| anyhow::anyhow!("invalid JWT header: {:?}", err.classify()))?;
+        let claims: Claims = serde_json::from_value(part()?)
+            .map_err(|err| anyhow::anyhow!("invalid JWT claims: {:?}", err.classify()))?;
+        ensure!(
+            parts.next().is_some_and(|s| !s.is_empty())
+                && parts.next().is_none()
+                && !header.kid.is_empty()
+                && header.kid.len() <= 128,
+            "invalid JWT format"
+        );
+        let now = nexus_core::now() as u64;
+        ensure!(
+            claims.iss == config.issuer
+                && claims.exp > now
+                && claims.nbf.is_none_or(|v| v <= now)
+                && !claims.sub.is_empty()
+                && claims.sub.len() <= 512
+                && !claims.sub.contains('\0'),
+            "invalid principal or validity window"
+        );
+        let (algorithm, key) = self.key(&header.kid).await?;
+        ensure!(algorithm == header.alg, "JWT algorithm does not match JWK");
+        let mut policy = Validation::new(algorithm);
+        policy.leeway = 0;
+        policy.validate_nbf = true;
+        policy.validate_aud = false; // Each consumer below pins its own client and signed token class.
+        policy.set_issuer(&[&config.issuer]);
+        decode::<serde::de::IgnoredAny>(raw, &key, &policy).map_err(|err| match err.kind() {
+            ErrorKind::Base64(_) | ErrorKind::Json(_) | ErrorKind::Utf8(_) => {
+                anyhow::anyhow!("invalid JWT encoding")
+            }
+            _ => anyhow::anyhow!(err),
+        })?;
+        Ok(claims)
+    }
+
+    pub async fn access(&self, config: &AuthConfig, raw: &str) -> Result<Claims> {
+        let claims = self.verify(config, raw).await?;
+        let aud = claims.aud.as_ref();
+        ensure!(
+            // Rauthy's signed typ can be Bearer even for sender-constrained
+            // tokens, which this service must not accept without proof.
+            claims.typ.as_deref() == Some("Bearer")
+                && claims.cnf.is_none()
+                && aud.map_or_else(
+                    || claims.azp.as_deref() == Some(&config.upload_client_id),
+                    |a| a.contains(&config.upload_client_id),
+                )
+                && !aud.is_some_and(|a| a.contains(&config.web_client_id))
+                && claims
+                    .azp
+                    .as_deref()
+                    .is_none_or(|azp| azp == config.upload_client_id)
+                && claims
+                    .scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.split(' ').any(|s| s == config.upload_scope)),
+            "not an upload-client scoped Rauthy access token"
+        );
+        Ok(claims)
+    }
+
+    pub async fn begin(&self, config: &AuthConfig) -> Result<(Url, String)> {
+        let state = random()?;
+        let nonce = random()?;
+        let verifier = random()?;
+        let binding = random()?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut url = self.authorize.clone();
+        url.query_pairs_mut().extend_pairs([
+            ("response_type", "code"),
+            ("client_id", config.web_client_id.as_str()),
+            ("redirect_uri", config.redirect.as_str()),
+            ("scope", "openid groups"),
+            ("state", &state),
+            ("nonce", &nonce),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        let mut pending = self.pending.lock().await;
+        let now = Instant::now();
+        pending.retain(|_, p| now < p.expires);
+        ensure!(pending.len() < 1024, "OIDC login queue full");
+        pending.insert(
+            state,
+            Pending {
+                nonce,
+                verifier,
+                binding: binding.clone(),
+                expires: now + STATE_TTL,
+            },
+        );
+        Ok((url, binding))
+    }
+
+    pub async fn callback(
+        &self,
+        config: &AuthConfig,
+        code: &str,
+        state: &str,
+        binding: &str,
+    ) -> Result<Claims> {
+        ensure!(
+            !code.is_empty() && code.len() <= 4096 && state.len() == 43,
+            "invalid callback"
+        );
+        // Remove under the same mutex used for lookup, before any I/O, including
+        // failed exchanges. Browser binding prevents login CSRF/session swapping.
+        let Some(pending) = self.pending.lock().await.remove(state) else {
+            bail!("unknown OAuth state");
+        };
+        ensure!(
+            Instant::now() < pending.expires
+                && bool::from(pending.binding.as_bytes().ct_eq(binding.as_bytes())),
+            "expired or unbound OAuth state"
+        );
+        let mut params = vec![
+            ("grant_type", "authorization_code"),
+            ("client_id", config.web_client_id.as_str()),
+            ("redirect_uri", config.redirect.as_str()),
+            ("code", code),
+            ("code_verifier", &pending.verifier),
+        ];
+        if let Some(secret) = &config.web_client_secret {
+            params.push(("client_secret", secret));
+        }
+        let response = limited(
+            self.client
+                .post(self.token.clone())
+                .form(&params)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?,
+        )
+        .await?;
+        let id_token = response["id_token"].as_str().context("missing ID token")?;
+        let claims = self.verify(config, id_token).await?;
+        ensure!(
+            claims
+                .aud
+                .as_ref()
+                .is_some_and(|a| a.only(&config.web_client_id))
+                && claims
+                    .azp
+                    .as_deref()
+                    .is_none_or(|azp| azp == config.web_client_id)
+                && claims
+                    .typ
+                    .as_deref()
+                    .is_none_or(|typ| matches!(typ, "Id" | "ID" | "IDToken"))
+                && claims.nonce.as_deref() == Some(pending.nonce.as_str()),
+            "ID token audience, class or nonce mismatch"
+        );
+        Ok(claims)
+    }
+}
