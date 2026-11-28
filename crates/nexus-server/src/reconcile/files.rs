@@ -192,8 +192,8 @@ impl Parent<'_> {
         }
     }
 
-    pub(super) fn check_target(&self) -> Result<()> {
-        self.target_stat()?.map(check_stat).transpose()?;
+    pub(super) fn sync(&self) -> Result<()> {
+        fs::fsync(&self.dir)?;
         Ok(())
     }
 
@@ -266,7 +266,7 @@ impl Parent<'_> {
             return Err(InstallError::PreRename(error));
         }
         (|| -> Result<()> {
-            fs::fsync(&self.dir)?;
+            self.sync()?;
             let Target::File(file) = self.open_target()? else {
                 anyhow::bail!("installed credential file is missing or unsafe");
             };
@@ -283,7 +283,7 @@ impl Parent<'_> {
     pub(super) fn unlink_target(&self, expected: &File) -> Result<()> {
         self.ensure_target(Some(expected))?;
         match fs::unlinkat(&self.dir, self.name, AtFlags::empty()) {
-            Ok(()) => fs::fsync(&self.dir)?,
+            Ok(()) => self.sync()?,
             Err(Errno::NOENT) => {}
             Err(error) => return Err(error.into()),
         }

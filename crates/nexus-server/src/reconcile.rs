@@ -13,7 +13,7 @@ use nexus_core::{NexusConfig, TrackConfig, now};
 use serde::Deserialize;
 
 use crate::{
-    auth::{generate_token, random, token_claim, token_matches, token_scope_item},
+    auth::{any_token_claim, generate_token, random, token_matches, token_scope_item},
     db::{NexusStore, Token},
     web::{effective_tracks, track_supported},
 };
@@ -119,9 +119,6 @@ impl Declaration {
             None => i64::from((spec.ttl_days / 3).clamp(1, 7)) * 86_400,
         };
         let path = files::normalize(&spec.output_path)?;
-        if let Some(parent) = files::parent(&path, false)? {
-            parent.check_target()?;
-        }
         Ok(Self {
             name: spec.name.clone(),
             tracks,
@@ -184,18 +181,6 @@ pub async fn reconcile(
     );
 
     let _guard = store.lock_token_reconciliation().await?;
-    let mut principal_ids = Vec::with_capacity(declarations.len());
-    for decl in &declarations {
-        let subject = format!("workload:{}", decl.name);
-        let principal = store
-            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
-            .await?;
-        ensure!(
-            !principal.as_ref().is_some_and(|p| p.disabled_at.is_some()),
-            "workload principal {subject} is disabled"
-        );
-        principal_ids.push(principal.map(|p| p.id));
-    }
     let mut active = HashMap::<String, Vec<Token>>::new();
     let mut cleanup = Vec::new();
     let mut errors = Vec::new();
@@ -222,19 +207,45 @@ pub async fn reconcile(
             }
         }
     }
-    for (decl, principal_id) in declarations.into_iter().zip(principal_ids) {
-        let older = active.remove(&decl.name).unwrap_or_default();
-        let keep = match cutover(
-            store,
-            config,
-            &decl,
-            principal_id.as_deref(),
-            &older,
-            &names,
-            &mut summary,
-        )
-        .await
+    let mut owners = HashMap::<&Path, Vec<&str>>::new();
+    for (name, rows) in &active {
+        for path in rows
+            .iter()
+            .filter_map(|row| row.managed_output_path.as_deref())
         {
+            owners.entry(Path::new(path)).or_default().push(name);
+        }
+    }
+    let mut pending: Vec<_> = declarations.iter().collect();
+    let mut ordered = Vec::with_capacity(pending.len());
+    let mut ready = HashSet::new();
+    // ponytail: repeated scans are quadratic on reversed chains; use a ready queue if specs grow.
+    while !pending.is_empty() {
+        let before = pending.len();
+        pending.retain(|decl| {
+            if owners.get(decl.path.as_path()).is_some_and(|owners| {
+                owners
+                    .iter()
+                    .any(|owner| *owner != decl.name && !ready.contains(owner))
+            }) {
+                return true;
+            }
+            ordered.push(*decl);
+            ready.insert(decl.name.as_str());
+            false
+        });
+        if pending.len() == before {
+            let blocked: Vec<_> = pending.iter().map(|decl| decl.name.as_str()).collect();
+            errors.push(format!(
+                "cyclic workload token output path swap blocks {}; perform a staged move via an intermediate output path",
+                blocked.join(", ")
+            ));
+            break;
+        }
+    }
+    for decl in ordered {
+        let older = active.remove(&decl.name).unwrap_or_default();
+        let keep = match cutover(store, config, decl, &older, &names, &mut summary).await {
             Ok(keep) => keep,
             Err(error) => {
                 errors.push(format!("reconcile workload token {}: {error:#}", decl.name));
@@ -258,7 +269,7 @@ pub async fn reconcile(
         }
     }
     for row in cleanup {
-        if let Err(error) = clean_retired(store, &config.site.token_prefix, &row).await {
+        if let Err(error) = clean_retired(store, &row).await {
             errors.push(format!(
                 "clean retired workload token {}: {error:#}",
                 row.managed_name.as_deref().unwrap_or_default()
@@ -273,11 +284,19 @@ async fn cutover(
     store: &dyn NexusStore,
     config: &NexusConfig,
     decl: &Declaration,
-    principal_id: Option<&str>,
     older: &[Token],
     declared_names: &HashSet<String>,
     summary: &mut ReconcileSummary,
 ) -> Result<String> {
+    let subject = format!("workload:{}", decl.name);
+    let principal = store
+        .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
+        .await?;
+    ensure!(
+        !principal.as_ref().is_some_and(|p| p.disabled_at.is_some()),
+        "workload principal {subject} is disabled"
+    );
+    let principal_id = principal.as_ref().map(|p| p.id.as_str());
     let path = decl.path.to_str().context("output path is not UTF-8")?;
     let scope = &config.auth.upload_scope;
     let prefix = &config.site.token_prefix;
@@ -288,14 +307,15 @@ async fn cutover(
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
         Target::File(file) => {
             let raw = files::read(&file)?;
-            let (id, digest) = raw
+            let (found_prefix, id, digest) = raw
                 .as_deref()
-                .and_then(|raw| token_claim(prefix, raw.trim_end_matches(['\r', '\n'])))
+                .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
                 .context(
                     "refusing to overwrite unmanaged file at workload credential output path",
                 )?;
             if older.iter().any(|row| {
-                row.id == id
+                found_prefix == prefix
+                    && row.id == id
                     && principal_id == Some(row.principal_id.as_str())
                     && token_matches(&row.digest, &digest)
                     && row.revoked_at.is_none()
@@ -307,20 +327,28 @@ async fn cutover(
                         .expires_at
                         .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
             }) {
-                if !decl.permissions.matches(&file)? {
+                let repair = !decl.permissions.matches(&file)?;
+                if repair {
                     decl.permissions.apply(&file)?;
+                }
+                if repair || older.len() > 1 {
                     file.sync_all()?;
+                }
+                if older.len() > 1 {
+                    parent.sync()?;
                 }
                 summary.kept += 1;
                 return Ok(id.to_owned());
             }
             ensure!(
                 store.token(id).await?.is_some_and(|row| {
-                    row.managed_name
-                        .as_deref()
-                        .is_some_and(|name| name == decl.name || !declared_names.contains(name))
-                        && row.managed_output_path.as_deref() == Some(path)
+                    row.managed_output_path.as_deref() == Some(path)
                         && token_matches(&row.digest, &digest)
+                        && row.managed_name.as_deref().is_some_and(|name| {
+                            name == decl.name
+                                || !declared_names.contains(name)
+                                || row.revoked_at.is_some()
+                        })
                 }),
                 "refusing to overwrite unmanaged file at workload credential output path"
             );
@@ -328,7 +356,6 @@ async fn cutover(
         }
     };
 
-    let subject = format!("workload:{}", decl.name);
     let principal = store
         .provision_principal(&random()?, WORKLOAD_PRINCIPAL_ISSUER, &subject)
         .await?;
@@ -373,7 +400,7 @@ async fn cutover(
     Ok(id)
 }
 
-async fn clean_retired(store: &dyn NexusStore, prefix: &str, row: &Token) -> Result<()> {
+async fn clean_retired(store: &dyn NexusStore, row: &Token) -> Result<()> {
     let name = row
         .managed_name
         .as_deref()
@@ -387,14 +414,11 @@ async fn clean_retired(store: &dyn NexusStore, prefix: &str, row: &Token) -> Res
     if let Some(parent) = files::parent(&path, false)? {
         match parent.open_target()? {
             Target::Missing => {}
-            Target::Unsafe => tracing::warn!(
-                workload = name,
-                "preserving unsafe retired workload credential output"
-            ),
+            Target::Unsafe => anyhow::bail!("preserving unsafe retired workload credential output"),
             Target::File(file) => {
                 if files::read(&file)?.is_some_and(|raw| {
-                    token_claim(prefix, raw.trim_end_matches(['\r', '\n'])).is_some_and(
-                        |(id, digest)| id == row.id && token_matches(&row.digest, &digest),
+                    any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
+                        |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),
                     )
                 }) {
                     parent

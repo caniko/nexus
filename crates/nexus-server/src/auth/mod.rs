@@ -128,9 +128,25 @@ pub(crate) fn generate_token(prefix: &str) -> Result<(String, String, String)> {
 }
 
 pub(crate) fn token_claim<'a>(prefix: &str, raw: &'a str) -> Option<(&'a str, String)> {
-    let (id, secret) = raw.strip_prefix(prefix)?.split_once('_')?;
-    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && encoded_32(secret))
-        .then(|| (id, sha256(secret.as_bytes())))
+    let (found_prefix, id, digest) = any_token_claim(raw)?;
+    (found_prefix == prefix).then_some((id, digest))
+}
+
+pub(crate) fn any_token_claim(raw: &str) -> Option<(&str, &str, String)> {
+    // Split off the fixed suffix: both the prefix and the secret can contain `_`.
+    const SUFFIX_LEN: usize = 32 + 1 + 43;
+    if !raw.is_ascii() || raw.len() <= SUFFIX_LEN {
+        return None;
+    }
+    let (prefix, suffix) = raw.split_at(raw.len() - SUFFIX_LEN);
+    let (id, rest) = suffix.split_at(32);
+    let secret = rest.strip_prefix('_')?;
+    (prefix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && encoded_32(secret))
+    .then(|| (prefix, id, sha256(secret.as_bytes())))
 }
 
 pub(crate) fn token_matches(left: &str, right: &str) -> bool {
