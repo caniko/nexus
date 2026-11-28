@@ -121,7 +121,8 @@ credential. Custom output parents must already exist, be owned by Nexus,
 and not be group- or world-writable. If you move or retire a token outside
 `/var/lib/nexus/tokens`, keep its former parent in `serviceConfig.ReadWritePaths`
 for both `nexus-workload-tokens` and `nexus-workload-tokens-rotate` until the
-old file is removed.
+old file is removed. Prefix the path with `-` so a missing directory does not
+prevent systemd from starting the reconciler for other workloads.
 
 Without NixOS, run `nexus-server db migrate` and then
 `nexus-server tokens reconcile --spec /etc/nexus/workload-tokens.toml` with

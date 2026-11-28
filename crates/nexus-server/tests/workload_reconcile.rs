@@ -343,10 +343,28 @@ mod linux {
 
     #[tokio::test]
     async fn workload_revokes_at_an_unsafe_parent_without_touching_its_files() {
+        check_exposed_bearer_in_parent(0o777, false).await;
+    }
+
+    #[tokio::test]
+    async fn workload_revokes_at_an_unreadable_writable_parent() {
+        for mode in [0o333, 0o377] {
+            check_exposed_bearer_in_parent(mode, false).await;
+            check_exposed_bearer_in_parent(mode, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_audits_bearer_through_search_only_parent() {
+        check_exposed_bearer_in_parent(0o111, false).await;
+        check_exposed_bearer_in_parent(0o111, true).await;
+    }
+
+    async fn check_exposed_bearer_in_parent(mode: u32, ancestor: bool) {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         let dir_a = root.join("dir_a");
-        let alpha = dir_a.join("token");
+        let alpha = dir_a.join(if ancestor { "nested/token" } else { "token" });
         let bravo = root.join("dir_b/token");
         let declarations = ReconcileSpec {
             tokens: vec![named("alpha", alpha.clone()), named("bravo", bravo.clone())],
@@ -358,14 +376,29 @@ mod linux {
         let alpha_bearer = fs::read(&alpha).unwrap();
         let bravo_bearer = fs::read(&bravo).unwrap();
         fs::set_permissions(&alpha, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(mode)).unwrap();
+        if mode != 0o777 && fs::read_dir(&dir_a).is_ok() {
+            fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
+            return; // DAC override would bypass the permission check.
+        }
         let dir_before = fs::metadata(&dir_a).unwrap();
         let file_before = fs::metadata(&alpha).unwrap();
 
-        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
-        assert!(error.to_string().contains(
-            "reconcile workload token alpha: credential output directory must be owned by Nexus and not group- or world-writable"
-        ));
+        let result = reconcile(&store, &config, &declarations).await;
+        let dir_after = fs::metadata(&dir_a);
+        let file_after = fs::metadata(&alpha);
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
+        let error = result.unwrap_err().to_string();
+        let reason = match (mode, ancestor) {
+            (0o111, _) => "open credential output directory without following symlinks",
+            (_, true) => "credential output ancestor directory is writable by untrusted users",
+            _ => {
+                "credential output directory must be owned by Nexus and not group- or world-writable"
+            }
+        };
+        assert!(error.contains(&format!("reconcile workload token alpha: {reason}")));
         for row in old {
             let current = store.token(&row.id).await.unwrap().unwrap();
             assert_eq!(
@@ -374,8 +407,8 @@ mod linux {
             );
             assert!(current.managed_cleaned_at.is_none());
         }
-        for (path, before) in [(&dir_a, dir_before), (&alpha, file_before)] {
-            let after = fs::metadata(path).unwrap();
+        for (after, before) in [(dir_after, dir_before), (file_after, file_before)] {
+            let after = after.unwrap();
             assert_eq!(after.ino(), before.ino());
             assert_eq!(after.mode(), before.mode());
             assert_eq!(after.modified().unwrap(), before.modified().unwrap());
@@ -383,11 +416,107 @@ mod linux {
         assert!(fs::read(&alpha).unwrap() == alpha_bearer);
         assert!(fs::read(&bravo).unwrap() == bravo_bearer);
 
-        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
         let pass = reconcile(&store, &config, &declarations).await.unwrap();
         assert_eq!((pass.minted, pass.kept), (1, 1));
         assert!(fs::read(&alpha).unwrap() != alpha_bearer);
         assert!(fs::read(&bravo).unwrap() == bravo_bearer);
+    }
+
+    #[tokio::test]
+    async fn workload_lock_error_revokes_exposed_bearer_without_replacing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
+        let path = directory.join("token");
+        let lock = directory.join(".nexus-reconcile.lock");
+        let declarations = ReconcileSpec {
+            tokens: vec![named("alpha", path.clone())],
+        };
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+        let bearer = fs::read(&path).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let lock_inode = fs::metadata(&lock).unwrap().ino();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+        if OpenOptions::new().write(true).open(&lock).is_ok() {
+            fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+            return; // DAC override would bypass the permission check.
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let result = reconcile(&store, &config, &declarations).await;
+        let file_after = fs::metadata(&path);
+        let lock_after = fs::metadata(&lock);
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("reconcile workload token alpha: open credential directory lock")
+        );
+        let revoked = store.token(&old.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some() && revoked.managed_cleaned_at.is_none());
+        for (after, ino, mode) in [(file_after, inode, 0o644), (lock_after, lock_inode, 0o400)] {
+            let after = after.unwrap();
+            assert_eq!((after.ino(), after.mode() & 0o777), (ino, mode));
+        }
+        assert!(fs::read(&path).unwrap() == bearer);
+
+        assert_eq!(
+            reconcile(&store, &config, &declarations)
+                .await
+                .unwrap()
+                .minted,
+            1
+        );
+        assert!(fs::read(&path).unwrap() != bearer);
+    }
+
+    #[tokio::test]
+    async fn workload_move_reports_unsafe_old_path_cleanup_in_first_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let dir = root.join("old");
+        let p1 = dir.join("token");
+        let p2 = root.join("new/token");
+        let mut declarations = ReconcileSpec {
+            tokens: vec![named("alpha", p1.clone())],
+        };
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+        let bearer = fs::read(&p1).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let before = fs::metadata(&dir).unwrap();
+        let token_before = fs::metadata(&p1).unwrap();
+        declarations.tokens[0].output_path = p2.clone();
+
+        let result = reconcile(&store, &config, &declarations).await;
+        let after = fs::metadata(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.starts_with("clean retired workload token alpha: credential output directory")
+        );
+        let revoked = store.token(&old.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some() && revoked.managed_cleaned_at.is_none());
+        assert!(rows(&store).await.iter().any(|row| {
+            row.id != old.id
+                && row.revoked_at.is_none()
+                && row.managed_output_path.as_deref() == p2.to_str()
+        }));
+        assert!(fs::read(&p2).unwrap() != bearer);
+        assert!(fs::read(&p1).unwrap() == bearer);
+        for (after, before) in [
+            (after.unwrap(), before),
+            (fs::metadata(&p1).unwrap(), token_before),
+        ] {
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        }
     }
 
     #[tokio::test]

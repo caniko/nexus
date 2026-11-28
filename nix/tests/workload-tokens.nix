@@ -63,7 +63,7 @@ in
   assert failures (evalWith {tracks = [];} builtinsToken {}) == [];
   assert failures (evalWith {} {audit.tracks = ["unknown"];} {}) != [];
   assert unit.serviceConfig.ProtectSystem == "strict";
-  assert unit.serviceConfig.ReadWritePaths == ["/run/keys/nexus-custom"];
+  assert unit.serviceConfig.ReadWritePaths == ["-/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
   assert unit.serviceConfig.StateDirectory == ["nexus" "nexus/tokens"];
   assert unit.serviceConfig.RemainAfterExit;

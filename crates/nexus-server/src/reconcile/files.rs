@@ -278,33 +278,64 @@ pub(super) enum ParentLookup<'a> {
 }
 
 pub(super) fn parent(path: &Path, create: bool) -> Result<ParentLookup<'_>> {
+    parent_impl(path, create, false)
+}
+
+pub(super) fn parent_for_audit(path: &Path) -> Result<ParentLookup<'_>> {
+    parent_impl(path, false, true)
+}
+
+fn is_safe_parent_dir(stat: &fs::Stat, euid: u32) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && stat.st_uid == euid
+        && stat.st_mode & 0o022 == 0
+}
+
+fn is_safe_ancestor_dir(stat: &fs::Stat, euid: u32) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && (stat.st_uid == 0 || stat.st_uid == euid)
+        && (stat.st_mode & 0o022 == 0 || stat.st_mode & 0o1000 != 0)
+}
+
+fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLookup<'_>> {
     let name = path.file_name().context("output path must name a file")?;
     let parent = path.parent().context("output path must have a parent")?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let access = if audit_only {
+        OFlags::PATH
+    } else {
+        OFlags::RDONLY
+    };
+    #[cfg(not(target_os = "linux"))]
+    let access = {
+        let _ = audit_only;
+        OFlags::RDONLY
+    };
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = fs::open("/", flags, Mode::empty())?;
     let mut ancestors = Vec::new();
     let euid = rustix::process::geteuid().as_raw();
-    let mut components = parent.components().filter_map(|component| match component {
-        Component::Normal(name) => Some(name),
-        _ => None,
-    });
+    let mut components = parent
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .peekable();
+    let unsafe_parent =
+        "credential output directory must be owned by Nexus and not group- or world-writable";
+    let unsafe_ancestor = "credential output ancestor directory is writable by untrusted users";
     // Resolve each component relative to a pinned descriptor, never through a symlink.
     loop {
         let stat = fs::fstat(&dir)?;
         let Some(component) = components.next() else {
-            if stat.st_uid != euid || stat.st_mode & 0o022 != 0 {
-                return Ok(ParentLookup::Unsafe(anyhow::anyhow!(
-                    "credential output directory must be owned by Nexus and not group- or world-writable"
-                )));
+            if !is_safe_parent_dir(&stat, euid) {
+                return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_parent)));
             }
             break;
         };
-        if (stat.st_uid != 0 && stat.st_uid != euid)
-            || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0)
-        {
-            return Ok(ParentLookup::Unsafe(anyhow::anyhow!(
-                "credential output ancestor directory is writable by untrusted users"
-            )));
+        if !is_safe_ancestor_dir(&stat, euid) {
+            return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_ancestor)));
         }
         let (opened, created) = match fs::openat(&dir, component, flags, Mode::empty()) {
             Err(Errno::NOENT) if !create => return Ok(ParentLookup::Missing),
@@ -324,11 +355,24 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<ParentLookup<'_>> {
             Err(error) => {
                 let contextual = anyhow::Error::new(error)
                     .context("open credential output directory without following symlinks");
-                return if matches!(error, Errno::LOOP | Errno::NOTDIR) {
-                    Ok(ParentLookup::Unsafe(contextual))
-                } else {
-                    Err(contextual)
-                };
+                if matches!(error, Errno::LOOP | Errno::NOTDIR) {
+                    return Ok(ParentLookup::Unsafe(contextual));
+                }
+                if error == Errno::ACCESS
+                    && let Ok(stat) = fs::statat(&dir, component, AtFlags::SYMLINK_NOFOLLOW)
+                {
+                    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                        return Ok(ParentLookup::Unsafe(contextual));
+                    }
+                    if components.peek().is_none() {
+                        if !is_safe_parent_dir(&stat, euid) {
+                            return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_parent)));
+                        }
+                    } else if !is_safe_ancestor_dir(&stat, euid) {
+                        return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_ancestor)));
+                    }
+                }
+                return Err(contextual);
             }
         };
         if let Some(mode) = created {
@@ -395,7 +439,10 @@ impl Parent<'_> {
     pub(super) async fn lock_exclusive_timeout(&mut self, timeout: Duration) -> Result<()> {
         let mode = Mode::RUSR | Mode::WUSR;
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = File::from(fs::openat(&self.dir, DIR_LOCK_NAME, flags, mode)?);
+        let file = File::from(
+            fs::openat(&self.dir, DIR_LOCK_NAME, flags, mode)
+                .context("open credential directory lock")?,
+        );
         let stat = fs::fstat(&file)?;
         ensure!(
             safe_file(&stat) && stat.st_uid == rustix::process::geteuid().as_raw(),

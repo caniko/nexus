@@ -403,27 +403,28 @@ async fn audit_exposure(
         let Ok(path) = files::normalize(Path::new(&path)) else {
             continue;
         };
-        let mut parent = match files::parent(&path, false) {
+        let mut parent = match files::parent_for_audit(&path) {
             Ok(ParentLookup::Ready(parent)) => parent,
             Ok(ParentLookup::Unsafe(_)) => {
                 for row in rows {
                     revoke_active(session, row, summary).await?;
+                    cleanup.push(row.clone());
                 }
                 continue;
             }
             Ok(ParentLookup::Missing) | Err(_) => continue,
         };
-        if parent
+        let _ = parent
             .lock_exclusive_timeout(Duration::from_millis(200))
-            .await
-            .is_err()
-        {
-            continue;
-        }
+            .await;
         match parent.open_target() {
-            Ok(Target::ForeignUnsafe | Target::Hardlinked) => {}
+            Ok(Target::ForeignUnsafe | Target::Hardlinked | Target::File { foreign: true, .. }) => {
+            }
             Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {}
-            Ok(Target::File { file, foreign }) => {
+            Ok(Target::File {
+                file,
+                foreign: false,
+            }) => {
                 let raw = files::read(&file).ok().flatten();
                 let matched = raw
                     .as_deref()
@@ -433,18 +434,15 @@ async fn audit_exposure(
                         .managed_name
                         .as_deref()
                         .context("missing managed token name")?;
-                    if foreign
-                        || decl_by_name[name]
-                            .permissions
-                            .requires_rotation(&file)
-                            .unwrap_or(true)
+                    if decl_by_name[name]
+                        .permissions
+                        .requires_rotation(&file)
+                        .unwrap_or(true)
                     {
                         revoke_active(session, row, summary).await?;
-                        if !foreign
-                            && matched.as_ref().is_some_and(|(_, id, digest)| {
-                                row.id == *id && token_matches(&row.digest, digest)
-                            })
-                        {
+                        if matched.as_ref().is_some_and(|(_, id, digest)| {
+                            row.id == *id && token_matches(&row.digest, digest)
+                        }) {
                             cleanup.push(row.clone());
                         }
                     }
@@ -455,6 +453,7 @@ async fn audit_exposure(
         }
         for row in rows {
             revoke_active(session, row, summary).await?;
+            cleanup.push(row.clone());
         }
     }
     for rows in active.values_mut() {
@@ -557,7 +556,33 @@ async fn cutover(
             return Err(error);
         }
     };
-    parent.lock_exclusive().await?;
+    if let Err(error) = parent.lock_exclusive().await {
+        match parent.open_target() {
+            Ok(Target::ForeignUnsafe | Target::Hardlinked | Target::File { foreign: true, .. }) => {
+                revoke_path(session, path, older, remaining, summary).await?;
+            }
+            Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {
+                revoke_path(session, path, older, remaining, summary).await?;
+            }
+            Ok(Target::File {
+                file,
+                foreign: false,
+            }) => {
+                revoke_exposed_at_path(
+                    session,
+                    path,
+                    &file,
+                    decl_by_name,
+                    older,
+                    remaining,
+                    summary,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+        return Err(error);
+    }
     let mut replaced_foreign = None;
     let existing = match parent.open_target()? {
         Target::Missing => None,
