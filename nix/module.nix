@@ -106,10 +106,10 @@ self: {
       common
       // {
         Type = "oneshot";
-        StateDirectory = ["nexus" "nexus/tokens"];
+        StateDirectory = ["nexus"];
         StateDirectoryMode = "0711";
         SupplementaryGroups = lib.unique (lib.filter (g: g != user) (lib.mapAttrsToList (_: t: t.group) cfg.workloadTokens));
-        ReadWritePaths = map (p: "-${p}") (lib.filter (p: p != "/var/lib/nexus/tokens" && !lib.hasPrefix "/var/lib/nexus/tokens/" p) tokenParents);
+        ReadWritePaths = map (p: "-${p}") (lib.filter (p: p != "/var/lib/nexus" && !lib.hasPrefix "/var/lib/nexus/" p) tokenParents);
         ExecStart = "${lib.getExe cfg.package} tokens reconcile --spec ${tokenSpec}";
       };
   };

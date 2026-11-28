@@ -708,6 +708,87 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_failed_move_revokes_only_withdrawn_upload_grants() {
+        type Configure = fn(&mut NexusConfig, &mut ManagedTokenSpec, bool);
+        let cases: &[(&str, bool, Configure)] = &[
+            #[cfg(feature = "brick-dandi")]
+            ("remove track", true, |_, token, after| {
+                if !after {
+                    token.tracks.push("reviews".into());
+                }
+            }),
+            ("restrict subjects", true, |_, token, after| {
+                if after {
+                    token.subjects.push("000123".into());
+                }
+            }),
+            ("remove subject", true, |_, token, after| {
+                token.subjects.push("000123".into());
+                if !after {
+                    token.subjects.push("000456".into());
+                }
+            }),
+            ("change upload scope", true, |config, _, after| {
+                if after {
+                    config.auth.upload_scope = "audits:write".into();
+                }
+            }),
+            #[cfg(feature = "brick-dandi")]
+            ("add track", false, |_, token, after| {
+                if after {
+                    token.tracks.push("reviews".into());
+                }
+            }),
+            ("unrestrict subjects", false, |_, token, after| {
+                if !after {
+                    token.subjects.push("000123".into());
+                }
+            }),
+            ("rotate by TTL", false, |_, token, after| {
+                token.ttl_days = if after { 1 } else { 2 };
+            }),
+        ];
+        for &(case, withdrawn, configure) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let p1 = root.join("p1");
+            let store = MemoryStore::default();
+            let mut config = NexusConfig::default();
+            let mut initial = spec(p1.clone());
+            let mut replacement = spec(root.join("blocked/p2"));
+            configure(&mut config, &mut initial.tokens[0], false);
+            reconcile(&store, &config, &initial).await.unwrap();
+            let incumbent = rows(&store).await.pop().unwrap();
+            let bearer = fs::read(&p1).unwrap();
+            let before = fs::metadata(&p1).unwrap();
+            fs::write(root.join("blocked"), "").unwrap();
+            configure(&mut config, &mut replacement.tokens[0], true);
+
+            let error = reconcile(&store, &config, &replacement).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("reconcile workload token processor:"),
+                "{case}: {error:#}"
+            );
+            let row = store.token(&incumbent.id).await.unwrap().unwrap();
+            assert_eq!(row.revoked_at.is_some(), withdrawn, "{case}");
+            assert_eq!(row.managed_cleaned_at.is_some(), withdrawn, "{case}");
+            if withdrawn {
+                assert_eq!(
+                    fs::symlink_metadata(&p1).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound,
+                    "{case}"
+                );
+            } else {
+                let after = fs::metadata(&p1).unwrap();
+                assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+                assert!(fs::read(&p1).unwrap() == bearer, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn workload_rotates_group_writable_credentials_for_the_authorized_group() {
         let root = tempfile::tempdir().unwrap();
         let p1 = root.path().canonicalize().unwrap().join("p1");

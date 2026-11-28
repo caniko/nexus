@@ -234,9 +234,11 @@ pub async fn reconcile(
         .iter()
         .map(|decl| (decl.name.as_str(), decl))
         .collect();
+    let scope = &config.auth.upload_scope;
     audit_exposure(
         &mut *session,
         &decl_by_name,
+        scope,
         &mut active,
         &mut cleanup,
         &mut summary,
@@ -265,7 +267,7 @@ pub async fn reconcile(
             && owner != decl.name
         {
             let owner_decl = decl_by_name[owner];
-            if grant_withdrawn(row, owner_decl)
+            if grant_withdrawn(row, owner_decl, scope)
                 || owner_decl
                     .permissions
                     .requires_rotation(&file)
@@ -391,6 +393,7 @@ async fn revoke_active(
 async fn audit_exposure(
     session: &mut dyn TokenReconcileSession,
     decl_by_name: &HashMap<&str, &Declaration>,
+    scope: &str,
     active: &mut HashMap<String, Vec<Token>>,
     cleanup: &mut Vec<Token>,
     summary: &mut ReconcileSummary,
@@ -421,7 +424,7 @@ async fn audit_exposure(
             }
             Ok(ParentLookup::Missing) | Err(_) => {
                 for (decl, row) in rows {
-                    if grant_withdrawn(row, decl) {
+                    if grant_withdrawn(row, decl, scope) {
                         revoke_active(session, row, summary).await?;
                         cleanup.push(row.clone());
                     }
@@ -433,32 +436,27 @@ async fn audit_exposure(
             .lock_exclusive_timeout(Duration::from_millis(200))
             .await;
         let published = parent.open_target();
-        let published_raw = match &published {
+        let published_read = match &published {
             Ok(Target::File {
                 file,
                 foreign: false,
-            }) => files::read(file).ok().flatten(),
+            }) => Some(files::read(file)),
             _ => None,
         };
-        let published_claim = published_raw
-            .as_deref()
-            .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
         for (decl, row) in rows {
             let staging = parent.open_staging(&row.id);
             let published_exposed = target_is_exposed(&published, row, decl_by_name);
             let staging_exposed = target_is_exposed(&staging, row, decl_by_name);
-            let withdrawn = grant_withdrawn(row, decl);
+            let withdrawn = grant_withdrawn(row, decl, scope);
             if !withdrawn && !published_exposed && !staging_exposed {
                 continue;
             }
             revoke_active(session, row, summary).await?;
             let clean_published = match &published {
                 Ok(Target::Missing) => false,
-                Ok(Target::File { foreign: false, .. }) => {
-                    published_claim.as_ref().is_some_and(|(_, id, digest)| {
-                        row.id == *id && token_matches(&row.digest, digest)
-                    })
-                }
+                Ok(Target::File { foreign: false, .. }) => published_read
+                    .as_ref()
+                    .is_none_or(|read| read_needs_cleanup(read, row)),
                 _ => true,
             };
             let clean_staging = match staging {
@@ -466,14 +464,7 @@ async fn audit_exposure(
                 Ok(Target::File {
                     file,
                     foreign: false,
-                }) => files::read(&file)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
-                    .is_some_and(|(_, id, digest)| {
-                        row.id == id && token_matches(&row.digest, &digest)
-                    }),
+                }) => read_needs_cleanup(&files::read(&file), row),
                 _ => true,
             };
             if withdrawn || clean_published || clean_staging {
@@ -487,9 +478,31 @@ async fn audit_exposure(
     Ok(())
 }
 
-fn grant_withdrawn(row: &Token, decl: &Declaration) -> bool {
+fn read_needs_cleanup(read: &Result<Option<String>>, row: &Token) -> bool {
+    match read {
+        Ok(Some(raw)) => any_token_claim(raw.trim_end_matches(['\r', '\n']))
+            .is_some_and(|(_, id, digest)| row.id == id && token_matches(&row.digest, &digest)),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+fn list_exceeds(existing: Option<&[String]>, allowed: Option<&[String]>) -> bool {
+    let Some(allowed) = allowed else {
+        return false;
+    };
+    match existing {
+        None => true,
+        Some(existing) => existing.iter().any(|item| !allowed.contains(item)),
+    }
+}
+
+fn grant_withdrawn(row: &Token, decl: &Declaration, scope: &str) -> bool {
     row.managed_reader_gid
         .is_some_and(|gid| decl.permissions.reader_gid() != Some(gid))
+        || row.scopes.iter().any(|existing| existing != scope)
+        || list_exceeds(row.track_scope.as_deref(), decl.tracks.as_deref())
+        || list_exceeds(row.subject_allowlist.as_deref(), decl.subjects.as_deref())
 }
 
 fn target_is_exposed(
@@ -619,7 +632,7 @@ async fn cutover(
                     .managed_name
                     .as_deref()
                     .and_then(|name| decl_by_name.get(name))
-                    .is_some_and(|decl| grant_withdrawn(row, decl))
+                    .is_some_and(|decl| grant_withdrawn(row, decl, scope))
         })
         .await?;
         return Err(error);
@@ -673,7 +686,7 @@ async fn cutover(
                 }
                 if row.revoked_at.is_none()
                     && owner_decl.is_some_and(|owner| {
-                        grant_withdrawn(&row, owner)
+                        grant_withdrawn(&row, owner, scope)
                             || owner.permissions.requires_rotation(&file).unwrap_or(true)
                     })
                 {
@@ -712,7 +725,7 @@ async fn cutover(
                     && row.scopes.as_slice() == std::slice::from_ref(scope)
                     && row.track_scope == decl.tracks
                     && row.subject_allowlist == decl.subjects
-                    && !grant_withdrawn(&row, decl)
+                    && !grant_withdrawn(&row, decl, scope)
                     && row
                         .expires_at
                         .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
@@ -851,6 +864,30 @@ async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> 
         .mark_managed_token_cleaned(&row.id, name, now())
         .await?;
     Ok(())
+}
+
+#[test]
+fn cleanup_distinguishes_failed_reads_from_nonmatching_contents() {
+    let (id, digest, bearer) = generate_token("test_").unwrap();
+    let row = Token {
+        id,
+        digest,
+        principal_id: String::new(),
+        scopes: vec![],
+        track_scope: None,
+        subject_allowlist: None,
+        expires_at: None,
+        revoked_at: None,
+        managed_name: None,
+        managed_output_path: None,
+        managed_cleaned_at: None,
+        managed_reader_gid: None,
+    };
+    let (_, _, other) = generate_token("test_").unwrap();
+    assert!(read_needs_cleanup(&Ok(Some(format!("{bearer}\r\n"))), &row));
+    assert!(!read_needs_cleanup(&Ok(Some(other)), &row));
+    assert!(!read_needs_cleanup(&Ok(None), &row));
+    assert!(read_needs_cleanup(&Err(rustix::io::Errno::IO.into()), &row));
 }
 
 #[test]

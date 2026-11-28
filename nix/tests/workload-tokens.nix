@@ -42,6 +42,7 @@ flake: let
   token = {tracks = ["audit"];};
   config = eval {
     audit = token;
+    internal = token // {outputPath = "/var/lib/nexus/custom/token";};
     custom =
       token
       // {
@@ -72,12 +73,14 @@ in
   assert unit.serviceConfig.ProtectSystem == "strict";
   assert unit.serviceConfig.ReadWritePaths == ["-/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
-  assert unit.serviceConfig.StateDirectory == ["nexus" "nexus/tokens"];
+  assert unit.serviceConfig.StateDirectory == ["nexus"];
+  assert unit.serviceConfig.StateDirectoryMode == "0711";
   assert unit.serviceConfig.RemainAfterExit;
   assert lib.elem "nexus-migrate.service" unit.requires;
   assert lib.elem "nexus.service" unit.before;
   assert lib.hasInfix "tokens reconcile --spec " unit.serviceConfig.ExecStart;
   assert unit.environment.NEXUS_UPLOAD_SCOPE == "audit:write";
+  assert rotate.serviceConfig.StateDirectory == ["nexus"];
   assert !(rotate.serviceConfig.RemainAfterExit or false);
   assert timer.Unit == "nexus-workload-tokens-rotate.service";
   assert timer.OnCalendar == "*-*-* 00/6:00:00" && timer.Persistent && timer.RandomizedDelaySec == "15m";
