@@ -202,6 +202,7 @@ pub struct Token {
     pub managed_name: Option<String>,
     pub managed_output_path: Option<String>,
     pub managed_cleaned_at: Option<i64>,
+    pub managed_reader_gid: Option<i64>,
 }
 
 impl Token {
@@ -391,6 +392,12 @@ pub trait TokenReconcileSession: Send {
     async fn token(&mut self, id: &str) -> Result<Option<Token>>;
     async fn pending_managed_tokens(&mut self) -> Result<Vec<Token>>;
     async fn create_managed_token(&mut self, token: Token) -> Result<()>;
+    async fn record_managed_reader_gid(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        gid: i64,
+    ) -> Result<()>;
     async fn revoke_managed_token(
         &mut self,
         id: &str,

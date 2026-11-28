@@ -835,6 +835,7 @@ async fn upload_scope_disclosure_and_rendering() {
                 managed_name: None,
                 managed_output_path: None,
                 managed_cleaned_at: None,
+                managed_reader_gid: None,
             },
         )
         .await
@@ -1567,6 +1568,7 @@ fn credential_cases(id: &str, principal: &str, expiry: Option<i64>) -> Token {
         managed_name: None,
         managed_output_path: None,
         managed_cleaned_at: None,
+        managed_reader_gid: None,
     }
 }
 
@@ -2738,6 +2740,7 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
             managed_name: Some("processor".into()),
             managed_output_path: Some(path.to_str().unwrap().into()),
             managed_cleaned_at: None,
+            managed_reader_gid: None,
         })
         .await
         .unwrap();

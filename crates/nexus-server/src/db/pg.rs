@@ -59,6 +59,20 @@ impl TokenReconcileSession for PgReconcileSession {
         .await?)
     }
 
+    async fn record_managed_reader_gid(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        gid: i64,
+    ) -> Result<()> {
+        let result = sqlx::query("UPDATE api_tokens SET managed_reader_gid=$3 WHERE id=$1 AND managed_name=$2 AND revoked_at IS NULL AND (managed_reader_gid IS NULL OR managed_reader_gid=$3)")
+            .bind(id).bind(managed_name).bind(gid).execute(&mut self.0).await?;
+        if result.rows_affected() != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn revoke_managed_token(
         &mut self,
         id: &str,
@@ -122,7 +136,7 @@ fn found(rows: sqlx::postgres::PgQueryResult) -> Result<()> {
 const REVIEW_COLS: &str =
     "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
 const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
-const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at";
+const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid";
 
 async fn principal_by_subject(
     db: impl sqlx::PgExecutor<'_>,
@@ -166,11 +180,11 @@ async fn token(db: impl sqlx::PgExecutor<'_>, id: &str) -> Result<Option<Token>>
 }
 
 async fn insert_token(tx: &mut PgConnection, v: Token) -> Result<()> {
-    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
         .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
         .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope)
-        .bind(v.managed_name).bind(v.managed_output_path).bind(v.managed_cleaned_at).execute(tx).await?;
+        .bind(v.managed_name).bind(v.managed_output_path).bind(v.managed_cleaned_at).bind(v.managed_reader_gid).execute(tx).await?;
     Ok(())
 }
 
@@ -408,6 +422,7 @@ impl NexusStore for PgStore {
         v.managed_name = None;
         v.managed_output_path = None;
         v.managed_cleaned_at = None;
+        v.managed_reader_gid = None;
         insert_token(&mut tx, v).await?;
         tx.commit().await?;
         Ok(())

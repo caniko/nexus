@@ -461,6 +461,7 @@ impl Auth {
                     managed_name: None,
                     managed_output_path: None,
                     managed_cleaned_at: None,
+                    managed_reader_gid: None,
                 },
             )
             .await

@@ -94,7 +94,7 @@ mod linux {
         token
     }
 
-    async fn rows(store: &MemoryStore) -> Vec<Token> {
+    async fn rows(store: &dyn NexusStore) -> Vec<Token> {
         store
             .begin_token_reconciliation()
             .await
@@ -102,6 +102,81 @@ mod linux {
             .pending_managed_tokens()
             .await
             .unwrap()
+    }
+
+    async fn group_grant_withdrawal(store: &dyn NexusStore, widen_in_place: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("token");
+        let config = NexusConfig::default();
+        let mut alpha = named("alpha", path.clone());
+        if !widen_in_place {
+            alpha.mode = Some("0440".into());
+        }
+        let mut declarations = ReconcileSpec {
+            tokens: vec![alpha],
+        };
+        let summary = reconcile(store, &config, &declarations).await.unwrap();
+        assert_eq!(summary.minted, 1);
+        let old = rows(store).await.pop().unwrap();
+        let bearer = fs::read(&path).unwrap();
+        let gid = Some(i64::from(rustix::process::getegid().as_raw()));
+        assert_eq!(
+            old.managed_reader_gid,
+            if widen_in_place { None } else { gid }
+        );
+
+        if widen_in_place {
+            declarations.tokens[0].mode = Some("0440".into());
+            let summary = reconcile(store, &config, &declarations).await.unwrap();
+            assert_eq!((summary.minted, summary.kept, summary.revoked), (0, 1, 0));
+            assert!(fs::read(&path).unwrap() == bearer);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o440);
+            let current = store.token(&old.id).await.unwrap().unwrap();
+            assert_eq!(current.managed_reader_gid, gid);
+        }
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        declarations.tokens[0].mode = Some("0400".into());
+        let summary = reconcile(store, &config, &declarations).await.unwrap();
+        assert_eq!((summary.minted, summary.kept, summary.revoked), (1, 0, 1));
+        let new = rows(store).await.pop().unwrap();
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.managed_reader_gid, None);
+        assert!(fs::read(&path).unwrap() != bearer);
+        let retired = store.token(&old.id).await.unwrap().unwrap();
+        assert!(retired.revoked_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn workload_rotates_withdrawn_group_grants_after_manual_chmod() {
+        for widen_in_place in [false, true] {
+            group_grant_withdrawal(&MemoryStore::default(), widen_in_place).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_revokes_withdrawn_group_grant_when_old_parent_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        let mut alpha = named("alpha", root.join("old/token"));
+        alpha.mode = Some("0440".into());
+        let mut declarations = ReconcileSpec {
+            tokens: vec![alpha],
+        };
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+
+        fs::rename(root.join("old"), root.join("renamed")).unwrap();
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"unmanaged").unwrap();
+        declarations.tokens[0].output_path = blocked;
+        declarations.tokens[0].mode = Some("0400".into());
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(format!("{error:#}").contains("refusing to overwrite unmanaged file"));
+        let retired = store.token(&old.id).await.unwrap().unwrap();
+        assert!(retired.revoked_at.is_some());
     }
 
     #[tokio::test]
@@ -650,6 +725,37 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_cleans_verified_output_beside_nonmatching_exposed_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let p1 = root.join("p1");
+        let p2 = root.join("p2");
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        let mut declarations = ReconcileSpec {
+            tokens: vec![named("alpha", p1.clone())],
+        };
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+        assert_eq!(fs::metadata(&p1).unwrap().mode() & 0o777, 0o400);
+        let staging = root.join(format!(".nexus-token-{}.tmp", old.id));
+        fs::write(&staging, b"not the retired bearer").unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o644)).unwrap();
+
+        declarations.tokens[0].output_path = p2.clone();
+        let summary = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((summary.minted, summary.kept, summary.revoked), (1, 0, 1));
+        assert!(p2.is_file());
+        assert_eq!(
+            fs::symlink_metadata(&p1).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&staging).unwrap(), b"not the retired bearer");
+        let retired = store.token(&old.id).await.unwrap().unwrap();
+        assert!(retired.revoked_at.is_some() && retired.managed_cleaned_at.is_some());
+    }
+
+    #[tokio::test]
     async fn workload_cleans_private_staging_beside_an_exposed_blocking_output() {
         for (mode, hardlinked, expected_error) in [
             (0o644, false, "unmanaged file"),
@@ -829,7 +935,7 @@ mod linux {
 
     #[tokio::test]
     async fn workload_unreadable_output_revokes_only_if_exposed() {
-        for mode in [0o004, 0o040, 0o000] {
+        for mode in [0o004, 0o040, 0o000, 0o1000] {
             let root = tempfile::tempdir().unwrap();
             let root = root.path().canonicalize().unwrap();
             let p1 = root.join("p1");
@@ -862,7 +968,7 @@ mod linux {
             assert!(error.contains("output is unreadable"));
             assert_eq!(error.contains("revoked active"), mode != 0);
             assert_eq!(stat.ino(), inode);
-            assert_eq!(stat.mode() & 0o777, mode);
+            assert_eq!(stat.mode() & 0o7777, mode);
             for row in old {
                 let current = store.token(&row.id).await.unwrap().unwrap();
                 assert_eq!(
@@ -983,6 +1089,13 @@ mod linux {
         let store = PgStore::connect(&url).await.unwrap();
         store.migrate().await.unwrap();
         (url, store)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+    async fn workload_postgres_persists_group_grant_before_widening() {
+        let (_, store) = postgres().await;
+        group_grant_withdrawal(&store, true).await;
     }
 
     fn traced_reconcile(root: &Path, path: &Path, url: &str, trace: &[&str]) -> Command {

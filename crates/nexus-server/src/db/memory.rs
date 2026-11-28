@@ -65,6 +65,26 @@ impl TokenReconcileSession for MemoryReconcileSession<'_> {
             .collect())
     }
 
+    async fn record_managed_reader_gid(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        gid: i64,
+    ) -> Result<()> {
+        let mut data = self.store.0.write().await;
+        let token = data
+            .tokens
+            .get_mut(id)
+            .filter(|t| {
+                t.managed_name.as_deref() == Some(managed_name)
+                    && t.revoked_at.is_none()
+                    && t.managed_reader_gid.is_none_or(|current| current == gid)
+            })
+            .ok_or(StoreError::Conflict)?;
+        token.managed_reader_gid = Some(gid);
+        Ok(())
+    }
+
     async fn revoke_managed_token(
         &mut self,
         id: &str,
@@ -315,6 +335,7 @@ impl NexusStore for MemoryStore {
         token.managed_name = None;
         token.managed_output_path = None;
         token.managed_cleaned_at = None;
+        token.managed_reader_gid = None;
         d.insert_token(token)
     }
 

@@ -264,10 +264,12 @@ pub async fn reconcile(
             && let Some(owner) = row.managed_name.as_deref()
             && owner != decl.name
         {
-            if decl_by_name[owner]
-                .permissions
-                .requires_rotation(&file)
-                .unwrap_or(true)
+            let owner_decl = decl_by_name[owner];
+            if grant_withdrawn(row, owner_decl)
+                || owner_decl
+                    .permissions
+                    .requires_rotation(&file)
+                    .unwrap_or(true)
             {
                 revoke_active(&mut *session, row, &mut summary).await?;
                 if !foreign {
@@ -394,9 +396,14 @@ async fn audit_exposure(
     summary: &mut ReconcileSummary,
 ) -> Result<()> {
     let mut by_path = BTreeMap::<_, Vec<_>>::new();
-    for row in active.values_mut().flatten() {
-        if let Some(path) = &row.managed_output_path {
-            by_path.entry(path.clone()).or_default().push(row);
+    for (name, rows) in active.iter_mut() {
+        for row in rows {
+            if let Some(path) = &row.managed_output_path {
+                by_path
+                    .entry(path.clone())
+                    .or_default()
+                    .push((decl_by_name[name.as_str()], row));
+            }
         }
     }
     for (path, rows) in by_path {
@@ -406,13 +413,20 @@ async fn audit_exposure(
         let mut parent = match files::parent_for_audit(&path) {
             Ok(ParentLookup::Ready(parent)) => parent,
             Ok(ParentLookup::Unsafe(_)) => {
-                for row in rows {
+                for (_, row) in rows {
                     revoke_active(session, row, summary).await?;
                     cleanup.push(row.clone());
                 }
                 continue;
             }
-            Ok(ParentLookup::Missing) | Err(_) => continue,
+            Ok(ParentLookup::Missing) | Err(_) => {
+                for (decl, row) in rows {
+                    if grant_withdrawn(row, decl) {
+                        revoke_active(session, row, summary).await?;
+                    }
+                }
+                continue;
+            }
         };
         let _ = parent
             .lock_exclusive_timeout(Duration::from_millis(200))
@@ -428,19 +442,24 @@ async fn audit_exposure(
         let published_claim = published_raw
             .as_deref()
             .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
-        for row in rows {
+        for (decl, row) in rows {
             let staging = parent.open_staging(&row.id);
             let published_exposed = target_is_exposed(&published, row, decl_by_name);
             let staging_exposed = target_is_exposed(&staging, row, decl_by_name);
-            if !published_exposed && !staging_exposed {
+            let withdrawn = grant_withdrawn(row, decl);
+            if !withdrawn && !published_exposed && !staging_exposed {
                 continue;
             }
             revoke_active(session, row, summary).await?;
-            let clean_published = published_exposed
-                && (!matches!(published, Ok(Target::File { foreign: false, .. }))
-                    || published_claim.as_ref().is_some_and(|(_, id, digest)| {
+            let clean_published = match &published {
+                Ok(Target::Missing) | Err(_) => false,
+                Ok(Target::File { foreign: false, .. }) => {
+                    published_claim.as_ref().is_some_and(|(_, id, digest)| {
                         row.id == *id && token_matches(&row.digest, digest)
-                    }));
+                    })
+                }
+                _ => true,
+            };
             let clean_staging = match staging {
                 Ok(Target::Missing) | Err(_) => false,
                 Ok(Target::File {
@@ -465,6 +484,11 @@ async fn audit_exposure(
         rows.retain(|row| row.revoked_at.is_none());
     }
     Ok(())
+}
+
+fn grant_withdrawn(row: &Token, decl: &Declaration) -> bool {
+    row.managed_reader_gid
+        .is_some_and(|gid| decl.permissions.reader_gid() != Some(gid))
 }
 
 fn target_is_exposed(
@@ -590,6 +614,11 @@ async fn cutover(
         revoke_matching_at_path(session, path, older, remaining, summary, |row| {
             target_is_exposed(&published, row, decl_by_name)
                 || target_is_exposed(&parent.open_staging(&row.id), row, decl_by_name)
+                || row
+                    .managed_name
+                    .as_deref()
+                    .and_then(|name| decl_by_name.get(name))
+                    .is_some_and(|decl| grant_withdrawn(row, decl))
         })
         .await?;
         return Err(error);
@@ -643,7 +672,8 @@ async fn cutover(
                 }
                 if row.revoked_at.is_none()
                     && owner_decl.is_some_and(|owner| {
-                        owner.permissions.requires_rotation(&file).unwrap_or(true)
+                        grant_withdrawn(&row, owner)
+                            || owner.permissions.requires_rotation(&file).unwrap_or(true)
                     })
                 {
                     revoke_active(session, &mut row, summary).await?;
@@ -681,10 +711,19 @@ async fn cutover(
                     && row.scopes.as_slice() == std::slice::from_ref(scope)
                     && row.track_scope == decl.tracks
                     && row.subject_allowlist == decl.subjects
+                    && !grant_withdrawn(&row, decl)
                     && row
                         .expires_at
                         .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
                 {
+                    // Record the grant before the file can expose this bearer to the group.
+                    if let Some(gid) = decl.permissions.reader_gid()
+                        && row.managed_reader_gid.is_none()
+                    {
+                        session
+                            .record_managed_reader_gid(id, &decl.name, gid)
+                            .await?;
+                    }
                     if !decl.permissions.matches(&file)? {
                         decl.permissions.apply(&file)?;
                     }
@@ -752,6 +791,7 @@ async fn cutover(
             managed_name: Some(decl.name.clone()),
             managed_output_path: Some(path.to_owned()),
             managed_cleaned_at: None,
+            managed_reader_gid: decl.permissions.reader_gid(),
         })
         .await?;
     match parent.install(&id, &formatted, decl.permissions, existing.as_ref()) {

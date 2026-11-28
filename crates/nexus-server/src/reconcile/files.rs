@@ -75,6 +75,12 @@ impl Permissions {
         })
     }
 
+    pub(super) fn reader_gid(self) -> Option<i64> {
+        self.mode
+            .contains(Mode::RGRP)
+            .then(|| i64::from(self.gid.as_raw()))
+    }
+
     pub(super) fn matches(self, file: &File) -> Result<bool> {
         let stat = checked_stat(file)?;
         Ok(self.mode_matches(
@@ -428,7 +434,7 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
 }
 
 pub(super) fn stat_is_exposed(stat: &fs::Stat) -> bool {
-    stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0
+    stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o7077 != 0
 }
 
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
