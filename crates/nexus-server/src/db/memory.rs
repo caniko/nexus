@@ -3,10 +3,10 @@ use super::*;
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Default)]
-pub struct MemoryStore(RwLock<Data>);
+pub struct MemoryStore(RwLock<Data>, Mutex<()>);
 
 #[derive(Default)]
 struct Data {
@@ -37,6 +37,16 @@ struct Snapshot {
 }
 
 impl Data {
+    fn insert_token(&mut self, token: Token) -> Result<()> {
+        match self.tokens.entry(token.id.clone()) {
+            std::collections::btree_map::Entry::Occupied(_) => Err(StoreError::Conflict),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(token);
+                Ok(())
+            }
+        }
+    }
+
     fn check_credential(&self, credential: Credential<'_>) -> Result<()> {
         credential.check_expiry()?;
         if self
@@ -198,17 +208,15 @@ impl NexusStore for MemoryStore {
         Ok(())
     }
 
-    async fn create_token(&self, actor: Credential<'_>, token: Token) -> Result<()> {
+    async fn create_token(&self, actor: Credential<'_>, mut token: Token) -> Result<()> {
         let mut d = self.0.write().await;
         d.check_credential(actor)?;
         if token.principal_id != actor.principal_id {
             return Err(StoreError::Unauthorized);
         }
-        if d.tokens.contains_key(&token.id) {
-            return Err(StoreError::Conflict);
-        }
-        d.tokens.insert(token.id.clone(), token);
-        Ok(())
+        token.managed_name = None;
+        token.managed_output_path = None;
+        d.insert_token(token)
     }
 
     async fn token(&self, id: &str) -> Result<Option<Token>> {
@@ -239,6 +247,45 @@ impl NexusStore for MemoryStore {
         Ok(())
     }
 
+    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>> {
+        Ok(Box::new(self.1.lock().await))
+    }
+
+    async fn create_managed_token(&self, token: Token) -> Result<()> {
+        let mut d = self.0.write().await;
+        if !token.is_managed()
+            || !d
+                .principals
+                .get(&token.principal_id)
+                .is_some_and(|p| p.issuer == WORKLOAD_PRINCIPAL_ISSUER && p.disabled_at.is_none())
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        d.insert_token(token)
+    }
+
+    async fn active_managed_tokens(&self) -> Result<Vec<Token>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .tokens
+            .values()
+            .filter(|t| t.managed_name.is_some() && t.revoked_at.is_none())
+            .cloned()
+            .collect())
+    }
+
+    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()> {
+        if let Some(token) =
+            self.0.write().await.tokens.get_mut(id).filter(|t| {
+                t.managed_name.as_deref() == Some(managed_name) && t.revoked_at.is_none()
+            })
+        {
+            token.revoked_at = Some(now);
+        }
+        Ok(())
+    }
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
         &self,

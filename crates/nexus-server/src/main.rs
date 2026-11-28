@@ -29,6 +29,11 @@ enum Command {
         #[command(subcommand)]
         command: DbCommand,
     },
+    #[cfg(unix)]
+    Tokens {
+        #[command(subcommand)]
+        command: TokensCommand,
+    },
 }
 
 #[derive(Args)]
@@ -118,6 +123,21 @@ enum DbCommand {
     },
 }
 
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum TokensCommand {
+    Reconcile {
+        #[arg(long)]
+        spec: PathBuf,
+        #[arg(long, env = "NEXUS_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long, env = "NEXUS_UPLOAD_SCOPE")]
+        upload_scope: Option<String>,
+    },
+}
+
 fn credential(path: Option<PathBuf>, name: &str) -> Result<Option<Vec<u8>>> {
     if let Some(path) = path {
         return Ok(Some(
@@ -187,6 +207,39 @@ async fn main() -> Result<()> {
             command: DbCommand::Migrate { database_url },
         } => {
             PgStore::connect(&database_url).await?.migrate().await?;
+        }
+        #[cfg(unix)]
+        Command::Tokens {
+            command:
+                TokensCommand::Reconcile {
+                    spec,
+                    config,
+                    database_url,
+                    upload_scope,
+                },
+        } => {
+            use nexus_server::reconcile::{ReconcileSpec, reconcile};
+
+            let flush_tracing = init_tracing(None)?;
+            let mut config = config
+                .as_ref()
+                .map(NexusConfig::load_from_path)
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(scope) = upload_scope {
+                config.auth.upload_scope = scope;
+            }
+            config.validate()?;
+            let spec = ReconcileSpec::load(spec)?;
+            let store = PgStore::connect(&database_url).await?;
+            let summary = reconcile(&store, &config, &spec).await?;
+            tracing::info!(
+                minted = summary.minted,
+                kept = summary.kept,
+                revoked = summary.revoked,
+                "reconciled workload tokens"
+            );
+            flush_tracing();
         }
         Command::Serve(args) => {
             let config = args.merge_config(

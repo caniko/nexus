@@ -201,7 +201,10 @@ pub async fn configured_app(
             web_client_secret: None,
             redirect: "http://127.0.0.1:8780/auth/callback".parse().unwrap(),
             reviewer_group: "nexus-reviewers".into(),
-            admin_subjects: BTreeSet::from(["test-person".into()]),
+            admin_subjects: BTreeSet::from_iter(
+                std::iter::once("test-person".into())
+                    .chain(config.auth.admin_subjects.iter().cloned()),
+            ),
             session_key: vec![193; 48],
             insecure_cookies: true,
         },

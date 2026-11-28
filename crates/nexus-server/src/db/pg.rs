@@ -2,7 +2,7 @@ use super::*;
 #[cfg(feature = "brick-dandi")]
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
-use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
 
 pub struct PgStore(pub PgPool);
 
@@ -45,6 +45,16 @@ fn found(rows: sqlx::postgres::PgQueryResult) -> Result<()> {
 const REVIEW_COLS: &str =
     "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
 const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
+const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path";
+
+async fn insert_token(tx: &mut PgConnection, v: Token) -> Result<()> {
+    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
+        .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope)
+        .bind(v.managed_name).bind(v.managed_output_path).execute(tx).await?;
+    Ok(())
+}
 
 #[derive(sqlx::FromRow)]
 struct StoredEntry {
@@ -96,14 +106,14 @@ async fn check_credential(
         }
     }
     let token = if let Some(id) = credential.token_id {
-        let token: Token = sqlx::query_as(
-            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,track_scope,revoked_at,expires_at
-             FROM api_tokens WHERE id=$1 AND principal_id=$2 FOR SHARE",
-        )
+        let token: Token = sqlx::query_as(&format!(
+            "SELECT {TOKEN_COLS} FROM api_tokens WHERE id=$1 AND principal_id=$2 FOR SHARE",
+        ))
         .bind(id)
         .bind(credential.principal_id)
         .fetch_optional(&mut **tx)
-        .await?.ok_or(StoreError::Unauthorized)?;
+        .await?
+        .ok_or(StoreError::Unauthorized)?;
         if token.revoked_at.is_some() || token.expires_at.is_some_and(|t| t <= nexus_core::now()) {
             return Err(StoreError::Unauthorized);
         }
@@ -284,35 +294,32 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
-    async fn create_token(&self, actor: Credential<'_>, v: Token) -> Result<()> {
+    async fn create_token(&self, actor: Credential<'_>, mut v: Token) -> Result<()> {
         let mut tx = self.0.begin().await?;
         check_credential(&mut tx, actor).await?;
         if v.principal_id != actor.principal_id {
             return Err(StoreError::Unauthorized);
         }
-        sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-            .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
-            .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope).execute(&mut *tx).await?;
+        v.managed_name = None;
+        v.managed_output_path = None;
+        insert_token(&mut tx, v).await?;
         tx.commit().await?;
         Ok(())
     }
 
     async fn token(&self, id: &str) -> Result<Option<Token>> {
-        Ok(sqlx::query_as(
-            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope
-            FROM api_tokens WHERE id=$1",
+        Ok(
+            sqlx::query_as(&format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE id=$1"))
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?,
         )
-        .bind(id)
-        .fetch_optional(&self.0)
-        .await?)
     }
 
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>> {
-        Ok(sqlx::query_as(
-            "SELECT id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope
-            FROM api_tokens WHERE principal_id=$1 ORDER BY id",
-        )
+        Ok(sqlx::query_as(&format!(
+            "SELECT {TOKEN_COLS} FROM api_tokens WHERE principal_id=$1 ORDER BY id",
+        ))
         .bind(principal)
         .fetch_all(&self.0)
         .await?)
@@ -335,6 +342,49 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
+    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>> {
+        // Never return a session holding an advisory lock to the pool, even on cancellation.
+        let mut connection = PgConnection::connect_with(&self.0.connect_options()).await?;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(0x6e78_7774_7265_636f_i64)
+            .execute(&mut connection)
+            .await?;
+        Ok(Box::new(connection))
+    }
+
+    async fn create_managed_token(&self, token: Token) -> Result<()> {
+        if !token.is_managed() {
+            return Err(StoreError::Unauthorized);
+        }
+        let mut tx = self.0.begin().await?;
+        let active: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM principals WHERE id=$1 AND issuer=$2 AND disabled_at IS NULL FOR SHARE",
+        )
+        .bind(&token.principal_id)
+        .bind(WORKLOAD_PRINCIPAL_ISSUER)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_none() {
+            return Err(StoreError::Unauthorized);
+        }
+        insert_token(&mut tx, token).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn active_managed_tokens(&self) -> Result<Vec<Token>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {TOKEN_COLS} FROM api_tokens WHERE managed_name IS NOT NULL AND revoked_at IS NULL",
+        ))
+        .fetch_all(&self.0)
+        .await?)
+    }
+
+    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET revoked_at=$3 WHERE id=$1 AND managed_name=$2 AND revoked_at IS NULL")
+            .bind(id).bind(managed_name).bind(now).execute(&self.0).await?;
+        Ok(())
+    }
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
         &self,

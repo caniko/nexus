@@ -5,6 +5,8 @@ mod pg;
 pub use memory::MemoryStore;
 pub use pg::PgStore;
 
+pub const WORKLOAD_PRINCIPAL_ISSUER: &str = "urn:nexus:workload";
+
 use async_trait::async_trait;
 #[cfg(feature = "brick-audit")]
 use nexus_core::AuditBundle;
@@ -101,13 +103,19 @@ fn snapshot_name(doc: &Value) -> Option<String> {
         .map(|name| name.replace('\0', "\u{fffd}"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("not found")]
     NotFound,
+    #[error("state conflict")]
     Conflict,
+    #[error("credential no longer authorized")]
     Unauthorized,
+    #[error("operation not permitted")]
     Forbidden,
+    #[error(transparent)]
     Invalid(nexus_core::Error),
+    #[error(transparent)]
     Backend(anyhow::Error),
 }
 
@@ -191,6 +199,14 @@ pub struct Token {
     pub subject_allowlist: Option<Vec<String>>,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub managed_name: Option<String>,
+    pub managed_output_path: Option<String>,
+}
+
+impl Token {
+    fn is_managed(&self) -> bool {
+        self.managed_name.is_some() && self.managed_output_path.is_some()
+    }
 }
 
 pub(crate) fn permits(list: Option<&[String]>, value: Option<&str>) -> bool {
@@ -372,6 +388,11 @@ pub trait NexusStore: Send + Sync {
     async fn token(&self, id: &str) -> Result<Option<Token>>;
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>>;
     async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
+    /// Keep the returned guard alive for the entire reconciliation pass.
+    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>>;
+    async fn create_managed_token(&self, token: Token) -> Result<()>;
+    async fn active_managed_tokens(&self) -> Result<Vec<Token>>;
+    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()>;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
         &self,

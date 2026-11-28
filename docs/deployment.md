@@ -97,6 +97,39 @@ If clients need separate quotas, configure them at the ingress.
 Before opening ingress, verify `/readyz` both locally and through HTTPS, verify
 login and a restricted upload, and confirm that the upload is not public.
 
+## Managed workload tokens
+
+Use `services.nexus.workloadTokens.<name>.tracks` to provision upload
+credentials without a reviewer login. List each track explicitly in
+`services.nexus.settings.tracks`. Leave `subjects` empty for an audit
+uploader. Give the consumer access through the `group` option and read the
+credential from `services.nexus.workloadTokens.<name>.path`. The default file
+mode is `0440`. The file contains a raw bearer token, not the CLI's saved
+device-login JSON.
+
+NixOS reconciles the declarations at activation and checks for rotation
+daily. Removing a declaration revokes its credential. Custom output parents
+must already exist and be writable by Nexus. If you move or retire a token
+outside `/var/lib/nexus/tokens`, keep its former parent in
+`systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths` for
+that activation so the service can remove the old file.
+
+Without NixOS, run `nexus-server db migrate` and then
+`nexus-server tokens reconcile --spec /etc/nexus/workload-tokens.toml` with
+the same `NEXUS_CONFIG`, `NEXUS_DATABASE_URL`, and optional
+`NEXUS_UPLOAD_SCOPE` as the server. For example:
+
+```toml
+[[tokens]]
+name = "audit-ingest"
+tracks = ["audits"]
+ttl_days = 30
+output_path = "/var/lib/nexus/tokens/audit-ingest"
+```
+
+JSON specs also work. Pass an empty spec to retire all managed tokens
+without touching tokens minted in the reviewer console.
+
 ## Static publication
 
 `nexus build --config nexus.toml --store ./store --out ./dist` writes the public

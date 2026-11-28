@@ -832,6 +832,8 @@ async fn upload_scope_disclosure_and_rendering() {
                 principal_id: row.principal_id.clone(),
                 expires_at: Some(now() - 1),
                 revoked_at: None,
+                managed_name: None,
+                managed_output_path: None,
             },
         )
         .await
@@ -1561,6 +1563,8 @@ fn credential_cases(id: &str, principal: &str, expiry: Option<i64>) -> Token {
         track_scope: None,
         expires_at: expiry,
         revoked_at: None,
+        managed_name: None,
+        managed_output_path: None,
     }
 }
 
@@ -2153,7 +2157,355 @@ async fn postgres_migration_and_roundtrip() {
     assert_eq!(scores["pct_good_rp_screened"].as_f64(), Some(7.0));
     assert_eq!(scores["n_feedback_sent"], 1);
     postgres_audit(&store).await;
-    custom_tracks(store).await;
+    custom_tracks(store.clone()).await;
+    #[cfg(unix)]
+    managed_workload_tokens(store).await;
+}
+
+#[cfg(unix)]
+fn workload_config() -> nexus_core::NexusConfig {
+    let mut audits = AUDITS.clone();
+    audits.id = "workload-audit".into();
+    let mut reviews = REVIEWS.clone();
+    reviews.id = "workload-review".into();
+    let mut disabled = reviews.clone();
+    disabled.id = "workload-disabled".into();
+    disabled.enabled = false;
+    let mut config = nexus_core::NexusConfig {
+        tracks: vec![audits, reviews, disabled],
+        ..Default::default()
+    };
+    config.site.token_prefix = "work_".into();
+    config.auth.admin_subjects = vec!["workload:processor".into()];
+    config
+}
+
+#[cfg(unix)]
+fn workload_declaration(path: std::path::PathBuf) -> nexus_server::reconcile::ManagedTokenSpec {
+    nexus_server::reconcile::ManagedTokenSpec {
+        name: "processor".into(),
+        tracks: vec!["workload-audit".into(), "workload-audit".into()],
+        scope: None,
+        subjects: vec![],
+        ttl_days: 1,
+        rotate_before_days: None,
+        output_path: path,
+        group: None,
+        mode: Some("0400".into()),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_workload_tokens_memory() {
+    managed_workload_tokens(Arc::new(MemoryStore::default())).await;
+}
+
+#[cfg(unix)]
+async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
+    use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("new/nested/token");
+    let config = workload_config();
+    let mut spec = ReconcileSpec {
+        tokens: vec![workload_declaration(path.clone())],
+    };
+    let (oidc, _provider) = mock_oidc().await;
+    let router = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        config.clone(),
+        Default::default(),
+    )
+    .await;
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let response = form(&router, "/admin/tokens", &cookie, &[("csrf", &csrf)]).await;
+    assert_eq!(response.status(), 200);
+    let human = hidden(&text(response).await, "id=\"new-token\">", '<');
+    let expected_prefix = config.site.token_prefix.as_str();
+    let read_token = |path: &std::path::Path| fs::read_to_string(path).unwrap();
+    let token_id = |raw: &str| {
+        raw.strip_prefix(expected_prefix)
+            .unwrap()
+            .split_once('_')
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    assert!(
+        store
+            .token(&token_id(&human))
+            .await
+            .unwrap()
+            .unwrap()
+            .managed_name
+            .is_none()
+    );
+    store
+        .revoke_managed_token(&token_id(&human), "processor", now())
+        .await
+        .unwrap();
+
+    let (first_pass, second_pass) = tokio::join!(
+        reconcile(&*store, &config, &spec),
+        reconcile(&*store, &config, &spec)
+    );
+    let (first_pass, second_pass) = (first_pass.unwrap(), second_pass.unwrap());
+    assert_eq!(first_pass.minted + second_pass.minted, 1);
+    assert_eq!(first_pass.kept + second_pass.kept, 1);
+    let first = read_token(&path);
+    assert!(!first.ends_with('\n'));
+    let first_id = token_id(&first);
+    let first_stat = fs::metadata(&path).unwrap();
+    assert_eq!(first_stat.mode() & 0o777, 0o400);
+    assert_eq!(
+        fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
+        0o711
+    );
+    let rows = store.active_managed_tokens().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, first_id);
+    assert_eq!(rows[0].track_scope.as_ref().unwrap(), &["workload-audit"]);
+    assert!(rows[0].subject_allowlist.is_none());
+    let principal = store
+        .principal(&rows[0].principal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(principal.issuer, WORKLOAD_PRINCIPAL_ISSUER);
+    assert_eq!(principal.subject, "workload:processor");
+    // Even a signed session pointing at this principal, with the reviewer bit
+    // and the subject on the admin allowlist, must not authorize browser routes.
+    let cookie_value = cookie.split_once('=').unwrap().1;
+    let session_id = sha256(cookie_value.split_once('.').unwrap().0.as_bytes());
+    let mut workload_session = store.session(&session_id).await.unwrap().unwrap();
+    store.delete_session(&session_id).await.unwrap();
+    workload_session.principal_id = principal.id;
+    workload_session.reviewer = true;
+    store.create_session(workload_session, now()).await.unwrap();
+    assert_eq!(get(&router, "/admin", Some(&cookie)).await.status(), 401);
+    assert_eq!(
+        get(&router, "/admin/tokens", Some(&cookie)).await.status(),
+        401
+    );
+    assert_eq!(whoami(&router, &first).await.status(), 200);
+    let audit = audit_fixture();
+    let audit_path = format!("/api/v1/workload-audit/bundles/{}", id(&audit.doc));
+    assert_eq!(
+        put(&router, &audit_path, &first, &wire("manifest", &audit)).await,
+        201
+    );
+    let review = review_fixture("000123");
+    let review_path = format!("/api/v1/workload-review/reviews/{}", id(&review.doc));
+    let review_wire = wire("review", &review);
+    assert_eq!(put(&router, &review_path, &first, &review_wire).await, 403);
+    for (method, route) in [
+        (Method::GET, "/admin".into()),
+        (Method::GET, "/admin/tokens".into()),
+        (Method::POST, "/admin/tokens".into()),
+        (Method::POST, format!("/admin/tokens/{first_id}/revoke")),
+    ] {
+        assert_eq!(
+            send(
+                &router,
+                request(method, &route)
+                    .header(header::AUTHORIZATION, format!("Bearer {first}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+                ""
+            )
+            .await
+            .status(),
+            403
+        );
+    }
+
+    let orphan = root.join("old-output");
+    fs::write(&orphan, "").unwrap();
+    let mut stray = rows[0].clone();
+    stray.id = "stray-workload-token".into();
+    stray.managed_output_path = Some(orphan.to_str().unwrap().into());
+    store.create_managed_token(stray).await.unwrap();
+    let no_op = reconcile(&*store, &config, &spec).await.unwrap();
+    assert_eq!((no_op.kept, no_op.revoked), (1, 1));
+    assert!(!orphan.exists());
+    let unchanged = fs::metadata(&path).unwrap();
+    assert_eq!(unchanged.ino(), first_stat.ino());
+    assert_eq!(
+        unchanged.modified().unwrap(),
+        first_stat.modified().unwrap()
+    );
+    // Fix permissions through the existing descriptor without rotating.
+    spec.tokens[0].mode = None;
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().kept, 1);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o440);
+    assert!(read_token(&path) == first);
+
+    // Changing the rotation window crosses the original token's one-day expiry threshold.
+    spec.tokens[0].ttl_days = 3;
+    spec.tokens[0].rotate_before_days = Some(1);
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().minted, 1);
+    let second = read_token(&path);
+    assert_eq!(whoami(&router, &first).await.status(), 401);
+    assert_eq!(whoami(&router, &second).await.status(), 200);
+    assert_ne!(fs::metadata(&path).unwrap().ino(), first_stat.ino());
+
+    // Drift rotates a still-healthy token and replaces its access policy.
+    spec.tokens[0].tracks = vec!["workload-review".into()];
+    spec.tokens[0].subjects = vec!["000123".into(), "000123".into()];
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().minted, 1);
+    let third = read_token(&path);
+    assert_eq!(whoami(&router, &second).await.status(), 401);
+    assert_eq!(put(&router, &review_path, &third, &review_wire).await, 201);
+    let denied = review_fixture("000124");
+    let denied_path = format!("/api/v1/workload-review/reviews/{}", id(&denied.doc));
+    assert_eq!(
+        put(&router, &denied_path, &third, &wire("review", &denied)).await,
+        403
+    );
+
+    let blocked = root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    // A directory at the output fails validation; an unwritable parent fails
+    // after insertion, exercising rollback of the replacement row as well.
+    spec.tokens[0].output_path = blocked.clone();
+    assert!(reconcile(&*store, &config, &spec).await.is_err());
+    // SAFETY: geteuid has no arguments or side effects.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+        spec.tokens[0].output_path = blocked.join("credential");
+        let failed = reconcile(&*store, &config, &spec).await;
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(format!("{:#}", failed.unwrap_err()).contains("create temporary credential file"));
+        assert_eq!(fs::read_dir(&blocked).unwrap().count(), 0);
+    }
+    assert_eq!(whoami(&router, &third).await.status(), 200);
+    let active = store.active_managed_tokens().await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, token_id(&third));
+
+    // Moving removes the former file; reassigning a path must not remove it.
+    let moved = root.join("moved");
+    spec.tokens[0].output_path = moved.clone();
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().revoked, 1);
+    assert!(!path.exists());
+    assert_eq!(whoami(&router, &third).await.status(), 401);
+    let fourth = read_token(&moved);
+    spec.tokens[0].name = "successor".into();
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().revoked, 1);
+    let last = read_token(&moved);
+    assert_eq!(whoami(&router, &fourth).await.status(), 401);
+    assert_eq!(whoami(&router, &last).await.status(), 200);
+    spec.tokens.clear();
+    assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().revoked, 1);
+    assert!(!moved.exists());
+    assert!(store.active_managed_tokens().await.unwrap().is_empty());
+    assert_eq!(whoami(&router, &last).await.status(), 401);
+    assert_eq!(whoami(&router, &human).await.status(), 200);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_workload_declarations_do_not_mutate_state() {
+    use nexus_server::reconcile::{
+        ManagedTokenSpec, ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile,
+    };
+    use std::{fs, os::unix::fs::symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let config = workload_config();
+    let store = MemoryStore::default();
+    let good = workload_declaration(root.join("new/good"));
+    let mut invalid = workload_declaration(root.join("bad"));
+    invalid.name = "independent".into();
+    symlink(&root, root.join("symlink-parent")).unwrap();
+    symlink(root.join("missing"), root.join("symlink-output")).unwrap();
+    fs::write(root.join("regular"), "").unwrap();
+    fs::hard_link(root.join("regular"), root.join("hardlink")).unwrap();
+    let cases: &[fn(&mut ManagedTokenSpec)] = &[
+        |t| t.name = ".invalid".into(),
+        |t| t.name = "x".repeat(65),
+        |t| t.name = "processor".into(),
+        |t| t.tracks = vec!["unknown".into()],
+        |t| t.tracks = vec!["workload-disabled".into()],
+        |t| t.tracks.clear(),
+        |t| t.tracks = vec!["workload-audit".into(); 257],
+        |t| t.subjects = vec!["bad/subject".into()],
+        |t| t.ttl_days = 0,
+        |t| t.ttl_days = 366,
+        |t| t.rotate_before_days = Some(t.ttl_days),
+        |t| t.output_path = "/nix/store/forbidden".into(),
+        |t| t.output_path = "relative".into(),
+        |t| t.output_path.set_file_name("../parent"),
+        |t| t.output_path.set_file_name("symlink-output"),
+        |t| t.output_path.set_file_name("symlink-parent/file"),
+        |t| t.output_path.set_file_name("hardlink"),
+        |t| t.output_path.set_file_name("new/./good"),
+        |t| t.mode = Some("0644".into()),
+        |t| t.scope = Some("other:write".into()),
+        |t| t.group = Some("nexus-nonexistent-test-group-7ac0899".into()),
+    ];
+    for edit in cases {
+        let mut entry = invalid.clone();
+        edit(&mut entry);
+        assert!(
+            reconcile(
+                &store,
+                &config,
+                &ReconcileSpec {
+                    tokens: vec![good.clone(), entry]
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
+    let admin = store
+        .provision_principal("operator", "test:issuer", "operator")
+        .await
+        .unwrap();
+    let disabled = store
+        .provision_principal(
+            "disabled",
+            WORKLOAD_PRINCIPAL_ISSUER,
+            "workload:independent",
+        )
+        .await
+        .unwrap();
+    store
+        .disable(Credential::principal(&admin.id), &disabled.id, now())
+        .await
+        .unwrap();
+    let error = reconcile(
+        &store,
+        &config,
+        &ReconcileSpec {
+            tokens: vec![good, invalid],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("workload:independent is disabled")
+    );
+    assert!(
+        store
+            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.active_managed_tokens().await.unwrap().is_empty());
+    assert!(!root.join("new").exists());
 }
 
 async fn postgres_audit(store: &Arc<PgStore>) {

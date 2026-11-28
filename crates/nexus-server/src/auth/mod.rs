@@ -1,5 +1,6 @@
 mod oidc;
 
+pub use crate::db::WORKLOAD_PRINCIPAL_ISSUER;
 use crate::{
     db::{Credential, NexusStore, Principal, Session, StoreError, Token},
     web::Error,
@@ -107,6 +108,33 @@ fn encoded_32(value: &str) -> bool {
         && URL_SAFE_NO_PAD
             .decode(value)
             .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+pub(crate) fn token_scope_item(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+pub(crate) fn generate_token(prefix: &str) -> Result<(String, String, String)> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).context("OS random source unavailable")?;
+    let id = hex::encode(bytes);
+    let secret = random()?;
+    let digest = sha256(secret.as_bytes());
+    let formatted = format!("{prefix}{id}_{secret}");
+    Ok((id, digest, formatted))
+}
+
+pub(crate) fn token_claim<'a>(prefix: &str, raw: &'a str) -> Option<(&'a str, String)> {
+    let (id, secret) = raw.strip_prefix(prefix)?.split_once('_')?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && encoded_32(secret))
+        .then(|| (id, sha256(secret.as_bytes())))
+}
+
+pub(crate) fn token_matches(left: &str, right: &str) -> bool {
+    bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
 fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -244,7 +272,7 @@ impl Auth {
                 &claims.sub,
             )
             .await?;
-        if principal.disabled_at.is_some() {
+        if principal.disabled_at.is_some() || principal.issuer == WORKLOAD_PRINCIPAL_ISSUER {
             return Err(Error::Unauthorized);
         }
         let raw = random().map_err(Error::internal)?;
@@ -305,7 +333,11 @@ impl Auth {
             .store
             .principal(&session.principal_id)
             .await?
-            .filter(|p| p.disabled_at.is_none() && p.issuer == self.config.issuer)
+            .filter(|p| {
+                p.disabled_at.is_none()
+                    && p.issuer == self.config.issuer
+                    && p.issuer != WORKLOAD_PRINCIPAL_ISSUER
+            })
         else {
             return Ok(None);
         };
@@ -330,14 +362,11 @@ impl Auth {
         if headers.next().is_some() {
             return Err(Error::Unauthorized);
         }
-        let actor = if let Some(token) = raw.strip_prefix(&self.config.token_prefix) {
-            let (id, secret) = token.split_once('_').ok_or(Error::Unauthorized)?;
-            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || !encoded_32(secret) {
-                return Err(Error::Unauthorized);
-            }
-            let candidate = sha256(secret.as_bytes());
+        let actor = if raw.starts_with(&self.config.token_prefix) {
+            let (id, candidate) =
+                token_claim(&self.config.token_prefix, raw).ok_or(Error::Unauthorized)?;
             let token = self.store.token(id).await?.ok_or(Error::Unauthorized)?;
-            if !bool::from(token.digest.as_bytes().ct_eq(candidate.as_bytes()))
+            if !token_matches(&token.digest, &candidate)
                 || token.revoked_at.is_some()
                 || token.expires_at.is_some_and(|t| t <= now())
             {
@@ -395,37 +424,26 @@ impl Auth {
         expires_at: Option<i64>,
     ) -> Result<String, Error> {
         for list in [&track_scope, &subject_allowlist].into_iter().flatten() {
-            if list.len() > 256
-                || list.iter().any(|id| {
-                    id.is_empty()
-                        || id.len() > 128
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                })
-            {
+            if list.len() > 256 || list.iter().any(|id| !token_scope_item(id)) {
                 return Err(Error::Bad("invalid token scope"));
             }
         }
-        let mut id = [0u8; 16];
-        getrandom::fill(&mut id).map_err(|err| {
-            tracing::error!(error = ?err, "could not generate workload token ID");
-            Error::Unavailable
-        })?;
-        let id = hex::encode(id);
-        let secret = random().map_err(Error::internal)?;
+        let (id, digest, formatted) =
+            generate_token(&self.config.token_prefix).map_err(Error::internal)?;
         self.store
             .create_token(
                 actor,
                 Token {
-                    id: id.clone(),
+                    id,
                     principal_id: actor.principal_id.to_owned(),
-                    digest: sha256(secret.as_bytes()),
+                    digest,
                     scopes: vec![self.config.upload_scope.clone()],
                     track_scope,
                     subject_allowlist,
                     expires_at,
                     revoked_at: None,
+                    managed_name: None,
+                    managed_output_path: None,
                 },
             )
             .await
@@ -436,7 +454,7 @@ impl Auth {
                     e.into()
                 }
             })?;
-        Ok(format!("{}{id}_{secret}", self.config.token_prefix))
+        Ok(formatted)
     }
 }
 

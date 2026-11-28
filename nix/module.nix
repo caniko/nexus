@@ -41,6 +41,36 @@ self: {
     then cfg.oidcIssuer
     else cfg.settings.auth.oidc_issuer or null;
   nonEmptyString = value: builtins.isString value && value != "";
+  tokenPaths = lib.mapAttrsToList (_: t: t.outputPath) cfg.workloadTokens;
+  pathParts = path: lib.filter (part: part != "" && part != ".") (lib.splitString "/" path);
+  tokenParents = lib.unique (map builtins.dirOf tokenPaths);
+  tokenSpec = pkgs.writeText "nexus-workload-tokens.json" (builtins.toJSON {
+    tokens =
+      lib.mapAttrsToList (name: t: {
+        inherit name;
+        inherit (t) tracks subjects group mode;
+        ttl_days = t.ttlDays;
+        rotate_before_days = t.rotateBeforeDays;
+        output_path = t.outputPath;
+      })
+      cfg.workloadTokens;
+  });
+  tokenService = {
+    environment =
+      dbEnv
+      // lib.optionalAttrs hasSettings {NEXUS_CONFIG = configFile;}
+      // lib.optionalAttrs (cfg.uploadScope != null) {NEXUS_UPLOAD_SCOPE = cfg.uploadScope;};
+    serviceConfig =
+      common
+      // {
+        Type = "oneshot";
+        StateDirectory = ["nexus" "nexus/tokens"];
+        StateDirectoryMode = "0711";
+        SupplementaryGroups = lib.unique (lib.filter (g: g != user) (lib.mapAttrsToList (_: t: t.group) cfg.workloadTokens));
+        ReadWritePaths = lib.filter (p: p != "/var/lib/nexus/tokens" && !lib.hasPrefix "/var/lib/nexus/tokens/" p) tokenParents;
+        ExecStart = "${lib.getExe cfg.package} tokens reconcile --spec ${tokenSpec}";
+      };
+  };
 in {
   # Sonatype Nexus3 uses the same option namespace and systemd unit.
   disabledModules = ["services/web-apps/nexus.nix"];
@@ -127,19 +157,104 @@ in {
       default = null;
       description = "Runtime path to the optional confidential browser client secret.";
     };
+    workloadTokens = mkOption {
+      default = {};
+      description = "Managed upload credentials keyed by workload name.";
+      type = types.attrsOf (types.submodule ({
+        name,
+        config,
+        ...
+      }: {
+        options = {
+          tracks = mkOption {
+            type = types.listOf types.str;
+            description = "Enabled Nexus tracks that the credential may upload to.";
+          };
+          subjects = mkOption {
+            type = types.listOf types.str;
+            default = [];
+            description = "Allowed subjects. An empty list does not restrict subjects.";
+          };
+          ttlDays = mkOption {
+            type = types.ints.between 1 365;
+            default = 30;
+            description = "Credential lifetime in days.";
+          };
+          rotateBeforeDays = mkOption {
+            type = types.ints.between 0 364;
+            default = lib.min 7 (config.ttlDays / 3);
+            defaultText = lib.literalExpression "lib.min 7 (ttlDays / 3)";
+            description = "Rotate when the remaining lifetime is at most this many days.";
+          };
+          group = mkOption {
+            type = types.str;
+            default = "nexus";
+            description = "Existing Unix group that owns the credential file.";
+          };
+          mode = mkOption {
+            type = types.enum ["0400" "0440" "0600" "0640"];
+            default = "0440";
+            description = "Credential file permissions.";
+          };
+          outputPath = mkOption {
+            type = credentialType;
+            default = "/var/lib/nexus/tokens/${name}";
+            defaultText = lib.literalExpression ''"/var/lib/nexus/tokens/''${name}"'';
+            description = "Runtime credential path. Custom parents outside the state directory must already exist and be writable by Nexus.";
+          };
+          path = mkOption {
+            type = types.str;
+            readOnly = true;
+            default = config.outputPath;
+            defaultText = lib.literalExpression "outputPath";
+            description = "Credential path for consumers.";
+          };
+        };
+      }));
+    };
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      {
-        assertion = nonEmptyString publicUrl;
-        message = "Set services.nexus.publicUrl or services.nexus.settings.site.public_origin to a non-empty URL.";
-      }
-      {
-        assertion = nonEmptyString oidcIssuer;
-        message = "Set services.nexus.oidcIssuer or services.nexus.settings.auth.oidc_issuer to a non-empty URL.";
-      }
-    ];
+    assertions =
+      [
+        {
+          assertion = nonEmptyString publicUrl;
+          message = "Set services.nexus.publicUrl or services.nexus.settings.site.public_origin to a non-empty URL.";
+        }
+        {
+          assertion = nonEmptyString oidcIssuer;
+          message = "Set services.nexus.oidcIssuer or services.nexus.settings.auth.oidc_issuer to a non-empty URL.";
+        }
+        {
+          assertion = lib.length (lib.unique (map pathParts tokenPaths)) == lib.length tokenPaths;
+          message = "services.nexus.workloadTokens must use distinct output paths.";
+        }
+      ]
+      ++ lib.concatLists (lib.mapAttrsToList (name: t: [
+          {
+            assertion = builtins.stringLength name <= 64 && builtins.match "[a-z0-9][a-z0-9._-]*" name != null;
+            message = "Invalid services.nexus.workloadTokens name: ${name}.";
+          }
+          {
+            assertion =
+              t.tracks
+              != []
+              && (!(cfg.settings ? tracks)
+                || lib.all (id:
+                  lib.any (track: track.id == id && (track.enabled or true)) cfg.settings.tracks)
+                t.tracks);
+            message = "services.nexus.workloadTokens.${name}.tracks must list enabled Nexus tracks.";
+          }
+          {
+            assertion = t.rotateBeforeDays < t.ttlDays;
+            message = "services.nexus.workloadTokens.${name}.rotateBeforeDays must be less than ttlDays.";
+          }
+          {
+            assertion = !(lib.elem ".." (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must not contain '..' segments.";
+          }
+        ])
+        cfg.workloadTokens);
 
     users.users.${user} = {
       isSystemUser = true;
@@ -175,6 +290,32 @@ in {
           RemainAfterExit = true;
           ExecStart = "${lib.getExe cfg.package} db migrate";
         };
+    };
+    systemd.services.nexus-workload-tokens =
+      tokenService
+      // {
+        description = "Reconcile Nexus workload credentials";
+        after = ["nexus-migrate.service"];
+        requires = ["nexus-migrate.service"];
+        before = ["nexus.service"];
+        wantedBy = ["multi-user.target"];
+        restartTriggers = [tokenSpec cfg.package] ++ lib.optional hasSettings configFile;
+        serviceConfig = tokenService.serviceConfig // {RemainAfterExit = true;};
+      };
+    systemd.services.nexus-workload-tokens-rotate = mkIf (cfg.workloadTokens != {}) (tokenService
+      // {
+        description = "Rotate Nexus workload credentials";
+        after = ["nexus-migrate.service" "nexus-workload-tokens.service"];
+        requires = ["nexus-migrate.service"];
+      });
+    systemd.timers.nexus-workload-tokens = mkIf (cfg.workloadTokens != {}) {
+      wantedBy = ["timers.target"];
+      timerConfig = {
+        OnCalendar = "daily";
+        Persistent = true;
+        RandomizedDelaySec = "1h";
+        Unit = "nexus-workload-tokens-rotate.service";
+      };
     };
     systemd.services.nexus = {
       description = "Nexus";
