@@ -251,6 +251,73 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_parent_lock_budget_is_shared_across_the_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let contended = root.join("contended");
+        let exposed = contended.join("alpha");
+        let healthy = root.join("healthy/token");
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        let mut declarations = ReconcileSpec {
+            tokens: vec![named("alpha", exposed.clone())],
+        };
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+        let bearer = fs::read(&exposed).unwrap();
+        fs::set_permissions(&exposed, fs::Permissions::from_mode(0o644)).unwrap();
+        let inode = fs::metadata(&exposed).unwrap().ino();
+
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(contended.join(".nexus-reconcile.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let blocked = ["alpha", "bravo", "charlie", "delta"];
+        declarations.tokens.extend(
+            blocked[1..]
+                .iter()
+                .map(|name| named(name, contended.join(name))),
+        );
+        declarations.tokens.push(named("healthy", healthy.clone()));
+
+        let started = tokio::time::Instant::now();
+        let error = timeout(
+            Duration::from_secs(9),
+            reconcile(&store, &config, &declarations),
+        )
+        .await
+        .expect("shared directory lock budget exceeded")
+        .unwrap_err()
+        .to_string();
+        assert!(started.elapsed() < Duration::from_secs(9));
+        for name in blocked {
+            assert!(
+                error.contains(&format!(
+                    "reconcile workload token {name}: timed out waiting for credential directory lock"
+                )),
+                "{error}"
+            );
+        }
+        let revoked = store.token(&old.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some() && revoked.managed_cleaned_at.is_none());
+        let metadata = fs::metadata(&exposed).unwrap();
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.mode() & 0o777, 0o644);
+        assert!(fs::read(&exposed).unwrap() == bearer);
+        assert_eq!(fs::read_dir(&contended).unwrap().count(), 2);
+        let active: Vec<_> = rows(&store)
+            .await
+            .into_iter()
+            .filter(|row| row.revoked_at.is_none())
+            .collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].managed_name.as_deref(), Some("healthy"));
+        assert!(fs::metadata(healthy).unwrap().len() > 0);
+        drop(lock);
+    }
+
+    #[tokio::test]
     #[ignore = "requires CAP_CHOWN and no DAC override (e.g. a mapped user namespace)"]
     async fn workload_revokes_foreign_unreadable_credentials_only_at_the_declared_path() {
         assert_foreign_unsafe_revocation(false).await;
@@ -1238,7 +1305,7 @@ mod linux {
     }
 
     #[tokio::test]
-    #[ignore = "requires NEXUS_TEST_DATABASE_URL"]
+    #[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
     async fn workload_postgres_lock_timeout_leaves_credentials_unchanged() {
         let (url, store1) = postgres().await;
         let store2 = PgStore::connect(&url)

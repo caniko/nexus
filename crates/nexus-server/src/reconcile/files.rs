@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     ffi::{CString, OsStr},
     fs::File,
     io::{Read, Write},
@@ -20,6 +21,7 @@ use crate::{
 
 pub(super) const DIR_LOCK_NAME: &str = ".nexus-reconcile.lock";
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) type LockBudgets = HashMap<(u64, u64), Duration>;
 
 fn is_reserved_component(name: &OsStr) -> bool {
     name == OsStr::new(DIR_LOCK_NAME)
@@ -487,8 +489,22 @@ pub(super) fn read(file: &File) -> Result<Option<String>> {
 }
 
 impl Parent<'_> {
-    pub(super) async fn lock_exclusive(&mut self) -> Result<()> {
-        self.lock_exclusive_timeout(LOCK_TIMEOUT).await
+    #[allow(clippy::unnecessary_cast)] // Stat field widths vary by platform.
+    pub(super) fn dir_id(&self) -> Result<(u64, u64)> {
+        let stat = fs::fstat(&self.dir)?;
+        Ok((stat.st_dev as u64, stat.st_ino as u64))
+    }
+
+    pub(super) async fn lock_exclusive_budget(
+        &mut self,
+        budgets: &mut LockBudgets,
+        cap: Duration,
+    ) -> Result<()> {
+        let budget = budgets.entry(self.dir_id()?).or_insert(LOCK_TIMEOUT);
+        let started = tokio::time::Instant::now();
+        let result = self.lock_exclusive_timeout((*budget).min(cap)).await;
+        *budget = budget.saturating_sub(started.elapsed());
+        result
     }
 
     pub(super) async fn lock_exclusive_timeout(&mut self, timeout: Duration) -> Result<()> {

@@ -18,7 +18,7 @@ use crate::{
     db::{NexusStore, StoreError, Token, TokenReconcileSession},
     web::validated_effective_tracks,
 };
-use files::{InstallError, ParentLookup, Target};
+use files::{InstallError, LOCK_TIMEOUT, LockBudgets, ParentLookup, Target};
 
 pub use crate::db::WORKLOAD_PRINCIPAL_ISSUER;
 
@@ -235,6 +235,7 @@ pub async fn reconcile(
         .map(|decl| (decl.name.as_str(), decl))
         .collect();
     let scope = &config.auth.upload_scope;
+    let mut lock_budgets = LockBudgets::new();
     audit_exposure(
         &mut *session,
         &decl_by_name,
@@ -242,6 +243,7 @@ pub async fn reconcile(
         &mut active,
         &mut cleanup,
         &mut summary,
+        &mut lock_budgets,
     )
     .await?;
     let mut active_by_id: HashMap<_, _> = active
@@ -253,7 +255,7 @@ pub async fn reconcile(
     for decl in &declarations {
         if let Ok(ParentLookup::Ready(mut parent)) = files::parent(&decl.path, false)
             && parent
-                .lock_exclusive_timeout(Duration::from_millis(200))
+                .lock_exclusive_budget(&mut lock_budgets, Duration::from_millis(200))
                 .await
                 .is_ok()
             && let Ok(Target::File { file, foreign }) = parent.open_target()
@@ -322,6 +324,7 @@ pub async fn reconcile(
             &decl_by_name,
             &mut active,
             &mut summary,
+            &mut lock_budgets,
         )
         .await
         {
@@ -358,7 +361,7 @@ pub async fn reconcile(
     }
     let mut queued = HashSet::new();
     for row in cleanup.iter().filter(|row| queued.insert(row.id.as_str())) {
-        if let Err(error) = clean_retired(&mut *session, row).await {
+        if let Err(error) = clean_retired(&mut *session, row, &mut lock_budgets).await {
             if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) {
                 return Err(error);
             }
@@ -397,6 +400,7 @@ async fn audit_exposure(
     active: &mut HashMap<String, Vec<Token>>,
     cleanup: &mut Vec<Token>,
     summary: &mut ReconcileSummary,
+    lock_budgets: &mut LockBudgets,
 ) -> Result<()> {
     let mut by_path = BTreeMap::<_, Vec<_>>::new();
     for (name, rows) in active.iter_mut() {
@@ -433,7 +437,7 @@ async fn audit_exposure(
             }
         };
         let _ = parent
-            .lock_exclusive_timeout(Duration::from_millis(200))
+            .lock_exclusive_budget(lock_budgets, Duration::from_millis(200))
             .await;
         let published = parent.open_target();
         let published_read = match &published {
@@ -593,6 +597,7 @@ async fn revoke_matching_at_path(
     Ok(revoked)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cutover(
     session: &mut dyn TokenReconcileSession,
     config: &NexusConfig,
@@ -601,6 +606,7 @@ async fn cutover(
     decl_by_name: &HashMap<&str, &Declaration>,
     remaining: &mut HashMap<String, Vec<Token>>,
     summary: &mut ReconcileSummary,
+    lock_budgets: &mut LockBudgets,
 ) -> Result<(String, Option<Token>)> {
     let subject = format!("workload:{}", decl.name);
     let principal = session
@@ -623,7 +629,10 @@ async fn cutover(
             return Err(error);
         }
     };
-    if let Err(error) = parent.lock_exclusive().await {
+    if let Err(error) = parent
+        .lock_exclusive_budget(lock_budgets, LOCK_TIMEOUT)
+        .await
+    {
         let published = parent.open_target();
         revoke_matching_at_path(session, path, older, remaining, summary, |row| {
             target_is_exposed(&published, row, decl_by_name)
@@ -841,7 +850,11 @@ async fn confirm_active(session: &mut dyn TokenReconcileSession, id: &str) -> Re
     Ok(())
 }
 
-async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> Result<()> {
+async fn clean_retired(
+    session: &mut dyn TokenReconcileSession,
+    row: &Token,
+    lock_budgets: &mut LockBudgets,
+) -> Result<()> {
     let name = row
         .managed_name
         .as_deref()
@@ -854,7 +867,9 @@ async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> 
         files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
     match files::parent(&path, false)? {
         ParentLookup::Ready(mut parent) => {
-            parent.lock_exclusive().await?;
+            parent
+                .lock_exclusive_budget(lock_budgets, LOCK_TIMEOUT)
+                .await?;
             parent.clean_retired(row)?;
         }
         ParentLookup::Missing => {}

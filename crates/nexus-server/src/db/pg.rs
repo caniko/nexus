@@ -7,6 +7,21 @@ use std::time::Duration;
 
 const RECONCILE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn effective_lock_timeout_ms(timeout: Duration) -> i32 {
+    timeout.as_millis().clamp(1, i32::MAX as u128) as i32
+}
+
+#[test]
+fn reconcile_lock_timeout_fits_postgres_milliseconds() {
+    assert_eq!(effective_lock_timeout_ms(Duration::ZERO), 1);
+    assert_eq!(effective_lock_timeout_ms(Duration::from_secs(30)), 30_000);
+    assert_eq!(
+        effective_lock_timeout_ms(Duration::from_secs(30 * 86_400)),
+        i32::MAX
+    );
+    assert_eq!(effective_lock_timeout_ms(Duration::MAX), i32::MAX);
+}
+
 pub struct PgStore {
     pub pool: PgPool,
     reconcile_lock_timeout: Duration,
@@ -472,13 +487,9 @@ impl NexusStore for PgStore {
 
     async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>> {
         // Never return a session holding an advisory lock to the pool, even on cancellation.
-        let ms = self
-            .reconcile_lock_timeout
-            .as_millis()
-            .clamp(1, i64::MAX as u128) as i64;
-        let deadline = self
-            .reconcile_lock_timeout
-            .saturating_add(Duration::from_secs(5));
+        let ms = effective_lock_timeout_ms(self.reconcile_lock_timeout);
+        let effective = Duration::from_millis(ms as u64);
+        let deadline = effective.saturating_add(Duration::from_secs(5));
         match tokio::time::timeout(deadline, async {
             let mut connection = PgConnection::connect_with(&self.pool.connect_options()).await?;
             sqlx::query("SELECT set_config('lock_timeout', $1, false)")
