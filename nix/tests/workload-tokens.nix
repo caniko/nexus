@@ -101,9 +101,18 @@ in
   };
   assert rejects {audit = token // {outputPath = "/var/lib/../token";};};
   assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
-  ["/var/lib/nexus team/token" "/var/lib/nexus\tteam/token" "/var/lib/nexus\"team/token" "/var/lib/nexus'team/token" "/var/lib/nexus\\team/token"];
+  [
+    "/var/lib/nexus team/token"
+    "/var/lib/nexus\tteam/token"
+    "/var/lib/nexus\"team/token"
+    "/var/lib/nexus'team/token"
+    "/var/lib/nexus\\team/token"
+    "/var/lib/%t/token"
+    "/var/lib/nexus/%n/token"
+    (builtins.fromJSON ''"/var/lib/nexus\u001bteam/token"'')
+  ];
   assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
-  ["/" "/." "///" "${builtins.storeDir}/foo" "${builtins.dirOf builtins.storeDir}/./${builtins.baseNameOf builtins.storeDir}/foo"];
+  ["/" "/." "///" "/token" "${builtins.storeDir}/foo" "${builtins.dirOf builtins.storeDir}/./${builtins.baseNameOf builtins.storeDir}/foo"];
   assert rejects {
     audit = token;
     child = token // {outputPath = "/var/lib/nexus/tokens/audit/child";};

@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     os::fd::OwnedFd,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,6 +17,9 @@ use crate::{
     auth::{any_token_claim, token_matches},
     db::Token,
 };
+
+pub(super) const DIR_LOCK_NAME: &str = ".nexus-reconcile.lock";
+pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "output path must be absolute");
@@ -32,7 +36,14 @@ pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
         !path.starts_with("/nix/store"),
         "output path must be outside /nix/store"
     );
-    ensure!(path.file_name().is_some(), "output path must name a file");
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("output path must name a file")?;
+    ensure!(
+        name != DIR_LOCK_NAME && !(name.starts_with(".nexus-token-") && name.ends_with(".tmp")),
+        "output path uses a reserved Nexus filename"
+    );
     Ok(path)
 }
 
@@ -155,7 +166,7 @@ fn has_extended_posix_acl(file: &File) -> Result<bool> {
         let error = std::io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::ERANGE) => continue,
-            Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(false),
+            Some(libc::ENODATA | libc::EOPNOTSUPP) => return Ok(false),
             _ => return Err(error).context("inspect credential access ACL"),
         }
     }
@@ -237,11 +248,13 @@ pub(super) struct Parent<'a> {
     dir: OwnedFd,
     ancestors: Vec<OwnedFd>,
     name: &'a OsStr,
+    lock_file: Option<OwnedFd>,
 }
 
 pub(super) enum Target {
     Missing,
     Unsafe,
+    ForeignUnreadable,
     File(File),
 }
 
@@ -300,7 +313,8 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
                     .context("open credential output directory without following symlinks");
             }
         };
-        if stat.st_uid == euid {
+        let next_stat = fs::fstat(&next)?;
+        if stat.st_uid == euid || next_stat.st_uid == euid {
             ancestors.push(dir);
         }
         dir = next;
@@ -309,6 +323,7 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
         dir,
         ancestors,
         name,
+        lock_file: None,
     }))
 }
 
@@ -346,15 +361,45 @@ pub(super) fn read(file: &File) -> Result<Option<String>> {
 }
 
 impl Parent<'_> {
-    pub(super) async fn lock_exclusive(&self) -> Result<()> {
+    pub(super) async fn lock_exclusive(&mut self) -> Result<()> {
+        self.lock_exclusive_timeout(LOCK_TIMEOUT).await
+    }
+
+    pub(super) async fn lock_exclusive_timeout(&mut self, timeout: Duration) -> Result<()> {
+        let mode = Mode::RUSR | Mode::WUSR;
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = File::from(fs::openat(&self.dir, DIR_LOCK_NAME, flags, mode)?);
+        let stat = fs::fstat(&file)?;
+        ensure!(
+            safe_file(&stat) && stat.st_uid == rustix::process::geteuid().as_raw(),
+            "credential directory lock must be a singly linked regular file owned by Nexus"
+        );
+        strip_extended_posix_acl(&file)?;
+        if Mode::from_raw_mode(stat.st_mode) != mode {
+            fs::fchmod(&file, mode)?;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            match fs::flock(&self.dir, fs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(()),
-                Err(Errno::WOULDBLOCK) => {
-                    // The holder may need this executor to finish its database work.
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            match fs::flock(&file, fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => {
+                    self.lock_file = Some(file.into());
+                    return Ok(());
                 }
-                Err(Errno::INTR) => continue,
+                Err(Errno::WOULDBLOCK) => {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    ensure!(
+                        !remaining.is_zero(),
+                        "timed out waiting for credential directory lock"
+                    );
+                    // The holder may need this executor to finish its database work.
+                    tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+                }
+                Err(Errno::INTR) => {
+                    ensure!(
+                        tokio::time::Instant::now() < deadline,
+                        "timed out waiting for credential directory lock"
+                    );
+                }
                 Err(error) => return Err(error).context("lock credential output directory"),
             }
         }
@@ -381,16 +426,18 @@ impl Parent<'_> {
     }
 
     fn open_named(&self, name: &OsStr) -> Result<Target> {
-        match self.target_stat(name)? {
+        let stat = match self.target_stat(name)? {
             None => return Ok(Target::Missing),
             Some(stat) if !safe_file(&stat) => return Ok(Target::Unsafe),
-            Some(_) => {}
+            Some(stat) => stat,
         };
+        let foreign = stat.st_uid != rustix::process::geteuid().as_raw();
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match fs::openat(&self.dir, name, flags, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(Errno::NOENT) => return Ok(Target::Missing),
             Err(Errno::LOOP) => return Ok(Target::Unsafe),
+            Err(Errno::ACCES) if foreign => return Ok(Target::ForeignUnreadable),
             Err(error) => {
                 return Err(error).context("open credential output without following symlinks");
             }
@@ -490,6 +537,11 @@ impl Parent<'_> {
                 Target::Unsafe => {
                     anyhow::bail!("preserving unsafe retired workload credential output")
                 }
+                Target::ForeignUnreadable => {
+                    anyhow::bail!(
+                        "preserving unreadable foreign-owned retired workload credential output"
+                    )
+                }
                 Target::File(file) => {
                     if read(&file)?.is_some_and(|raw| {
                         any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
@@ -517,6 +569,7 @@ fn empty_slot_install_does_not_replace_an_appearing_target() {
         dir: File::open(root).unwrap().into(),
         ancestors: vec![],
         name: OsStr::new("target"),
+        lock_file: None,
     };
     assert!(matches!(parent.open_target().unwrap(), Target::Missing));
     let staging = ".staging";
@@ -528,6 +581,45 @@ fn empty_slot_install_does_not_replace_an_appearing_target() {
     std::fs::remove_file(&target).unwrap();
     parent.publish(staging, None).unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "replacement");
+}
+
+#[test]
+fn reserved_credential_filenames_are_rejected() {
+    for path in [
+        "/tokens/.nexus-reconcile.lock",
+        "/tokens/.nexus-token-id.tmp",
+    ] {
+        assert!(normalize(Path::new(path)).is_err());
+    }
+    assert!(normalize(Path::new("/tokens/.nexus-token-id")).is_ok());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_lock_is_private_and_times_out_only_on_inode_contention() {
+    let root = tempfile::tempdir().unwrap();
+    root.as_ref()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .unwrap();
+    let path = root.path().join("token");
+    let directory_reader = File::open(root.path()).unwrap();
+    fs::flock(&directory_reader, fs::FlockOperation::LockExclusive).unwrap();
+
+    let mut holder = parent(&path, false).unwrap().unwrap();
+    let mut contender = parent(&path, false).unwrap().unwrap();
+    let timeout = Duration::from_millis(30);
+    holder.lock_exclusive_timeout(timeout).await.unwrap();
+    let lock = fs::stat(root.path().join(DIR_LOCK_NAME)).unwrap();
+    assert_eq!(lock.st_mode & 0o777, 0o600);
+    let error = contender.lock_exclusive_timeout(timeout).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("timed out waiting for credential directory lock")
+    );
+    drop(holder);
+    contender.lock_exclusive_timeout(timeout).await.unwrap();
+    drop(directory_reader);
 }
 
 #[test]

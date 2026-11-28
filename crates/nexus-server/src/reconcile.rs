@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -230,8 +231,11 @@ pub async fn reconcile(
         .collect();
     let mut blocking_owner = HashMap::new();
     for decl in &declarations {
-        if let Ok(Some(parent)) = files::parent(&decl.path, false)
-            && parent.lock_exclusive().await.is_ok()
+        if let Ok(Some(mut parent)) = files::parent(&decl.path, false)
+            && parent
+                .lock_exclusive_timeout(Duration::from_millis(200))
+                .await
+                .is_ok()
             && let Ok(Target::File(file)) = parent.open_target()
             && let Ok(Some(raw)) = files::read(&file)
             && let Some((_, id, digest)) = any_token_claim(raw.trim_end_matches(['\r', '\n']))
@@ -335,11 +339,25 @@ async fn cutover(
     let scope = &config.auth.upload_scope;
     let prefix = &config.site.token_prefix;
     let at = now();
-    let parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
+    let mut parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
     parent.lock_exclusive().await?;
     let existing = match parent.open_target()? {
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
+        Target::ForeignUnreadable => {
+            for row in older
+                .iter()
+                .filter(|row| row.managed_output_path.as_deref() == Some(path))
+            {
+                session
+                    .revoke_managed_token(&row.id, &decl.name, now(), false)
+                    .await?;
+                summary.revoked += 1;
+            }
+            anyhow::bail!(
+                "credential output is unreadable and owned by another user; revoked active managed credentials for this path"
+            );
+        }
         Target::File(file) => {
             let raw = files::read(&file)?;
             let (found_prefix, id, digest) = raw
@@ -455,8 +473,8 @@ async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> 
         .context("missing managed output path")?;
     let path =
         files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
-    let parent = files::parent(&path, false)?;
-    if let Some(parent) = &parent {
+    let mut parent = files::parent(&path, false)?;
+    if let Some(parent) = &mut parent {
         parent.lock_exclusive().await?;
         parent.clean_retired(row)?;
     }

@@ -46,11 +46,11 @@ self: {
   storeParts = pathParts builtins.storeDir;
   isInStore = parts: lib.length parts >= lib.length storeParts && lib.take (lib.length storeParts) parts == storeParts;
   isStrictPrefix = a: b: lib.length a < lib.length b && lib.take (lib.length a) b == a;
-  validPathChars = path: builtins.match ".*[[:space:]\"'\\\\].*" path == null;
+  validPathChars = path: builtins.match ".*[[:space:][:cntrl:]\"'\\\\%].*" path == null;
   tokenPartLists = lib.mapAttrsToList (_: t: pathParts t.outputPath) cfg.workloadTokens;
   tokenParents = lib.unique (lib.concatMap (
       parts:
-        lib.optional (parts != [] && !(lib.elem ".." parts) && lib.all validPathChars parts)
+        lib.optional (lib.length parts >= 2 && !(lib.elem ".." parts) && lib.all validPathChars parts)
         ("/" + lib.concatStringsSep "/" (lib.init parts))
     )
     tokenPartLists);
@@ -298,12 +298,12 @@ in {
             message = "services.nexus.workloadTokens.${name}.outputPath must not contain '..' segments.";
           }
           {
-            assertion = pathParts t.outputPath != [] && !(isInStore (pathParts t.outputPath));
-            message = "services.nexus.workloadTokens.${name}.outputPath must name a file outside the Nix store.";
+            assertion = lib.length (pathParts t.outputPath) >= 2 && !(isInStore (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must name a file in a non-root directory outside the Nix store.";
           }
           {
             assertion = validPathChars t.outputPath;
-            message = "services.nexus.workloadTokens.${name}.outputPath must not contain whitespace, quotes, or backslashes.";
+            message = "services.nexus.workloadTokens.${name}.outputPath must not contain whitespace, control characters, quotes, backslashes, or '%'.";
           }
         ])
         cfg.workloadTokens);

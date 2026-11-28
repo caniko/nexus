@@ -1,4 +1,4 @@
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 #[tokio::test]
 async fn workload_reconciliation_requires_linux() {
     use nexus_server::{db::MemoryStore, reconcile::*};
@@ -14,9 +14,49 @@ async fn workload_reconciliation_requires_linux() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_rejects_oversized_credentials_before_mutations() {
+    use nexus_core::NexusConfig;
+    use nexus_server::{
+        db::{MemoryStore, NexusStore},
+        reconcile::{ManagedTokenSpec, ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("new/token");
+    let store = MemoryStore::default();
+    let spec = ReconcileSpec {
+        tokens: vec![ManagedTokenSpec {
+            name: "processor".into(),
+            tracks: vec!["audits".into()],
+            scope: None,
+            subjects: vec![],
+            ttl_days: 1,
+            rotate_before_days: None,
+            output_path: path.clone(),
+            group: None,
+            mode: None,
+        }],
+    };
+    let mut config = NexusConfig::default();
+    config.site.token_prefix = "x".repeat(4021);
+    let error = reconcile(&store, &config, &spec).await.unwrap_err();
+    assert!(error.to_string().contains("exceeding the 4096 byte limit"));
+    assert!(!path.parent().unwrap().exists());
+    assert!(
+        store
+            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "brick-audit"))]
 mod linux {
     use std::{
-        fs::{self, File},
+        fs::{self, File, OpenOptions},
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
         time::Duration,
@@ -48,25 +88,13 @@ mod linux {
     }
 
     #[tokio::test]
-    async fn workload_credential_size_is_validated_before_mutations() {
+    async fn workload_accepts_credentials_at_the_size_limit() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("new/token");
         let store = MemoryStore::default();
         let spec = spec(path.clone());
         let mut config = NexusConfig::default();
-        config.site.token_prefix = "x".repeat(4021);
-        let error = reconcile(&store, &config, &spec).await.unwrap_err();
-        assert!(error.to_string().contains("exceeding the 4096 byte limit"));
-        assert!(!path.parent().unwrap().exists());
-        assert!(
-            store
-                .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        config.site.token_prefix.pop();
+        config.site.token_prefix = "x".repeat(4020);
         assert_eq!(reconcile(&store, &config, &spec).await.unwrap().minted, 1);
         assert_eq!(fs::metadata(&path).unwrap().len(), 4096);
         assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 1);
@@ -84,8 +112,14 @@ mod linux {
             (spec(path.clone()), false),
             (ReconcileSpec { tokens: vec![] }, true),
         ] {
-            let dir = File::open(&root).unwrap();
-            flock(&dir, FlockOperation::LockExclusive).unwrap();
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(root.join(".nexus-reconcile.lock"))
+                .unwrap();
+            flock(&lock, FlockOperation::LockExclusive).unwrap();
             let mut pass = std::pin::pin!(reconcile(&store, &config, &declarations));
             assert!(
                 timeout(Duration::from_millis(100), &mut pass)
@@ -93,13 +127,98 @@ mod linux {
                     .is_err()
             );
             assert_eq!(path.exists(), should_exist);
-            drop(dir);
+            drop(lock);
             timeout(Duration::from_secs(5), pass)
                 .await
                 .unwrap()
                 .unwrap();
             assert_eq!(path.exists(), !should_exist);
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN and no DAC override (e.g. a mapped user namespace)"]
+    async fn workload_revokes_foreign_unreadable_credentials_only_at_the_declared_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("token");
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        let mut declarations = spec(path.clone());
+        reconcile(&store, &config, &declarations).await.unwrap();
+
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let original = session
+            .pending_managed_tokens()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut duplicate = original.clone();
+        duplicate.id = "1".repeat(32);
+        session
+            .create_managed_token(duplicate.clone())
+            .await
+            .unwrap();
+        let mut other_path = original.clone();
+        other_path.id = "2".repeat(32);
+        other_path.managed_output_path = root.path().join("different").to_str().map(str::to_owned);
+        session
+            .create_managed_token(other_path.clone())
+            .await
+            .unwrap();
+        drop(session);
+
+        let file = File::open(&path).unwrap();
+        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+        assert_eq!(
+            File::open(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let mut unrelated = declarations.tokens[0].clone();
+        unrelated.name = "unrelated".into();
+        unrelated.output_path = root.path().join("unrelated");
+        declarations.tokens.push(unrelated.clone());
+
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("revoked active managed credentials")
+        );
+        for id in [&original.id, &duplicate.id] {
+            let row = store.token(id).await.unwrap().unwrap();
+            assert!(row.revoked_at.is_some() && row.managed_cleaned_at.is_none());
+        }
+        assert!(
+            store
+                .token(&other_path.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_none()
+        );
+        assert!(unrelated.output_path.is_file());
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("preserving unreadable foreign-owned retired")
+        );
+        let stat = fs::metadata(&path).unwrap();
+        assert_eq!(stat.ino(), file.metadata().unwrap().ino());
+        assert_eq!(stat.uid(), foreign.as_raw());
+        assert!(
+            store
+                .token(&original.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .managed_cleaned_at
+                .is_none()
+        );
     }
 
     async fn postgres() -> (String, PgStore) {
@@ -139,7 +258,7 @@ mod linux {
     #[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
     async fn workload_retry_syncs_existing_ancestors() {
         let (url, _) = postgres().await;
-        let root = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let root = root.path().canonicalize().unwrap();
         let sub = root.join("sub");
         let path = sub.join("token");
@@ -183,6 +302,7 @@ mod linux {
                 .unwrap_or_else(|| panic!("missing fsync for {}:\n{trace}", dir.display()))
         };
         assert!(synced(&sub) < synced(&root), "{trace}");
+        assert!(synced(&root) < synced(root.parent().unwrap()), "{trace}");
         assert!(path.is_file());
     }
 

@@ -2172,7 +2172,7 @@ async fn postgres_migration_and_roundtrip() {
     assert_eq!(scores["n_feedback_sent"], 1);
     postgres_audit(&store).await;
     custom_tracks(store.clone()).await;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     managed_workload_tokens(store).await;
 }
 
@@ -2199,7 +2199,7 @@ async fn postgres_reconciliation_detects_loss_of_lock_session() {
     store.ready().await.unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn pending_managed_tokens(store: &dyn NexusStore) -> Vec<Token> {
     store
         .begin_token_reconciliation()
@@ -2210,7 +2210,7 @@ async fn pending_managed_tokens(store: &dyn NexusStore) -> Vec<Token> {
         .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn workload_config() -> nexus_core::NexusConfig {
     let mut audits = AUDITS.clone();
     audits.id = "workload-audit".into();
@@ -2228,7 +2228,7 @@ fn workload_config() -> nexus_core::NexusConfig {
     config
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn workload_declaration(path: std::path::PathBuf) -> nexus_server::reconcile::ManagedTokenSpec {
     nexus_server::reconcile::ManagedTokenSpec {
         name: "processor".into(),
@@ -2243,13 +2243,13 @@ fn workload_declaration(path: std::path::PathBuf) -> nexus_server::reconcile::Ma
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn managed_workload_tokens_memory() {
     managed_workload_tokens(Arc::new(MemoryStore::default())).await;
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
     use std::{
@@ -2470,12 +2470,15 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     assert!(reconcile(&*store, &config, &spec).await.is_err());
     // SAFETY: geteuid has no arguments or side effects.
     if unsafe { libc::geteuid() } != 0 {
+        let lock = blocked.join(".nexus-reconcile.lock");
+        fs::write(&lock, "").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
         spec.tokens[0].output_path = blocked.join("credential");
         let failed = reconcile(&*store, &config, &spec).await;
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(format!("{:#}", failed.unwrap_err()).contains("create temporary credential file"));
-        assert_eq!(fs::read_dir(&blocked).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&blocked).unwrap().count(), 1);
         let rows = store.tokens(&rows[0].principal_id).await.unwrap();
         let failed = rows
             .iter()
@@ -2519,7 +2522,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     assert_eq!(whoami(&router, &human).await.status(), 200);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn invalid_workload_declarations_do_not_mutate_state() {
     use nexus_server::reconcile::{
@@ -2610,7 +2613,7 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
     assert!(!root.join("new").exists());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_runtime_failures_do_not_block_independent_work() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
@@ -2695,7 +2698,7 @@ async fn workload_runtime_failures_do_not_block_independent_work() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_rotation_window_ttl_and_builtin_tracks() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
@@ -2763,7 +2766,7 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_retirement_and_cleanup_continue_after_write_failure() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
@@ -2842,7 +2845,7 @@ async fn workload_retirement_and_cleanup_continue_after_write_failure() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_prefix_change_and_hardlinked_retirement() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
@@ -2900,7 +2903,7 @@ async fn workload_prefix_change_and_hardlinked_retirement() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_path_handoff_and_swap() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
@@ -2976,7 +2979,7 @@ async fn workload_path_handoff_and_swap() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_uninstalled_row_does_not_block_path_handoff() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
@@ -3022,7 +3025,7 @@ async fn workload_uninstalled_row_does_not_block_path_handoff() {
     assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 2);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_refuses_to_overwrite_unmanaged_file() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
@@ -3054,7 +3057,7 @@ async fn workload_refuses_to_overwrite_unmanaged_file() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "operator data");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_rejects_writable_output_parent_and_ancestor() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
@@ -3094,7 +3097,7 @@ async fn workload_rejects_writable_output_parent_and_ancestor() {
     assert!(pending_managed_tokens(&store).await.is_empty());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_rejects_reserved_track_before_retiring_or_minting() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
@@ -3131,7 +3134,7 @@ async fn workload_rejects_reserved_track_before_retiring_or_minting() {
     assert!(fs::read(&path).unwrap() == before);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn workload_recovery_cleans_matching_staging_but_preserves_unmanaged_file() {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
