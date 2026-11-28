@@ -437,7 +437,7 @@ impl Parent<'_> {
             Ok(fd) => File::from(fd),
             Err(Errno::NOENT) => return Ok(Target::Missing),
             Err(Errno::LOOP) => return Ok(Target::Unsafe),
-            Err(Errno::ACCES) if foreign => return Ok(Target::ForeignUnreadable),
+            Err(Errno::ACCESS) if foreign => return Ok(Target::ForeignUnreadable),
             Err(error) => {
                 return Err(error).context("open credential output without following symlinks");
             }
@@ -598,9 +598,11 @@ fn reserved_credential_filenames_are_rejected() {
 #[tokio::test]
 async fn workload_lock_is_private_and_times_out_only_on_inode_contention() {
     let root = tempfile::tempdir().unwrap();
-    root.as_ref()
-        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .unwrap();
+    std::fs::set_permissions(
+        root.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let path = root.path().join("token");
     let directory_reader = File::open(root.path()).unwrap();
     fs::flock(&directory_reader, fs::FlockOperation::LockExclusive).unwrap();
