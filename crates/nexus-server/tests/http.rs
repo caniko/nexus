@@ -2380,6 +2380,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
 
     let orphan = root.join("old-output");
     fs::write(&orphan, "not a Nexus credential").unwrap();
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
     let mut stray = rows[0].clone();
     stray.id = "stray-workload-token".into();
     stray.managed_output_path = Some(orphan.to_str().unwrap().into());
@@ -3029,12 +3030,13 @@ async fn workload_uninstalled_row_does_not_block_path_handoff() {
 #[tokio::test]
 async fn workload_refuses_to_overwrite_unmanaged_file() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
-    use std::fs;
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().canonicalize().unwrap().join("operator-file");
     let store = MemoryStore::default();
     fs::write(&path, "operator data").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let spec = ReconcileSpec {
         tokens: vec![workload_declaration(path.clone())],
     };

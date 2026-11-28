@@ -342,6 +342,88 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_revokes_at_an_unsafe_parent_without_touching_its_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let dir_a = root.join("dir_a");
+        let alpha = dir_a.join("token");
+        let bravo = root.join("dir_b/token");
+        let declarations = ReconcileSpec {
+            tokens: vec![named("alpha", alpha.clone()), named("bravo", bravo.clone())],
+        };
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await;
+        let alpha_bearer = fs::read(&alpha).unwrap();
+        let bravo_bearer = fs::read(&bravo).unwrap();
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o777)).unwrap();
+        let dir_before = fs::metadata(&dir_a).unwrap();
+        let file_before = fs::metadata(&alpha).unwrap();
+
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(error.to_string().contains(
+            "reconcile workload token alpha: credential output directory must be owned by Nexus and not group- or world-writable"
+        ));
+        for row in old {
+            let current = store.token(&row.id).await.unwrap().unwrap();
+            assert_eq!(
+                current.revoked_at.is_some(),
+                row.managed_name.as_deref() == Some("alpha")
+            );
+            assert!(current.managed_cleaned_at.is_none());
+        }
+        for (path, before) in [(&dir_a, dir_before), (&alpha, file_before)] {
+            let after = fs::metadata(path).unwrap();
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.mode(), before.mode());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        }
+        assert!(fs::read(&alpha).unwrap() == alpha_bearer);
+        assert!(fs::read(&bravo).unwrap() == bravo_bearer);
+
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
+        let pass = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((pass.minted, pass.kept), (1, 1));
+        assert!(fs::read(&alpha).unwrap() != alpha_bearer);
+        assert!(fs::read(&bravo).unwrap() == bravo_bearer);
+    }
+
+    #[tokio::test]
+    async fn workload_preserves_incumbent_during_a_blocked_stricter_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let p1 = root.join("p1");
+        let mut alpha = named("alpha", p1.clone());
+        alpha.mode = Some("0440".into());
+        let mut declarations = ReconcileSpec { tokens: vec![alpha] };
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let incumbent = rows(&store).await.pop().unwrap();
+        let bearer = fs::read(&p1).unwrap();
+        let inode = fs::metadata(&p1).unwrap().ino();
+        fs::write(root.join("blocked"), "").unwrap();
+        declarations.tokens[0].output_path = root.join("blocked/p2");
+        declarations.tokens.push(named("bravo", p1.clone()));
+
+        for _ in 0..2 {
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("reconcile workload token alpha:"));
+            assert!(error.contains("reconcile workload token bravo: refusing to overwrite"));
+            let current = rows(&store).await;
+            assert_eq!(current.len(), 1);
+            assert_eq!(current[0].id, incumbent.id);
+            assert!(current[0].revoked_at.is_none());
+            let stat = fs::metadata(&p1).unwrap();
+            assert_eq!((stat.ino(), stat.mode() & 0o777), (inode, 0o440));
+            assert!(fs::read(&p1).unwrap() == bearer);
+        }
+    }
+
+    #[tokio::test]
     async fn workload_failed_move_audits_the_old_path_against_its_owner_policy() {
         for (mode, claimed) in [
             (0o400, false),

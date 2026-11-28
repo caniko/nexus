@@ -271,7 +271,13 @@ pub(super) enum InstallError {
     PostRename(anyhow::Error),
 }
 
-pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
+pub(super) enum ParentLookup<'a> {
+    Missing,
+    Ready(Parent<'a>),
+    Unsafe(anyhow::Error),
+}
+
+pub(super) fn parent(path: &Path, create: bool) -> Result<ParentLookup<'_>> {
     let name = path.file_name().context("output path must name a file")?;
     let parent = path.parent().context("output path must have a parent")?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -286,48 +292,57 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
     loop {
         let stat = fs::fstat(&dir)?;
         let Some(component) = components.next() else {
-            ensure!(
-                stat.st_uid == euid && stat.st_mode & 0o022 == 0,
-                "credential output directory must be owned by Nexus and not group- or world-writable"
-            );
+            if stat.st_uid != euid || stat.st_mode & 0o022 != 0 {
+                return Ok(ParentLookup::Unsafe(anyhow::anyhow!(
+                    "credential output directory must be owned by Nexus and not group- or world-writable"
+                )));
+            }
             break;
         };
-        ensure!(
-            (stat.st_uid == 0 || stat.st_uid == euid)
-                && (stat.st_mode & 0o022 == 0 || stat.st_mode & 0o1000 != 0),
-            "credential output ancestor directory is writable by untrusted users"
-        );
-        let next = match fs::openat(&dir, component, flags, Mode::empty()) {
-            Ok(next) => next,
-            Err(Errno::NOENT) if !create => return Ok(None),
+        if (stat.st_uid != 0 && stat.st_uid != euid)
+            || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0)
+        {
+            return Ok(ParentLookup::Unsafe(anyhow::anyhow!(
+                "credential output ancestor directory is writable by untrusted users"
+            )));
+        }
+        let (opened, created) = match fs::openat(&dir, component, flags, Mode::empty()) {
+            Err(Errno::NOENT) if !create => return Ok(ParentLookup::Missing),
             Err(Errno::NOENT) => {
                 let mode = Mode::from_bits_truncate(0o711);
                 let created = match fs::mkdirat(&dir, component, mode) {
-                    Ok(()) => true,
-                    Err(Errno::EXIST) => false,
+                    Ok(()) => Some(mode),
+                    Err(Errno::EXIST) => None,
                     Err(error) => return Err(error).context("create credential output directory"),
                 };
-                let next = fs::openat(&dir, component, flags, Mode::empty())
-                    .context("open credential output directory without following symlinks")?;
-                if created {
-                    fs::fchmod(&next, mode)?;
-                    fs::fsync(&next)?;
-                    fs::fsync(&dir)?;
-                }
-                next
+                (fs::openat(&dir, component, flags, Mode::empty()), created)
             }
+            opened => (opened, None),
+        };
+        let next = match opened {
+            Ok(next) => next,
             Err(error) => {
-                return Err(error)
+                let contextual = anyhow::Error::new(error)
                     .context("open credential output directory without following symlinks");
+                return if matches!(error, Errno::LOOP | Errno::NOTDIR) {
+                    Ok(ParentLookup::Unsafe(contextual))
+                } else {
+                    Err(contextual)
+                };
             }
         };
+        if let Some(mode) = created {
+            fs::fchmod(&next, mode)?;
+            fs::fsync(&next)?;
+            fs::fsync(&dir)?;
+        }
         let next_stat = fs::fstat(&next)?;
         if stat.st_uid == euid || next_stat.st_uid == euid {
             ancestors.push(dir);
         }
         dir = next;
     }
-    Ok(Some(Parent {
+    Ok(ParentLookup::Ready(Parent {
         dir,
         ancestors,
         name,
@@ -651,8 +666,12 @@ async fn workload_lock_is_private_and_times_out_only_on_inode_contention() {
     let directory_reader = File::open(root.path()).unwrap();
     fs::flock(&directory_reader, fs::FlockOperation::LockExclusive).unwrap();
 
-    let mut holder = parent(&path, false).unwrap().unwrap();
-    let mut contender = parent(&path, false).unwrap().unwrap();
+    let ParentLookup::Ready(mut holder) = parent(&path, false).unwrap() else {
+        panic!("expected a safe credential directory");
+    };
+    let ParentLookup::Ready(mut contender) = parent(&path, false).unwrap() else {
+        panic!("expected a safe credential directory");
+    };
     let timeout = Duration::from_millis(30);
     holder.lock_exclusive_timeout(timeout).await.unwrap();
     let lock = fs::stat(root.path().join(DIR_LOCK_NAME)).unwrap();

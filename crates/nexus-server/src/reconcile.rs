@@ -18,7 +18,7 @@ use crate::{
     db::{NexusStore, StoreError, Token, TokenReconcileSession},
     web::validated_effective_tracks,
 };
-use files::{InstallError, Target};
+use files::{InstallError, ParentLookup, Target};
 
 pub use crate::db::WORKLOAD_PRINCIPAL_ISSUER;
 
@@ -249,7 +249,7 @@ pub async fn reconcile(
         .collect();
     let mut blocking_owner = HashMap::new();
     for decl in &declarations {
-        if let Ok(Some(mut parent)) = files::parent(&decl.path, false)
+        if let Ok(ParentLookup::Ready(mut parent)) = files::parent(&decl.path, false)
             && parent
                 .lock_exclusive_timeout(Duration::from_millis(200))
                 .await
@@ -403,8 +403,15 @@ async fn audit_exposure(
         let Ok(path) = files::normalize(Path::new(&path)) else {
             continue;
         };
-        let Ok(Some(mut parent)) = files::parent(&path, false) else {
-            continue;
+        let mut parent = match files::parent(&path, false) {
+            Ok(ParentLookup::Ready(parent)) => parent,
+            Ok(ParentLookup::Unsafe(_)) => {
+                for row in rows {
+                    revoke_active(session, row, summary).await?;
+                }
+                continue;
+            }
+            Ok(ParentLookup::Missing) | Err(_) => continue,
         };
         if parent
             .lock_exclusive_timeout(Duration::from_millis(200))
@@ -463,13 +470,47 @@ async fn revoke_path(
     remaining: &mut HashMap<String, Vec<Token>>,
     summary: &mut ReconcileSummary,
 ) -> Result<()> {
+    revoke_matching_at_path(session, path, older, remaining, summary, |_| true).await?;
+    Ok(())
+}
+
+async fn revoke_exposed_at_path(
+    session: &mut dyn TokenReconcileSession,
+    path: &str,
+    file: &fs::File,
+    decl_by_name: &HashMap<&str, &Declaration>,
+    older: &mut [Token],
+    remaining: &mut HashMap<String, Vec<Token>>,
+    summary: &mut ReconcileSummary,
+) -> Result<bool> {
+    revoke_matching_at_path(session, path, older, remaining, summary, |row| {
+        row.managed_name
+            .as_deref()
+            .and_then(|name| decl_by_name.get(name))
+            .is_none_or(|owner| owner.permissions.requires_rotation(file).unwrap_or(true))
+    })
+    .await
+}
+
+async fn revoke_matching_at_path(
+    session: &mut dyn TokenReconcileSession,
+    path: &str,
+    older: &mut [Token],
+    remaining: &mut HashMap<String, Vec<Token>>,
+    summary: &mut ReconcileSummary,
+    matches: impl Fn(&Token) -> bool,
+) -> Result<bool> {
+    let mut revoked = false;
     for mut row in session
         .pending_managed_tokens()
         .await?
         .into_iter()
-        .filter(|row| row.revoked_at.is_none() && row.managed_output_path.as_deref() == Some(path))
+        .filter(|row| {
+            row.revoked_at.is_none() && row.managed_output_path.as_deref() == Some(path) && matches(row)
+        })
     {
         revoke_active(session, &mut row, summary).await?;
+        revoked = true;
         if let Some(cached) = older.iter_mut().find(|older| older.id == row.id) {
             cached.revoked_at = row.revoked_at;
         }
@@ -481,7 +522,7 @@ async fn revoke_path(
             rows.retain(|older| older.id != row.id);
         }
     }
-    Ok(())
+    Ok(revoked)
 }
 
 async fn cutover(
@@ -506,7 +547,14 @@ async fn cutover(
     let scope = &config.auth.upload_scope;
     let prefix = &config.site.token_prefix;
     let at = now();
-    let mut parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
+    let mut parent = match files::parent(&decl.path, true)? {
+        ParentLookup::Ready(parent) => parent,
+        ParentLookup::Missing => anyhow::bail!("output parent disappeared"),
+        ParentLookup::Unsafe(error) => {
+            revoke_path(session, path, older, remaining, summary).await?;
+            return Err(error);
+        }
+    };
     parent.lock_exclusive().await?;
     let mut replaced_foreign = None;
     let existing = match parent.open_target()? {
@@ -578,6 +626,11 @@ async fn cutover(
                         older.revoked_at = row.revoked_at;
                     }
                 }
+                if !same_owner && owner_decl.is_some() && row.revoked_at.is_none() {
+                    anyhow::bail!(
+                        "refusing to overwrite active managed credential of workload {actual_name} at workload credential output path"
+                    );
+                }
                 if !foreign
                     && row.revoked_at.is_none()
                     && same_owner
@@ -599,11 +652,10 @@ async fn cutover(
                     summary.kept += 1;
                     return Ok((id.to_owned(), None));
                 }
-                let verified = same_owner || owner_decl.is_none() || row.revoked_at.is_some();
-                if foreign && verified {
+                if foreign {
                     replaced_foreign = Some(row);
                 }
-                verified
+                true
             } else {
                 false
             };
@@ -612,8 +664,10 @@ async fn cutover(
                     "refusing to overwrite foreign-owned unmanaged file at workload credential output path; revoked active managed credentials for this path"
                 );
             }
-            if !verified && decl.permissions.requires_rotation(&file).unwrap_or(true) {
-                revoke_path(session, path, older, remaining, summary).await?;
+            if !verified
+                && revoke_exposed_at_path(session, path, &file, decl_by_name, older, remaining, summary)
+                    .await?
+            {
                 anyhow::bail!(
                     "refusing to overwrite exposed unmanaged file at workload credential output path; revoked active managed credentials for this path"
                 );
@@ -694,10 +748,13 @@ async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> 
         .context("missing managed output path")?;
     let path =
         files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
-    let mut parent = files::parent(&path, false)?;
-    if let Some(parent) = &mut parent {
-        parent.lock_exclusive().await?;
-        parent.clean_retired(row)?;
+    match files::parent(&path, false)? {
+        ParentLookup::Ready(mut parent) => {
+            parent.lock_exclusive().await?;
+            parent.clean_retired(row)?;
+        }
+        ParentLookup::Missing => {}
+        ParentLookup::Unsafe(error) => return Err(error),
     }
     session
         .mark_managed_token_cleaned(&row.id, name, now())
