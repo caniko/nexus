@@ -106,6 +106,7 @@ self: {
       common
       // {
         Type = "oneshot";
+        TimeoutStartSec = "2min";
         SupplementaryGroups = lib.unique (lib.filter (g: g != user) (lib.mapAttrsToList (_: t: t.group) cfg.workloadTokens));
         ReadWritePaths =
           ["-/var/lib/nexus"]
@@ -380,6 +381,7 @@ in {
         common
         // {
           Type = "oneshot";
+          TimeoutStartSec = "1min";
           StateDirectory = ["nexus"];
           StateDirectoryMode = "0711";
           RestrictAddressFamilies = "none";

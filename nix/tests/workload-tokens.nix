@@ -72,6 +72,7 @@ in
   assert failures (evalWith {tracks = [];} builtinsToken {}) == [];
   assert failures (evalWith {} {audit.tracks = ["unknown"];} {}) != [];
   assert unit.serviceConfig.ProtectSystem == "strict";
+  assert unit.serviceConfig.TimeoutStartSec == "2min";
   assert unit.serviceConfig.ReadWritePaths == ["-/var/lib/nexus" "-/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
   assert !(unit.serviceConfig ? StateDirectory);
@@ -83,6 +84,9 @@ in
   assert lib.elem "nexus.service" unit.before;
   assert lib.hasInfix "tokens reconcile --spec " unit.serviceConfig.ExecStart;
   assert unit.environment.NEXUS_UPLOAD_SCOPE == "audit:write";
+  assert rotate.serviceConfig.TimeoutStartSec == "2min";
+  assert rotate.serviceConfig.ReadWritePaths == unit.serviceConfig.ReadWritePaths;
+  assert rotate.serviceConfig.SupplementaryGroups == unit.serviceConfig.SupplementaryGroups;
   assert !(rotate.serviceConfig ? StateDirectory);
   assert !(rotate.serviceConfig ? StateDirectoryMode);
   assert lib.elem "nexus-workload-tokens-state.service" rotate.requires;
@@ -90,6 +94,7 @@ in
   assert !(rotate.serviceConfig.RemainAfterExit or false);
   assert stateUnit.unitConfig.ConditionPathExists == "!/var/lib/nexus";
   assert stateUnit.unitConfig.ConditionPathIsSymbolicLink == "!/var/lib/nexus";
+  assert stateUnit.serviceConfig.TimeoutStartSec == "1min";
   assert stateUnit.serviceConfig.StateDirectory == ["nexus"];
   assert stateUnit.serviceConfig.StateDirectoryMode == "0711";
   assert stateUnit.serviceConfig.RestrictAddressFamilies == "none";

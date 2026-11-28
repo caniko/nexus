@@ -2155,7 +2155,7 @@ async fn postgres_migration_and_roundtrip() {
     let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
     let store = Arc::new(PgStore::connect(&url).await.unwrap());
     let migrations = sqlx::migrate!("../../migrations");
-    let mut connection = store.0.acquire().await.unwrap();
+    let mut connection = store.pool.acquire().await.unwrap();
     connection.ensure_migrations_table().await.unwrap();
     connection
         .apply(migrations.iter().next().unwrap())
@@ -2193,7 +2193,7 @@ async fn postgres_reconciliation_detects_loss_of_lock_session() {
     )
     .bind(0x6e78_7774_i64)
     .bind(0x7265_636f_i64)
-    .fetch_one(&store.0)
+    .fetch_one(&store.pool)
     .await
     .unwrap();
     assert!(killed);
@@ -3460,14 +3460,14 @@ async fn postgres_audit(store: &Arc<PgStore>) {
         let canonical: String =
             sqlx::query_scalar(&format!("SELECT document::text FROM {table} WHERE id=$1"))
                 .bind(&id)
-                .fetch_one(&store.0)
+                .fetch_one(&store.pool)
                 .await
                 .unwrap();
         assert_eq!(sha256(canonical.as_bytes()), id);
         assert!(canonical.contains("-0.0") && canonical.contains("1e+20"));
     }
     let reason: String = sqlx::query_scalar("SELECT reason FROM review_hold_overrides")
-        .fetch_one(&store.0)
+        .fetch_one(&store.pool)
         .await
         .unwrap();
     assert_eq!(reason, "reviewed for release");
@@ -3475,18 +3475,18 @@ async fn postgres_audit(store: &Arc<PgStore>) {
         "SELECT count(*) FILTER (WHERE published_at IS NOT NULL),
         count(published_dandiset_snapshot_text) FROM reviews WHERE dandiset_id='000124'",
     )
-    .fetch_one(&store.0)
+    .fetch_one(&store.pool)
     .await
     .unwrap();
     assert_eq!(snapshots, (1, 1));
     let asset_rate = "SELECT document->>'analysis_sample_rate_hz' FROM review_assets \
                       WHERE dandiset_id='000123' AND asset_id='asset-one'";
     let rate: String = sqlx::query_scalar(asset_rate)
-        .fetch_one(&store.0)
+        .fetch_one(&store.pool)
         .await
         .unwrap();
     assert_eq!(rate, "1e-05");
-    let mut conn = store.0.acquire().await.unwrap();
+    let mut conn = store.pool.acquire().await.unwrap();
     let columns = nexus_server::db::RESULT_COLUMNS.join(",");
     let mut copy = conn
         .copy_out_raw(&format!(
@@ -3535,7 +3535,7 @@ async fn postgres_audit(store: &Arc<PgStore>) {
         .await
         .unwrap()
         .unwrap();
-    let mut locked = store.0.begin().await.unwrap();
+    let mut locked = store.pool.begin().await.unwrap();
     sqlx::query("SELECT id FROM dandisets WHERE id='000123' FOR UPDATE")
         .execute(&mut *locked)
         .await
@@ -3583,7 +3583,7 @@ async fn postgres_audit(store: &Arc<PgStore>) {
             "UPDATE principals SET disabled_at=1 WHERE id='locked-test'",
         ),
     ] {
-        let mut offboarding = store.0.begin().await.unwrap();
+        let mut offboarding = store.pool.begin().await.unwrap();
         sqlx::query(lock_offboarding)
             .execute(&mut *offboarding)
             .await

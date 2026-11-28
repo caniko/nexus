@@ -3,8 +3,14 @@ use super::*;
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use std::time::Duration;
 
-pub struct PgStore(pub PgPool);
+const RECONCILE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct PgStore {
+    pub pool: PgPool,
+    reconcile_lock_timeout: Duration,
+}
 
 struct PgReconcileSession(PgConnection);
 
@@ -99,17 +105,23 @@ impl TokenReconcileSession for PgReconcileSession {
 
 impl PgStore {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        Ok(Self(
-            PgPoolOptions::new()
+        Ok(Self {
+            pool: PgPoolOptions::new()
                 .max_connections(12)
-                .acquire_timeout(std::time::Duration::from_secs(5))
+                .acquire_timeout(Duration::from_secs(5))
                 .connect(url)
                 .await?,
-        ))
+            reconcile_lock_timeout: RECONCILE_LOCK_TIMEOUT,
+        })
+    }
+
+    pub fn with_reconcile_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.reconcile_lock_timeout = timeout;
+        self
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        sqlx::migrate!("../../migrations").run(&self.0).await?;
+        sqlx::migrate!("../../migrations").run(&self.pool).await?;
         Ok(())
     }
 }
@@ -317,7 +329,7 @@ impl NexusStore for PgStore {
             "SELECT to_regclass('public.audit_bundles') IS NOT NULL
                 AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL",
         )
-        .fetch_one(&self.0)
+        .fetch_one(&self.pool)
         .await?;
         if !migrated {
             return Err(StoreError::Backend(anyhow::anyhow!(
@@ -328,14 +340,14 @@ impl NexusStore for PgStore {
     }
 
     async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>> {
-        principal_by_subject(&self.0, issuer, subject).await
+        principal_by_subject(&self.pool, issuer, subject).await
     }
 
     async fn principal(&self, id: &str) -> Result<Option<Principal>> {
         Ok(
             sqlx::query_as("SELECT id, issuer, subject, disabled_at FROM principals WHERE id=$1")
                 .bind(id)
-                .fetch_optional(&self.0)
+                .fetch_optional(&self.pool)
                 .await?,
         )
     }
@@ -346,11 +358,11 @@ impl NexusStore for PgStore {
         issuer: &str,
         subject: &str,
     ) -> Result<Principal> {
-        provision_principal(&self.0, id, issuer, subject).await
+        provision_principal(&self.pool, id, issuer, subject).await
     }
 
     async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         // Lock both rows in one order so mutual or self-offboarding cannot
         // deadlock while upgrading the acting principal's shared lock.
         sqlx::query("SELECT id FROM principals WHERE id IN ($1,$2) ORDER BY id FOR NO KEY UPDATE")
@@ -378,7 +390,7 @@ impl NexusStore for PgStore {
     }
 
     async fn create_session(&self, v: Session, now: i64) -> Result<()> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("DELETE FROM web_sessions WHERE expires_at<=$1")
             .bind(now)
             .execute(&mut *tx)
@@ -402,19 +414,19 @@ impl NexusStore for PgStore {
 
     async fn session(&self, id: &str) -> Result<Option<Session>> {
         Ok(sqlx::query_as("SELECT id::text, principal_id, csrf, reviewer, expires_at FROM web_sessions WHERE id=$1")
-            .bind(id).fetch_optional(&self.0).await?)
+            .bind(id).fetch_optional(&self.pool).await?)
     }
 
     async fn delete_session(&self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM web_sessions WHERE id=$1")
             .bind(id)
-            .execute(&self.0)
+            .execute(&self.pool)
             .await?;
         Ok(())
     }
 
     async fn create_token(&self, actor: Credential<'_>, mut v: Token) -> Result<()> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         check_credential(&mut tx, actor).await?;
         if v.principal_id != actor.principal_id {
             return Err(StoreError::Unauthorized);
@@ -429,7 +441,7 @@ impl NexusStore for PgStore {
     }
 
     async fn token(&self, id: &str) -> Result<Option<Token>> {
-        token(&self.0, id).await
+        token(&self.pool, id).await
     }
 
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>> {
@@ -437,12 +449,12 @@ impl NexusStore for PgStore {
             "SELECT {TOKEN_COLS} FROM api_tokens WHERE principal_id=$1 ORDER BY id",
         ))
         .bind(principal)
-        .fetch_all(&self.0)
+        .fetch_all(&self.pool)
         .await?)
     }
 
     async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         check_credential(&mut tx, actor).await?;
         found(
             sqlx::query(
@@ -460,12 +472,43 @@ impl NexusStore for PgStore {
 
     async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>> {
         // Never return a session holding an advisory lock to the pool, even on cancellation.
-        let mut connection = PgConnection::connect_with(&self.0.connect_options()).await?;
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(0x6e78_7774_7265_636f_i64)
-            .execute(&mut connection)
-            .await?;
-        Ok(Box::new(PgReconcileSession(connection)))
+        let ms = self
+            .reconcile_lock_timeout
+            .as_millis()
+            .clamp(1, i64::MAX as u128) as i64;
+        let deadline = self
+            .reconcile_lock_timeout
+            .saturating_add(Duration::from_secs(5));
+        match tokio::time::timeout(deadline, async {
+            let mut connection = PgConnection::connect_with(&self.pool.connect_options()).await?;
+            sqlx::query("SELECT set_config('lock_timeout', $1, false)")
+                .bind(format!("{ms}ms"))
+                .execute(&mut connection)
+                .await?;
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(0x6e78_7774_7265_636f_i64)
+                .execute(&mut connection)
+                .await?;
+            sqlx::query("RESET lock_timeout")
+                .execute(&mut connection)
+                .await?;
+            Ok::<_, sqlx::Error>(connection)
+        })
+        .await
+        {
+            Ok(Ok(connection)) => return Ok(Box::new(PgReconcileSession(connection))),
+            Ok(Err(error))
+                if !error
+                    .as_database_error()
+                    .is_some_and(|error| error.code().as_deref() == Some("55P03")) =>
+            {
+                return Err(error.into());
+            }
+            _ => {}
+        }
+        Err(StoreError::Backend(anyhow::anyhow!(
+            "timed out waiting for workload token reconciliation lock"
+        )))
     }
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
@@ -477,7 +520,7 @@ impl NexusStore for PgStore {
         let (id, upload, files) = value.parts(track.kind)?;
         let audit = track.kind == TrackKind::Audit;
         let canonical = value.canonical_json();
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         if !audit {
             disclosure_lock(&mut tx, track).await?;
         }
@@ -675,7 +718,7 @@ impl NexusStore for PgStore {
             .bind(public_only)
             .bind(dandiset)
             .bind(&track.id)
-            .fetch_all(&self.0)
+            .fetch_all(&self.pool)
             .await?
             .into_iter()
             .map(StoredEntry::decode)
@@ -695,7 +738,7 @@ impl NexusStore for PgStore {
         .bind(id)
         .bind(public_only)
         .bind(&track.id)
-        .fetch_optional(&self.0)
+        .fetch_optional(&self.pool)
         .await?
         .map(StoredEntry::decode)
         .transpose()
@@ -710,7 +753,7 @@ impl NexusStore for PgStore {
         now: i64,
         approval: PublicationApproval<'_>,
     ) -> Result<()> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         disclosure_lock(&mut tx, track).await?;
         check_credential(&mut tx, actor).await?;
         let entry: StoredEntry = sqlx::query_as(&entries_sql(
@@ -825,7 +868,7 @@ impl NexusStore for PgStore {
         sqlx::query_scalar::<_, String>(statement)
             .bind(id)
             .bind(&track.id)
-            .fetch_optional(&self.0)
+            .fetch_optional(&self.pool)
             .await?
             .map(|doc| parse_json(doc.as_bytes()).map_err(Into::into))
             .transpose()
@@ -838,7 +881,7 @@ impl NexusStore for PgStore {
         track: &TrackConfig,
         mut m: DandisetMetadata,
     ) -> Result<bool> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         check_write(&mut tx, credential, track, Some(&m.id)).await?;
         sqlx::query("INSERT INTO dandisets (id,track_id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
             .bind(&m.id)
@@ -888,7 +931,7 @@ impl NexusStore for PgStore {
             .bind(sha)
             .bind(public_only)
             .bind(&track.id)
-            .fetch_optional(&self.0)
+            .fetch_optional(&self.pool)
             .await?)
     }
 
@@ -904,7 +947,7 @@ impl NexusStore for PgStore {
         if !track.disclosure {
             return Err(StoreError::NotFound);
         }
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         disclosure_lock(&mut tx, track).await?;
         check_write(&mut tx, credential, track, Some(&record.subject_id)).await?;
         let id = &record.feedback_id;
@@ -989,7 +1032,7 @@ impl NexusStore for PgStore {
         dandiset: Option<&str>,
         public_only: bool,
     ) -> Result<Vec<Value>> {
-        feedback_docs(&self.0, track, dandiset, public_only).await
+        feedback_docs(&self.pool, track, dandiset, public_only).await
     }
 
     async fn public_results(
@@ -1006,11 +1049,11 @@ impl NexusStore for PgStore {
         Ok(sqlx::query_scalar(&format!(
             r#"SELECT ARRAY[{columns}] FROM v_result_table
                WHERE track_id=$3 ORDER BY dandiset_id COLLATE "C", review_id COLLATE "C", asset_id COLLATE "C" LIMIT $1 OFFSET $2"#
-        )).bind(limit).bind(offset).bind(&track.id).fetch_all(&self.0).await?)
+        )).bind(limit).bind(offset).bind(&track.id).fetch_all(&self.pool).await?)
     }
 
     async fn public_impact(&self, track: &TrackConfig) -> Result<Value> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;

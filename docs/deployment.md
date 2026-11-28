@@ -125,14 +125,18 @@ such as `0700`. To let consumer groups reach tokens beneath that directory,
 explicitly grant traversal with `chmod 0711 /var/lib/nexus`.
 
 Custom output parents must already exist, be owned by Nexus, and not be
-group- or world-writable. If you move or retire a token outside `/var/lib/nexus`,
+group- or world-writable. Nexus needs read and search (`r-x`, for example with
+mode `0750` or `0755`) on every ancestor directory of a custom output path.
+Consumer workloads only need search (`--x`) on those directories.
+
+If you move or retire a token outside `/var/lib/nexus`,
 keep its former parent in `serviceConfig.ReadWritePaths` on both
 `nexus-workload-tokens` and `nexus-workload-tokens-rotate` until the old file
 is removed. Prefix the path with `-` so a missing directory does not block
 reconciliation for other workloads. If Nexus needed the token's former
-`group` to traverse a group-restricted ancestor of that path, keep that group
-in `serviceConfig.SupplementaryGroups` on both services until the old file is
-removed.
+`group` for read and search access on a group-restricted ancestor, keep that
+group in `serviceConfig.SupplementaryGroups` on both services until the old
+file is removed.
 
 Without NixOS, run `nexus-server db migrate` and then
 `nexus-server tokens reconcile --spec /etc/nexus/workload-tokens.toml` with

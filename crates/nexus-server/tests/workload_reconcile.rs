@@ -1238,6 +1238,53 @@ mod linux {
     }
 
     #[tokio::test]
+    #[ignore = "requires NEXUS_TEST_DATABASE_URL"]
+    async fn workload_postgres_lock_timeout_leaves_credentials_unchanged() {
+        let (url, store1) = postgres().await;
+        let store2 = PgStore::connect(&url)
+            .await
+            .unwrap()
+            .with_reconcile_lock_timeout(Duration::from_millis(200));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("token");
+        let config = NexusConfig::default();
+        let mut declaration = spec(path.clone());
+        declaration.tokens[0].ttl_days = 30;
+        reconcile(&store1, &config, &declaration).await.unwrap();
+        let credential = fs::read(&path).unwrap();
+        let token_rows = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT jsonb_agg(to_jsonb(t) ORDER BY id)::text FROM api_tokens t",
+            )
+            .fetch_one(&store1.pool)
+            .await
+            .unwrap()
+        };
+        let before = token_rows().await;
+
+        let session = store1.begin_token_reconciliation().await.unwrap();
+        declaration.tokens[0].ttl_days = 1;
+        let error = timeout(
+            Duration::from_secs(3),
+            reconcile(&store2, &config, &declaration),
+        )
+        .await
+        .expect("reconciliation did not return promptly")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for workload token reconciliation lock"
+        );
+        assert!(fs::read(&path).unwrap() == credential);
+        assert!(token_rows().await == before);
+
+        drop(session);
+        let summary = reconcile(&store2, &config, &declaration).await.unwrap();
+        assert_eq!((summary.minted, summary.revoked), (1, 1));
+        assert!(fs::read(&path).unwrap() != credential);
+    }
+
+    #[tokio::test]
     #[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
     async fn workload_postgres_persists_group_grant_before_widening() {
         let (_, store) = postgres().await;
@@ -1283,7 +1330,7 @@ mod linux {
         let original = fs::read(&path).unwrap();
         let id: String = sqlx::query_scalar("UPDATE api_tokens SET expires_at = $1 RETURNING id")
             .bind(nexus_core::now() + 3600)
-            .fetch_one(&store.0)
+            .fetch_one(&store.pool)
             .await
             .unwrap();
 
@@ -1500,7 +1547,7 @@ mod linux {
         let id = timeout(Duration::from_secs(4), async {
             loop {
                 let id: Option<String> = sqlx::query_scalar("SELECT id FROM api_tokens")
-                    .fetch_optional(&store.0)
+                    .fetch_optional(&store.pool)
                     .await
                     .unwrap();
                 if let Some(id) = id {
@@ -1520,7 +1567,7 @@ mod linux {
         )
         .bind(0x6e78_7774_i64)
         .bind(0x7265_636f_i64)
-        .fetch_one(&store.0)
+        .fetch_one(&store.pool)
         .await
         .unwrap();
         assert!(killed);
