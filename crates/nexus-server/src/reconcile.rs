@@ -423,6 +423,7 @@ async fn audit_exposure(
                 for (decl, row) in rows {
                     if grant_withdrawn(row, decl) {
                         revoke_active(session, row, summary).await?;
+                        cleanup.push(row.clone());
                     }
                 }
                 continue;
@@ -452,7 +453,7 @@ async fn audit_exposure(
             }
             revoke_active(session, row, summary).await?;
             let clean_published = match &published {
-                Ok(Target::Missing) | Err(_) => false,
+                Ok(Target::Missing) => false,
                 Ok(Target::File { foreign: false, .. }) => {
                     published_claim.as_ref().is_some_and(|(_, id, digest)| {
                         row.id == *id && token_matches(&row.digest, digest)
@@ -461,7 +462,7 @@ async fn audit_exposure(
                 _ => true,
             };
             let clean_staging = match staging {
-                Ok(Target::Missing) | Err(_) => false,
+                Ok(Target::Missing) => false,
                 Ok(Target::File {
                     file,
                     foreign: false,
@@ -475,7 +476,7 @@ async fn audit_exposure(
                     }),
                 _ => true,
             };
-            if clean_published || clean_staging {
+            if withdrawn || clean_published || clean_staging {
                 cleanup.push(row.clone());
             }
         }

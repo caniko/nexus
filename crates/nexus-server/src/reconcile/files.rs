@@ -305,6 +305,52 @@ fn is_safe_ancestor_dir(stat: &fs::Stat, euid: u32) -> bool {
         && !(stat.st_uid == euid && stat.st_mode & 0o100 == 0 && stat.st_mode & 0o011 != 0)
 }
 
+fn create_directory(dir: &OwnedFd, component: &OsStr, flags: OFlags) -> Result<Option<OwnedFd>> {
+    let mode = Mode::from_bits_truncate(0o711);
+    let context = "create credential output directory";
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Set and sync the final mode before publishing the directory under its real name.
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).context("OS random source unavailable")?;
+        let staging = staging_name(&hex::encode(nonce));
+        let staging = staging.as_str();
+        fs::mkdirat(dir, staging, mode).context(context)?;
+        let result = (|| {
+            let next = fs::openat(dir, staging, flags, Mode::empty())
+                .context("open credential output directory without following symlinks")?;
+            fs::fchmod(&next, mode)?;
+            fs::fsync(&next)?;
+            match fs::renameat_with(dir, staging, dir, component, fs::RenameFlags::NOREPLACE) {
+                Ok(()) => Ok(Some(next)),
+                Err(Errno::EXIST) => Ok(None),
+                Err(error) => Err(error).context(context),
+            }
+        })();
+        match &result {
+            Ok(Some(_)) => fs::fsync(dir)?,
+            _ => {
+                let _ = fs::unlinkat(dir, staging, AtFlags::REMOVEDIR);
+            }
+        }
+        result
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        match fs::mkdirat(dir, component, mode) {
+            Ok(()) => {}
+            Err(Errno::EXIST) => return Ok(None),
+            Err(error) => return Err(error).context(context),
+        }
+        let next = fs::openat(dir, component, flags, Mode::empty())
+            .context("open credential output directory without following symlinks")?;
+        fs::fchmod(&next, mode)?;
+        fs::fsync(&next)?;
+        fs::fsync(dir)?;
+        Ok(Some(next))
+    }
+}
+
 fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLookup<'_>> {
     let name = path.file_name().context("output path must name a file")?;
     let parent = path.parent().context("output path must have a parent")?;
@@ -344,18 +390,13 @@ fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLook
         if !is_safe_ancestor_dir(&stat, euid) {
             return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_ancestor)));
         }
-        let (opened, created) = match fs::openat(&dir, component, flags, Mode::empty()) {
+        let opened = match fs::openat(&dir, component, flags, Mode::empty()) {
             Err(Errno::NOENT) if !create => return Ok(ParentLookup::Missing),
-            Err(Errno::NOENT) => {
-                let mode = Mode::from_bits_truncate(0o711);
-                let created = match fs::mkdirat(&dir, component, mode) {
-                    Ok(()) => Some(mode),
-                    Err(Errno::EXIST) => None,
-                    Err(error) => return Err(error).context("create credential output directory"),
-                };
-                (fs::openat(&dir, component, flags, Mode::empty()), created)
-            }
-            opened => (opened, None),
+            Err(Errno::NOENT) => match create_directory(&dir, component, flags)? {
+                Some(next) => Ok(next),
+                None => fs::openat(&dir, component, flags, Mode::empty()),
+            },
+            opened => opened,
         };
         let next = match opened {
             Ok(next) => next,
@@ -390,11 +431,6 @@ fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLook
                 return Err(contextual);
             }
         };
-        if let Some(mode) = created {
-            fs::fchmod(&next, mode)?;
-            fs::fsync(&next)?;
-            fs::fsync(&dir)?;
-        }
         let next_stat = fs::fstat(&next)?;
         if stat.st_uid == euid || next_stat.st_uid == euid {
             ancestors.push(dir);
@@ -727,6 +763,49 @@ fn empty_slot_install_does_not_replace_an_appearing_target() {
     std::fs::remove_file(&target).unwrap();
     parent.publish(staging, None).unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "replacement");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workload_directory_modes_under_restrictive_umask() {
+    const CHILD: &str = "NEXUS_TEST_DIRECTORY_UMASK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new("sh")
+            .args(["-c", "umask 077; exec \"$@\"", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reconcile::files::workload_directory_modes_under_restrictive_umask",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let operator = root.path().canonicalize().unwrap().join("operator");
+    let first = operator.join("first");
+    let second = first.join("second");
+    std::fs::create_dir(&operator).unwrap();
+    assert!(matches!(
+        parent(&second.join("token"), true).unwrap(),
+        ParentLookup::Ready(_)
+    ));
+    for (dir, mode, entries) in [
+        (&operator, 0o700, 1),
+        (&first, 0o711, 1),
+        (&second, 0o711, 0),
+    ] {
+        assert_eq!(fs::stat(dir).unwrap().st_mode & 0o777, mode);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), entries);
+    }
 }
 
 #[test]

@@ -608,6 +608,71 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_withdrawn_grant_cleans_or_reports_old_path_on_first_pass() {
+        for (missing, ancestor) in [(false, false), (false, true), (true, false), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let old_dir = root.join("old");
+            let parent = old_dir.join("nested");
+            let p1 = parent.join("token");
+            let new_dir = root.join("new");
+            fs::create_dir(&new_dir).unwrap();
+            fs::set_permissions(&new_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let p2 = new_dir.join("token");
+            let mut declarations = spec(p1.clone());
+            declarations.tokens[0].mode = Some("0440".into());
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await.pop().unwrap();
+            assert!(old.managed_reader_gid.is_some());
+            let blocked = if ancestor { &old_dir } else { &parent };
+            if missing {
+                fs::remove_file(&p1).unwrap();
+                if ancestor {
+                    fs::remove_dir_all(&parent).unwrap();
+                }
+            } else {
+                fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
+                if fs::metadata(&p1).is_ok() {
+                    fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+                    continue; // DAC override prevents exercising an inspection failure.
+                }
+            }
+            declarations.tokens[0].mode = Some("0400".into());
+            declarations.tokens[0].output_path = p2.clone();
+
+            let result = reconcile(&store, &config, &declarations).await;
+            if missing {
+                let summary = result.unwrap();
+                assert_eq!((summary.minted, summary.revoked), (1, 1));
+            } else {
+                fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("clean retired workload token processor")
+                );
+                assert!(error.chain().any(|cause| {
+                    cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
+                }));
+                assert!(p1.is_file());
+            }
+            let retired = store.token(&old.id).await.unwrap().unwrap();
+            assert!(retired.revoked_at.is_some());
+            assert_eq!(retired.managed_cleaned_at.is_some(), missing);
+            assert!(rows(&store).await.iter().any(|row| {
+                row.id != old.id
+                    && row.revoked_at.is_none()
+                    && row.managed_output_path.as_deref() == p2.to_str()
+            }));
+            assert_eq!(fs::metadata(&p2).unwrap().mode() & 0o777, 0o400);
+            assert_eq!(fs::metadata(&new_dir).unwrap().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[tokio::test]
     async fn workload_preserves_incumbent_during_a_blocked_stricter_handoff() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -1271,6 +1336,19 @@ mod linux {
         let root = root.path().canonicalize().unwrap();
         let sub = root.join("sub");
         let path = sub.join("token");
+        let before_rename =
+            traced_reconcile(&root, &path, &url, &["-e", "inject=fsync:error=EIO:when=1"])
+                .output()
+                .unwrap();
+        assert!(!before_rename.status.success() && !sub.exists());
+        assert!(fs::read_dir(&root).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+
         let failed = traced_reconcile(
             &root,
             &path,
@@ -1279,12 +1357,13 @@ mod linux {
                 "-e",
                 "trace=mkdirat,fsync",
                 "-e",
-                "inject=fsync:error=EIO:when=1",
+                "inject=fsync:error=EIO:when=2",
             ],
         )
         .output()
         .unwrap();
         assert!(!failed.status.success() && sub.is_dir() && !path.exists());
+        assert_eq!(fs::metadata(&sub).unwrap().mode() & 0o777, 0o711);
         let trace = fs::read_to_string(root.join("syscalls")).unwrap();
         assert!(
             trace.contains("mkdirat(") && trace.contains("EIO (Input/output error) (INJECTED)")
