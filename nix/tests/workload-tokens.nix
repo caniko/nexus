@@ -101,6 +101,8 @@ in
   };
   assert rejects {audit = token // {outputPath = "/var/lib/../token";};};
   assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
+  ["/var/lib/nexus team/token" "/var/lib/nexus\tteam/token" "/var/lib/nexus\"team/token" "/var/lib/nexus'team/token" "/var/lib/nexus\\team/token"];
+  assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
   ["/" "/." "///" "${builtins.storeDir}/foo" "${builtins.dirOf builtins.storeDir}/./${builtins.baseNameOf builtins.storeDir}/foo"];
   assert rejects {
     audit = token;

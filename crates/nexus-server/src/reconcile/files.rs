@@ -60,17 +60,45 @@ impl Permissions {
 
     pub(super) fn matches(self, file: &File) -> Result<bool> {
         let stat = checked_stat(file)?;
-        Ok(Mode::from_raw_mode(stat.st_mode) == self.mode
-            && stat.st_gid == self.gid.as_raw()
-            && !has_extended_posix_acl(file)?)
+        Ok(self.mode_matches(
+            stat.st_uid,
+            rustix::process::geteuid().as_raw(),
+            stat.st_mode,
+            stat.st_gid,
+            has_extended_posix_acl(file)?,
+        ))
     }
 
     pub(super) fn requires_rotation(self, file: &File) -> Result<bool> {
         let stat = checked_stat(file)?;
-        Ok(has_extended_posix_acl(file)?
-            || stat.st_mode & 0o007 != 0
-            || (stat.st_mode & 0o070 != 0
-                && (!self.mode.contains(Mode::RGRP) || stat.st_gid != self.gid.as_raw())))
+        Ok(self.mode_requires_rotation(
+            stat.st_uid,
+            rustix::process::geteuid().as_raw(),
+            stat.st_mode,
+            stat.st_gid,
+            has_extended_posix_acl(file)?,
+        ))
+    }
+
+    fn mode_matches(self, uid: u32, euid: u32, mode: fs::RawMode, gid: u32, has_acl: bool) -> bool {
+        uid == euid
+            && Mode::from_raw_mode(mode) == self.mode
+            && gid == self.gid.as_raw()
+            && !has_acl
+    }
+
+    fn mode_requires_rotation(
+        self,
+        uid: u32,
+        euid: u32,
+        mode: fs::RawMode,
+        gid: u32,
+        has_acl: bool,
+    ) -> bool {
+        uid != euid
+            || has_acl
+            || mode & 0o007 != 0
+            || (mode & 0o070 != 0 && (!self.mode.contains(Mode::RGRP) || gid != self.gid.as_raw()))
     }
 
     pub(super) fn apply(self, file: &File) -> Result<()> {
@@ -166,12 +194,12 @@ fn strip_extended_posix_acl(file: &File) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn has_extended_posix_acl(_: &File) -> Result<bool> {
-    Ok(false)
+    anyhow::bail!("workload token reconciliation requires Linux POSIX ACL support")
 }
 
 #[cfg(not(target_os = "linux"))]
 fn strip_extended_posix_acl(_: &File) -> Result<()> {
-    Ok(())
+    anyhow::bail!("workload token reconciliation requires Linux POSIX ACL support")
 }
 
 fn resolve_group(name: &str) -> Result<Gid> {
@@ -207,6 +235,7 @@ fn resolve_group(name: &str) -> Result<Gid> {
 
 pub(super) struct Parent<'a> {
     dir: OwnedFd,
+    ancestors: Vec<OwnedFd>,
     name: &'a OsStr,
 }
 
@@ -226,6 +255,7 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
     let parent = path.parent().context("output path must have a parent")?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = fs::open("/", flags, Mode::empty())?;
+    let mut ancestors = Vec::new();
     let euid = rustix::process::geteuid().as_raw();
     let mut components = parent.components().filter_map(|component| match component {
         Component::Normal(name) => Some(name),
@@ -246,7 +276,7 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
                 && (stat.st_mode & 0o022 == 0 || stat.st_mode & 0o1000 != 0),
             "credential output ancestor directory is writable by untrusted users"
         );
-        dir = match fs::openat(&dir, component, flags, Mode::empty()) {
+        let next = match fs::openat(&dir, component, flags, Mode::empty()) {
             Ok(next) => next,
             Err(Errno::NOENT) if !create => return Ok(None),
             Err(Errno::NOENT) => {
@@ -270,8 +300,16 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
                     .context("open credential output directory without following symlinks");
             }
         };
+        if stat.st_uid == euid {
+            ancestors.push(dir);
+        }
+        dir = next;
     }
-    Ok(Some(Parent { dir, name }))
+    Ok(Some(Parent {
+        dir,
+        ancestors,
+        name,
+    }))
 }
 
 pub(super) fn staging_name(token_id: &str) -> String {
@@ -294,11 +332,13 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
     check_stat(fs::fstat(file)?)
 }
 
+pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
+
 pub(super) fn read(file: &File) -> Result<Option<String>> {
-    const LIMIT: u64 = 4096;
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    Ok(if bytes.len() as u64 <= LIMIT {
+    file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(if bytes.len() <= MAX_CREDENTIAL_BYTES {
         String::from_utf8(bytes).ok()
     } else {
         None
@@ -306,6 +346,20 @@ pub(super) fn read(file: &File) -> Result<Option<String>> {
 }
 
 impl Parent<'_> {
+    pub(super) async fn lock_exclusive(&self) -> Result<()> {
+        loop {
+            match fs::flock(&self.dir, fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(()),
+                Err(Errno::WOULDBLOCK) => {
+                    // The holder may need this executor to finish its database work.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error).context("lock credential output directory"),
+            }
+        }
+    }
+
     fn target_stat(&self, name: &OsStr) -> Result<Option<fs::Stat>> {
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
@@ -316,6 +370,9 @@ impl Parent<'_> {
 
     pub(super) fn sync(&self) -> Result<()> {
         fs::fsync(&self.dir)?;
+        for ancestor in self.ancestors.iter().rev() {
+            fs::fsync(ancestor)?;
+        }
         Ok(())
     }
 
@@ -458,6 +515,7 @@ fn empty_slot_install_does_not_replace_an_appearing_target() {
     let target = root.join("target");
     let parent = Parent {
         dir: File::open(root).unwrap().into(),
+        ancestors: vec![],
         name: OsStr::new("target"),
     };
     assert!(matches!(parent.open_target().unwrap(), Target::Missing));
@@ -470,6 +528,26 @@ fn empty_slot_install_does_not_replace_an_appearing_target() {
     std::fs::remove_file(&target).unwrap();
     parent.publish(staging, None).unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "replacement");
+}
+
+#[test]
+fn wrong_credential_owner_requires_rotation() {
+    let permissions = Permissions {
+        mode: Mode::from_bits_truncate(0o440),
+        gid: Gid::from_raw(42),
+    };
+    assert!(permissions.mode_matches(1000, 1000, 0o440, 42, false));
+    assert!(!permissions.mode_requires_rotation(1000, 1000, 0o440, 42, false));
+    assert!(!permissions.mode_matches(1001, 1000, 0o440, 42, false));
+    assert!(permissions.mode_requires_rotation(1001, 1000, 0o440, 42, false));
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn workload_acl_helpers_fail_closed() {
+    let file = tempfile::tempfile().unwrap();
+    assert!(has_extended_posix_acl(&file).is_err());
+    assert!(strip_extended_posix_acl(&file).is_err());
 }
 
 #[cfg(target_os = "linux")]

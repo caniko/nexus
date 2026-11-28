@@ -155,6 +155,21 @@ pub async fn reconcile(
     config: &NexusConfig,
     spec: &ReconcileSpec,
 ) -> Result<ReconcileSummary> {
+    ensure!(
+        cfg!(target_os = "linux"),
+        "workload token reconciliation is only supported on Linux where POSIX ACL enforcement is available"
+    );
+    const TOKEN_BODY_BYTES: usize = 32 + 1 + 43;
+    ensure!(
+        config
+            .site
+            .token_prefix
+            .len()
+            .checked_add(TOKEN_BODY_BYTES)
+            .is_some_and(|len| len <= files::MAX_CREDENTIAL_BYTES),
+        "site.token_prefix produces credentials exceeding the {} byte limit",
+        files::MAX_CREDENTIAL_BYTES
+    );
     let tracks = validated_effective_tracks(config)?;
     let mut declarations = Vec::with_capacity(spec.tokens.len());
     let mut names = HashSet::new();
@@ -216,6 +231,7 @@ pub async fn reconcile(
     let mut blocking_owner = HashMap::new();
     for decl in &declarations {
         if let Ok(Some(parent)) = files::parent(&decl.path, false)
+            && parent.lock_exclusive().await.is_ok()
             && let Ok(Target::File(file)) = parent.open_target()
             && let Ok(Some(raw)) = files::read(&file)
             && let Some((_, id, digest)) = any_token_claim(raw.trim_end_matches(['\r', '\n']))
@@ -320,6 +336,7 @@ async fn cutover(
     let prefix = &config.site.token_prefix;
     let at = now();
     let parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
+    parent.lock_exclusive().await?;
     let existing = match parent.open_target()? {
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
@@ -351,6 +368,7 @@ async fn cutover(
                 }
                 file.sync_all()?;
                 parent.sync()?;
+                confirm_active(session, id).await?;
                 summary.kept += 1;
                 return Ok(id.to_owned());
             }
@@ -410,8 +428,20 @@ async fn cutover(
             return Err(error).context("verify installed workload credential");
         }
     }
+    confirm_active(session, &id).await?;
     summary.minted += 1;
     Ok(id)
+}
+
+async fn confirm_active(session: &mut dyn TokenReconcileSession, id: &str) -> Result<()> {
+    ensure!(
+        session
+            .token(id)
+            .await?
+            .is_some_and(|row| row.revoked_at.is_none()),
+        "workload token reconciliation lost lock session or credential was revoked"
+    );
+    Ok(())
 }
 
 async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> Result<()> {
@@ -425,7 +455,9 @@ async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> 
         .context("missing managed output path")?;
     let path =
         files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
-    if let Some(parent) = files::parent(&path, false)? {
+    let parent = files::parent(&path, false)?;
+    if let Some(parent) = &parent {
+        parent.lock_exclusive().await?;
         parent.clean_retired(row)?;
     }
     session
