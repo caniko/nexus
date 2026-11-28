@@ -3,7 +3,7 @@
 mod files;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -230,13 +230,24 @@ pub async fn reconcile(
             }
         }
     }
+    let decl_by_name: HashMap<_, _> = declarations
+        .iter()
+        .map(|decl| (decl.name.as_str(), decl))
+        .collect();
+    audit_exposure(
+        &mut *session,
+        &decl_by_name,
+        &mut active,
+        &mut cleanup,
+        &mut summary,
+    )
+    .await?;
     let mut active_by_id: HashMap<_, _> = active
         .values_mut()
         .flatten()
         .map(|row| (row.id.clone(), row))
         .collect();
     let mut blocking_owner = HashMap::new();
-    let mut deferred_handoffs = HashSet::new();
     for decl in &declarations {
         if let Ok(Some(mut parent)) = files::parent(&decl.path, false)
             && parent
@@ -253,21 +264,14 @@ pub async fn reconcile(
             && let Some(owner) = row.managed_name.as_deref()
             && owner != decl.name
         {
-            if foreign || files::has_file_exposure(&file)? {
-                let at = now();
-                session
-                    .revoke_managed_token(&row.id, owner, at, false)
-                    .await?;
-                row.revoked_at = Some(at);
-                summary.revoked += 1;
-                cleanup.push((**row).clone());
-                if foreign {
-                    // Both replacement and retired-file cleanup must leave this inode alone this pass.
-                    deferred_handoffs.insert(path);
-                    errors.push(format!(
-                        "reconcile workload token {}: revoked exposed token for {owner}; preserving foreign-owned output until the next pass",
-                        decl.name
-                    ));
+            if decl_by_name[owner]
+                .permissions
+                .requires_rotation(&file)
+                .unwrap_or(true)
+            {
+                revoke_active(&mut *session, row, &mut summary).await?;
+                if !foreign {
+                    cleanup.push((**row).clone());
                 }
             } else {
                 blocking_owner.insert(decl.name.as_str(), owner.to_owned());
@@ -305,20 +309,13 @@ pub async fn reconcile(
         }
     }
     for decl in ordered {
-        if decl
-            .path
-            .to_str()
-            .is_some_and(|path| deferred_handoffs.contains(path))
-        {
-            continue;
-        }
         let mut older = active.remove(&decl.name).unwrap_or_default();
-        let keep = match cutover(
+        let (keep, replaced_foreign) = match cutover(
             &mut *session,
             config,
             decl,
             &mut older,
-            &names,
+            &decl_by_name,
             &mut active,
             &mut summary,
         )
@@ -333,6 +330,7 @@ pub async fn reconcile(
                 continue;
             }
         };
+        cleanup.extend(replaced_foreign);
         for row in older.into_iter().filter(|row| row.id != keep) {
             if row.revoked_at.is_some() {
                 cleanup.push(row);
@@ -354,15 +352,9 @@ pub async fn reconcile(
             }
         }
     }
-    for row in cleanup {
-        if row
-            .managed_output_path
-            .as_deref()
-            .is_some_and(|path| deferred_handoffs.contains(path))
-        {
-            continue;
-        }
-        if let Err(error) = clean_retired(&mut *session, &row).await {
+    let mut queued = HashSet::new();
+    for row in cleanup.iter().filter(|row| queued.insert(row.id.as_str())) {
+        if let Err(error) = clean_retired(&mut *session, row).await {
             if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) {
                 return Err(error);
             }
@@ -376,23 +368,120 @@ pub async fn reconcile(
     Ok(summary)
 }
 
-async fn revoke_foreign_path(
+async fn revoke_active(
     session: &mut dyn TokenReconcileSession,
-    name: &str,
-    path: &str,
-    older: &mut [Token],
+    row: &mut Token,
     summary: &mut ReconcileSummary,
 ) -> Result<()> {
-    for row in older
-        .iter_mut()
-        .filter(|row| row.managed_output_path.as_deref() == Some(path))
+    let name = row
+        .managed_name
+        .as_deref()
+        .context("missing managed token name")?;
+    let at = now();
+    session
+        .revoke_managed_token(&row.id, name, at, false)
+        .await?;
+    row.revoked_at = Some(at);
+    summary.revoked += 1;
+    Ok(())
+}
+
+async fn audit_exposure(
+    session: &mut dyn TokenReconcileSession,
+    decl_by_name: &HashMap<&str, &Declaration>,
+    active: &mut HashMap<String, Vec<Token>>,
+    cleanup: &mut Vec<Token>,
+    summary: &mut ReconcileSummary,
+) -> Result<()> {
+    let mut by_path = BTreeMap::<_, Vec<_>>::new();
+    for row in active.values_mut().flatten() {
+        if let Some(path) = &row.managed_output_path {
+            by_path.entry(path.clone()).or_default().push(row);
+        }
+    }
+    for (path, mut rows) in by_path {
+        let Ok(path) = files::normalize(Path::new(&path)) else {
+            continue;
+        };
+        let Ok(Some(mut parent)) = files::parent(&path, false) else {
+            continue;
+        };
+        if parent
+            .lock_exclusive_timeout(Duration::from_millis(200))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        match parent.open_target() {
+            Ok(Target::ForeignUnsafe) => {}
+            Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {}
+            Ok(Target::File { file, foreign }) => {
+                let raw = files::read(&file).ok().flatten();
+                let matched = raw
+                    .as_deref()
+                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
+                    .and_then(|(_, id, digest)| {
+                        rows.iter_mut()
+                            .find(|row| row.id == id && token_matches(&row.digest, &digest))
+                    });
+                if let Some(row) = matched {
+                    let name = row
+                        .managed_name
+                        .as_deref()
+                        .context("missing managed token name")?;
+                    if decl_by_name[name]
+                        .permissions
+                        .requires_rotation(&file)
+                        .unwrap_or(true)
+                    {
+                        revoke_active(session, row, summary).await?;
+                        if !foreign {
+                            cleanup.push((**row).clone());
+                        }
+                    }
+                    continue;
+                }
+                if !foreign {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        for row in rows {
+            revoke_active(session, row, summary).await?;
+        }
+    }
+    for rows in active.values_mut() {
+        rows.retain(|row| row.revoked_at.is_none());
+    }
+    Ok(())
+}
+
+async fn revoke_path(
+    session: &mut dyn TokenReconcileSession,
+    path: &str,
+    older: &mut [Token],
+    remaining: &mut HashMap<String, Vec<Token>>,
+    summary: &mut ReconcileSummary,
+) -> Result<()> {
+    for mut row in session
+        .pending_managed_tokens()
+        .await?
+        .into_iter()
+        .filter(|row| row.revoked_at.is_none() && row.managed_output_path.as_deref() == Some(path))
     {
-        let at = now();
-        session
-            .revoke_managed_token(&row.id, name, at, false)
-            .await?;
-        row.revoked_at = Some(at);
-        summary.revoked += 1;
+        revoke_active(session, &mut row, summary).await?;
+        if let Some(cached) = older.iter_mut().find(|older| older.id == row.id) {
+            cached.revoked_at = row.revoked_at;
+        }
+        if let Some(rows) = row
+            .managed_name
+            .as_deref()
+            .and_then(|name| remaining.get_mut(name))
+        {
+            rows.retain(|older| older.id != row.id);
+        }
     }
     Ok(())
 }
@@ -402,10 +491,10 @@ async fn cutover(
     config: &NexusConfig,
     decl: &Declaration,
     older: &mut [Token],
-    declared_names: &HashSet<String>,
+    decl_by_name: &HashMap<&str, &Declaration>,
     remaining: &mut HashMap<String, Vec<Token>>,
     summary: &mut ReconcileSummary,
-) -> Result<String> {
+) -> Result<(String, Option<Token>)> {
     let subject = format!("workload:{}", decl.name);
     let principal = session
         .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
@@ -421,60 +510,71 @@ async fn cutover(
     let at = now();
     let mut parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
     parent.lock_exclusive().await?;
+    let mut replaced_foreign = None;
     let existing = match parent.open_target()? {
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
         Target::ForeignUnsafe => {
-            revoke_foreign_path(session, &decl.name, path, older, summary).await?;
+            revoke_path(session, path, older, remaining, summary).await?;
             anyhow::bail!(
                 "credential output is unsafe and owned by another user; revoked active managed credentials for this path"
             );
         }
+        Target::Unreadable(stat) => {
+            if files::stat_is_exposed(&stat) {
+                revoke_path(session, path, older, remaining, summary).await?;
+                anyhow::bail!(
+                    "credential output is unreadable and exposed; revoked active managed credentials for this path"
+                );
+            }
+            anyhow::bail!("credential output is unreadable");
+        }
         Target::File { file, foreign } => {
             if foreign {
-                revoke_foreign_path(session, &decl.name, path, older, summary).await?;
+                revoke_path(session, path, older, remaining, summary).await?;
             }
             let raw = files::read(&file)?;
             let verified = if let Some((found_prefix, id, digest)) = raw
                 .as_deref()
                 .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
-                && let Some(row) = session.token(id).await?
+                && let Some(mut row) = session.token(id).await?
                 && row.managed_output_path.as_deref() == Some(path)
                 && token_matches(&row.digest, &digest)
                 && let Some(actual_name) = row.managed_name.as_deref()
             {
-                if row.revoked_at.is_none()
-                    && actual_name != decl.name
-                    && (foreign || files::has_file_exposure(&file)?)
-                {
-                    session
-                        .revoke_managed_token(&row.id, actual_name, now(), false)
-                        .await?;
-                    summary.revoked += 1;
-                    if let Some(rows) = remaining.get_mut(actual_name) {
-                        rows.retain(|older| older.id != row.id);
-                    }
+                let same_owner = actual_name == decl.name;
+                let owner_decl = decl_by_name.get(actual_name);
+                if foreign && !same_owner && owner_decl.is_some() {
                     anyhow::bail!(
-                        "revoked exposed token for {actual_name}; preserving workload credential output until the next pass"
+                        "preserving foreign-owned workload credential output for {actual_name}"
                     );
                 }
-                let exposed = !foreign
-                    && actual_name == decl.name
-                    && row.revoked_at.is_none()
-                    && decl.permissions.requires_rotation(&file)?;
-                if exposed {
-                    session
-                        .revoke_managed_token(&row.id, actual_name, at, false)
-                        .await?;
-                    if let Some(older) = older.iter_mut().find(|older| older.id == row.id) {
-                        older.revoked_at = Some(at);
+                if row.revoked_at.is_none()
+                    && owner_decl.is_some_and(|owner| {
+                        owner.permissions.requires_rotation(&file).unwrap_or(true)
+                    })
+                {
+                    revoke_active(session, &mut row, summary).await?;
+                    if !same_owner {
+                        if let Some(rows) = row
+                            .managed_name
+                            .as_deref()
+                            .and_then(|name| remaining.get_mut(name))
+                        {
+                            rows.retain(|older| older.id != row.id);
+                        }
+                        anyhow::bail!(
+                            "revoked exposed token for {}; preserving workload credential output until the next pass",
+                            row.managed_name.as_deref().unwrap_or_default()
+                        );
                     }
-                    summary.revoked += 1;
+                    if let Some(older) = older.iter_mut().find(|older| older.id == row.id) {
+                        older.revoked_at = row.revoked_at;
+                    }
                 }
                 if !foreign
-                    && !exposed
                     && row.revoked_at.is_none()
-                    && actual_name == decl.name
+                    && same_owner
                     && found_prefix == prefix
                     && principal_id == Some(row.principal_id.as_str())
                     && row.scopes.as_slice() == std::slice::from_ref(scope)
@@ -491,11 +591,13 @@ async fn cutover(
                     parent.sync()?;
                     confirm_active(session, id).await?;
                     summary.kept += 1;
-                    return Ok(id.to_owned());
+                    return Ok((id.to_owned(), None));
                 }
-                actual_name == decl.name
-                    || !declared_names.contains(actual_name)
-                    || row.revoked_at.is_some()
+                let verified = same_owner || owner_decl.is_none() || row.revoked_at.is_some();
+                if foreign && verified {
+                    replaced_foreign = Some(row);
+                }
+                verified
             } else {
                 false
             };
@@ -554,7 +656,7 @@ async fn cutover(
     }
     confirm_active(session, &id).await?;
     summary.minted += 1;
-    Ok(id)
+    Ok((id, replaced_foreign))
 }
 
 async fn confirm_active(session: &mut dyn TokenReconcileSession, id: &str) -> Result<()> {

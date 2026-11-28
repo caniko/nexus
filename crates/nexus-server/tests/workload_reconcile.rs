@@ -64,7 +64,7 @@ mod linux {
 
     use nexus_core::NexusConfig;
     use nexus_server::{
-        db::{MemoryStore, NexusStore, PgStore},
+        db::{MemoryStore, NexusStore, PgStore, Token},
         reconcile::{ManagedTokenSpec, ReconcileSpec, reconcile},
     };
     use rustix::fs::{FlockOperation, flock};
@@ -85,6 +85,22 @@ mod linux {
                 mode: Some("0400".into()),
             }],
         }
+    }
+
+    fn named(name: &str, path: PathBuf) -> ManagedTokenSpec {
+        let mut token = spec(path).tokens.remove(0);
+        token.name = name.into();
+        token
+    }
+
+    async fn rows(store: &MemoryStore) -> Vec<Token> {
+        store
+            .begin_token_reconciliation()
+            .await
+            .unwrap()
+            .pending_managed_tokens()
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -326,57 +342,180 @@ mod linux {
     }
 
     #[tokio::test]
-    #[ignore = "requires CAP_CHOWN (e.g. a mapped user namespace)"]
-    async fn workload_revokes_foreign_credential_during_blocked_handoff() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path().canonicalize().unwrap();
-        let p1 = root.join("p1");
-        let mut declarations = spec(p1.clone());
-        declarations.tokens[0].name = "alpha".into();
-        let mut unrelated = spec(root.join("unrelated")).tokens.remove(0);
-        unrelated.name = "unrelated".into();
-        declarations.tokens.push(unrelated);
-        let store = MemoryStore::default();
-        let config = NexusConfig::default();
-        reconcile(&store, &config, &declarations).await.unwrap();
+    async fn workload_failed_move_audits_the_old_path_against_its_owner_policy() {
+        for (mode, claimed) in [
+            (0o400, false),
+            (0o644, false),
+            (0o440, false),
+            (0o440, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let p1 = root.join("p1");
+            let mut alpha = named("alpha", p1.clone());
+            if mode == 0o440 {
+                alpha.mode = Some("0440".into());
+            }
+            let mut declarations = ReconcileSpec {
+                tokens: vec![alpha, named("unrelated", root.join("unrelated"))],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await;
+            fs::set_permissions(&p1, fs::Permissions::from_mode(mode)).unwrap();
+            fs::write(root.join("blocked"), "").unwrap();
+            declarations.tokens[0].output_path = root.join("blocked/p2");
+            declarations.tokens[0].mode = Some("0400".into());
+            if claimed {
+                let mut bravo = named("bravo", p1.clone());
+                bravo.mode = Some("0440".into());
+                declarations.tokens.insert(0, bravo);
+            }
 
-        let mut session = store.begin_token_reconciliation().await.unwrap();
-        let rows = session.pending_managed_tokens().await.unwrap();
-        drop(session);
-        let original = fs::read(&p1).unwrap();
-        fs::set_permissions(&p1, fs::Permissions::from_mode(0o444)).unwrap();
-        let file = File::open(&p1).unwrap();
-        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
-        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
-        fs::write(root.join("blocked"), "").unwrap();
-        declarations.tokens[0].output_path = root.join("blocked/p2");
-        let mut bravo = spec(p1.clone()).tokens.remove(0);
-        bravo.name = "bravo".into();
-        declarations.tokens.insert(0, bravo);
-
-        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("reconcile workload token alpha:")
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("revoked exposed token for alpha")
-        );
-        for row in rows {
-            let current = store.token(&row.id).await.unwrap().unwrap();
-            assert_eq!(
-                current.revoked_at.is_some(),
-                row.managed_name.as_deref() == Some("alpha")
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("reconcile workload token alpha:")
             );
-            assert!(current.managed_cleaned_at.is_none());
+            for row in old {
+                let current = store.token(&row.id).await.unwrap().unwrap();
+                let revoked = mode != 0o400 && row.managed_name.as_deref() == Some("alpha");
+                assert_eq!(current.revoked_at.is_some(), revoked, "{mode:o}, {claimed}");
+                assert_eq!(current.managed_cleaned_at.is_some(), revoked);
+            }
+            assert_eq!(p1.exists(), mode == 0o400 || claimed);
         }
-        assert!(fs::read(&p1).unwrap() == original);
-        let stat = fs::metadata(&p1).unwrap();
-        assert_eq!(stat.ino(), file.metadata().unwrap().ino());
-        assert_eq!(stat.uid(), foreign.as_raw());
+    }
+
+    #[tokio::test]
+    async fn workload_unreadable_output_revokes_only_if_exposed() {
+        for mode in [0o004, 0o040, 0o000] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let p1 = root.join("p1");
+            let declarations = ReconcileSpec {
+                tokens: vec![
+                    named("alpha", p1.clone()),
+                    named("unrelated", root.join("unrelated")),
+                ],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await;
+            let inode = fs::metadata(&p1).unwrap().ino();
+            fs::set_permissions(&p1, fs::Permissions::from_mode(mode)).unwrap();
+            let opened = File::open(&p1);
+            if opened.is_ok() {
+                fs::set_permissions(&p1, fs::Permissions::from_mode(0o600)).unwrap();
+                // A privileged runner with DAC override cannot exercise EACCES.
+                return;
+            }
+            assert_eq!(
+                opened.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            let result = reconcile(&store, &config, &declarations).await;
+            let stat = fs::metadata(&p1).unwrap();
+            fs::set_permissions(&p1, fs::Permissions::from_mode(0o600)).unwrap();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("output is unreadable"));
+            assert_eq!(error.contains("revoked active"), mode != 0);
+            assert_eq!(stat.ino(), inode);
+            assert_eq!(stat.mode() & 0o777, mode);
+            for row in old {
+                let current = store.token(&row.id).await.unwrap().unwrap();
+                assert_eq!(
+                    current.revoked_at.is_some(),
+                    mode != 0 && row.managed_name.as_deref() == Some("alpha")
+                );
+                assert!(current.managed_cleaned_at.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN and no DAC override (e.g. a mapped user namespace)"]
+    async fn workload_preserves_foreign_outputs_during_blocked_handoffs_and_swaps() {
+        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
+        for swap in [false, true] {
+            for reverse in [false, true] {
+                for kind in ["unreadable", "hardlinked", "truncated", "matching"] {
+                    let root = tempfile::tempdir().unwrap();
+                    let root = root.path().canonicalize().unwrap();
+                    let p1 = root.join("p1");
+                    let p2 = root.join("p2");
+                    let mut declarations = ReconcileSpec {
+                        tokens: vec![
+                            named("alpha", p1.clone()),
+                            named("bravo", p2.clone()),
+                            named("unrelated", root.join("unrelated")),
+                        ],
+                    };
+                    let store = MemoryStore::default();
+                    let config = NexusConfig::default();
+                    reconcile(&store, &config, &declarations).await.unwrap();
+                    let old = rows(&store).await;
+                    let mode = if kind == "unreadable" { 0o400 } else { 0o644 };
+                    fs::set_permissions(&p1, fs::Permissions::from_mode(mode)).unwrap();
+                    if kind == "hardlinked" {
+                        fs::hard_link(&p1, root.join("link")).unwrap();
+                    } else if kind == "truncated" {
+                        fs::write(&p1, b"").unwrap();
+                    }
+                    let file = File::open(&p1).unwrap();
+                    let original = fs::read(&p1).unwrap();
+                    rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+                    if kind == "unreadable" {
+                        assert_eq!(
+                            File::open(&p1).unwrap_err().kind(),
+                            std::io::ErrorKind::PermissionDenied
+                        );
+                    }
+                    declarations.tokens[0].output_path = if swap {
+                        p2
+                    } else {
+                        fs::write(root.join("blocked"), "").unwrap();
+                        root.join("blocked/p2")
+                    };
+                    declarations.tokens[1].output_path = p1.clone();
+                    if reverse {
+                        declarations.tokens.swap(0, 1);
+                    }
+                    for _ in 0..2 {
+                        let error = reconcile(&store, &config, &declarations)
+                            .await
+                            .unwrap_err()
+                            .to_string();
+                        assert!(
+                            error.contains("reconcile workload token bravo:"),
+                            "{kind}: {error}"
+                        );
+                        assert!(!error.contains("cyclic workload"), "{kind}: {error}");
+                        for row in &old {
+                            let current = store.token(&row.id).await.unwrap().unwrap();
+                            assert_eq!(current.managed_name, row.managed_name);
+                            assert_eq!(
+                                current.revoked_at.is_some(),
+                                row.managed_name.as_deref() == Some("alpha"),
+                                "{kind}, {swap}, {reverse}"
+                            );
+                            assert!(current.managed_cleaned_at.is_none());
+                        }
+                        let stat = fs::metadata(&p1).unwrap();
+                        assert_eq!(stat.ino(), file.metadata().unwrap().ino());
+                        assert_eq!(stat.uid(), foreign.as_raw());
+                        assert_eq!(stat.mode() & 0o777, mode);
+                        assert_eq!(stat.nlink(), if kind == "hardlinked" { 2 } else { 1 });
+                        if kind != "unreadable" {
+                            assert!(fs::read(&p1).unwrap() == original);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -477,7 +616,15 @@ mod linux {
             let row = store.token(&id).await.unwrap().unwrap();
             assert!(row.expires_at.unwrap() > nexus_core::now());
             assert_eq!(row.revoked_at.is_some(), exposed);
-            assert!(fs::read(&path).unwrap() == original);
+            assert_eq!(row.managed_cleaned_at.is_some(), exposed);
+            if exposed {
+                assert_eq!(
+                    fs::metadata(&path).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            } else {
+                assert!(fs::read(&path).unwrap() == original);
+            }
         }
     }
 

@@ -261,6 +261,7 @@ pub(super) enum Target {
     Missing,
     Unsafe,
     ForeignUnsafe,
+    Unreadable(fs::Stat),
     File { file: File, foreign: bool },
 }
 
@@ -353,11 +354,8 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
     check_stat(fs::fstat(file)?)
 }
 
-pub(super) fn has_file_exposure(file: &File) -> Result<bool> {
-    let stat = checked_stat(file)?;
-    Ok(stat.st_uid != rustix::process::geteuid().as_raw()
-        || stat.st_mode & 0o007 != 0
-        || has_extended_posix_acl(file)?)
+pub(super) fn stat_is_exposed(stat: &fs::Stat) -> bool {
+    stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0
 }
 
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -462,6 +460,7 @@ impl Parent<'_> {
             Err(Errno::NOENT) => return Ok(Target::Missing),
             Err(Errno::LOOP) => return Ok(Target::Unsafe),
             Err(Errno::ACCESS) if foreign(&stat) => return Ok(Target::ForeignUnsafe),
+            Err(Errno::ACCESS) => return Ok(Target::Unreadable(stat)),
             Err(error) => {
                 return Err(error).context("open credential output without following symlinks");
             }
@@ -477,16 +476,19 @@ impl Parent<'_> {
         })
     }
 
-    fn ensure_target(&self, name: &OsStr, expected: Option<&File>) -> Result<()> {
+    fn ensure_target(&self, name: &OsStr, expected: Option<&File>, owned: bool) -> Result<()> {
         let inode = |stat: fs::Stat| (stat.st_dev, stat.st_ino);
         let expected = expected.map(checked_stat).transpose()?.map(inode);
-        let current = self
-            .target_stat(name)?
-            .map(check_stat)
-            .transpose()?
-            .map(inode);
+        let current = self.target_stat(name)?.map(check_stat).transpose()?;
         ensure!(
-            expected == current,
+            !owned
+                || current
+                    .as_ref()
+                    .is_none_or(|stat| stat.st_uid == rustix::process::geteuid().as_raw()),
+            "preserving foreign-owned retired workload credential output"
+        );
+        ensure!(
+            expected == current.map(inode),
             "credential output changed before replacement or removal"
         );
         Ok(())
@@ -550,7 +552,7 @@ impl Parent<'_> {
             )?;
             return Ok(());
         }
-        self.ensure_target(self.name, expected)?;
+        self.ensure_target(self.name, expected, false)?;
         fs::renameat(&self.dir, staging, &self.dir, self.name)?;
         Ok(())
     }
@@ -570,13 +572,22 @@ impl Parent<'_> {
                         "preserving unsafe foreign-owned retired workload credential output"
                     )
                 }
-                Target::File { file, .. } => {
+                Target::Unreadable(_) => {
+                    anyhow::bail!("preserving unreadable retired workload credential output")
+                }
+                Target::File { foreign: true, .. } => {
+                    anyhow::bail!("preserving foreign-owned retired workload credential output")
+                }
+                Target::File {
+                    file,
+                    foreign: false,
+                } => {
                     if read(&file)?.is_some_and(|raw| {
                         any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
                             |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),
                         )
                     }) {
-                        self.ensure_target(name, Some(&file))?;
+                        self.ensure_target(name, Some(&file), true)?;
                         fs::unlinkat(&self.dir, name, AtFlags::empty())
                             .context("remove retired workload credential")?;
                     }
