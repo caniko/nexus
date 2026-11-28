@@ -14,8 +14,8 @@ use serde::Deserialize;
 
 use crate::{
     auth::{any_token_claim, generate_token, random, token_matches, token_scope_item},
-    db::{NexusStore, Token},
-    web::{effective_tracks, track_supported},
+    db::{NexusStore, StoreError, Token, TokenReconcileSession},
+    web::validated_effective_tracks,
 };
 use files::{InstallError, Target};
 
@@ -89,9 +89,10 @@ impl Declaration {
         );
         ensure!(
             !spec.tracks.is_empty()
-                && spec.tracks.iter().all(|id| tracks
+                && spec
+                    .tracks
                     .iter()
-                    .any(|t| t.id == *id && t.enabled && track_supported(t.kind))),
+                    .all(|id| tracks.iter().any(|t| t.id == *id && t.enabled)),
             "tracks must name one or more enabled Nexus tracks"
         );
         let tracks = canonical(&spec.tracks)?;
@@ -154,8 +155,7 @@ pub async fn reconcile(
     config: &NexusConfig,
     spec: &ReconcileSpec,
 ) -> Result<ReconcileSummary> {
-    config.validate()?;
-    let tracks = effective_tracks(config);
+    let tracks = validated_effective_tracks(config)?;
     let mut declarations = Vec::with_capacity(spec.tokens.len());
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
@@ -180,19 +180,19 @@ pub async fn reconcile(
         "a workload token output path is the parent of another output"
     );
 
-    let _guard = store.lock_token_reconciliation().await?;
+    let mut session = store.begin_token_reconciliation().await?;
     let mut active = HashMap::<String, Vec<Token>>::new();
     let mut cleanup = Vec::new();
     let mut errors = Vec::new();
     let mut summary = ReconcileSummary::default();
-    for row in store.pending_managed_tokens().await? {
+    for row in session.pending_managed_tokens().await? {
         if let Some(name) = &row.managed_name {
             if row.revoked_at.is_some() {
                 cleanup.push(row);
             } else if names.contains(name) {
                 active.entry(name.clone()).or_default().push(row);
             } else {
-                match store
+                match session
                     .revoke_managed_token(&row.id, name, now(), false)
                     .await
                 {
@@ -200,6 +200,7 @@ pub async fn reconcile(
                         summary.revoked += 1;
                         cleanup.push(row);
                     }
+                    Err(error @ StoreError::Backend(_)) => return Err(error.into()),
                     Err(error) => {
                         errors.push(format!("revoke removed workload token {name}: {error:#}"))
                     }
@@ -255,15 +256,18 @@ pub async fn reconcile(
     }
     for decl in ordered {
         let older = active.remove(&decl.name).unwrap_or_default();
-        let keep = match cutover(store, config, decl, &older, &names, &mut summary).await {
+        let keep = match cutover(&mut *session, config, decl, &older, &names, &mut summary).await {
             Ok(keep) => keep,
+            Err(error) if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) => {
+                return Err(error);
+            }
             Err(error) => {
                 errors.push(format!("reconcile workload token {}: {error:#}", decl.name));
                 continue;
             }
         };
         for row in older.into_iter().filter(|row| row.id != keep) {
-            match store
+            match session
                 .revoke_managed_token(&row.id, &decl.name, now(), false)
                 .await
             {
@@ -271,6 +275,7 @@ pub async fn reconcile(
                     summary.revoked += 1;
                     cleanup.push(row);
                 }
+                Err(error @ StoreError::Backend(_)) => return Err(error.into()),
                 Err(error) => errors.push(format!(
                     "revoke older workload token {}: {error:#}",
                     decl.name
@@ -279,7 +284,10 @@ pub async fn reconcile(
         }
     }
     for row in cleanup {
-        if let Err(error) = clean_retired(store, &row).await {
+        if let Err(error) = clean_retired(&mut *session, &row).await {
+            if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) {
+                return Err(error);
+            }
             errors.push(format!(
                 "clean retired workload token {}: {error:#}",
                 row.managed_name.as_deref().unwrap_or_default()
@@ -291,7 +299,7 @@ pub async fn reconcile(
 }
 
 async fn cutover(
-    store: &dyn NexusStore,
+    session: &mut dyn TokenReconcileSession,
     config: &NexusConfig,
     decl: &Declaration,
     older: &[Token],
@@ -299,7 +307,7 @@ async fn cutover(
     summary: &mut ReconcileSummary,
 ) -> Result<String> {
     let subject = format!("workload:{}", decl.name);
-    let principal = store
+    let principal = session
         .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
         .await?;
     ensure!(
@@ -336,7 +344,8 @@ async fn cutover(
                     && row
                         .expires_at
                         .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
-            }) {
+            }) && !decl.permissions.requires_rotation(&file)?
+            {
                 if !decl.permissions.matches(&file)? {
                     decl.permissions.apply(&file)?;
                 }
@@ -346,7 +355,7 @@ async fn cutover(
                 return Ok(id.to_owned());
             }
             ensure!(
-                store.token(id).await?.is_some_and(|row| {
+                session.token(id).await?.is_some_and(|row| {
                     row.managed_output_path.as_deref() == Some(path)
                         && token_matches(&row.digest, &digest)
                         && row.managed_name.as_deref().is_some_and(|name| {
@@ -361,7 +370,7 @@ async fn cutover(
         }
     };
 
-    let principal = store
+    let principal = session
         .provision_principal(&random()?, WORKLOAD_PRINCIPAL_ISSUER, &subject)
         .await?;
     ensure!(
@@ -369,7 +378,7 @@ async fn cutover(
         "workload principal {subject} is disabled"
     );
     let (id, digest, formatted) = generate_token(prefix)?;
-    store
+    session
         .create_managed_token(Token {
             id: id.clone(),
             digest,
@@ -384,11 +393,11 @@ async fn cutover(
             managed_cleaned_at: None,
         })
         .await?;
-    match parent.install(&formatted, decl.permissions, existing.as_ref()) {
+    match parent.install(&id, &formatted, decl.permissions, existing.as_ref()) {
         Ok(()) => {}
         Err(InstallError::PreRename(error)) => {
-            store
-                .revoke_managed_token(&id, &decl.name, now(), true)
+            session
+                .revoke_managed_token(&id, &decl.name, now(), false)
                 .await
                 .with_context(|| {
                     format!(
@@ -405,7 +414,7 @@ async fn cutover(
     Ok(id)
 }
 
-async fn clean_retired(store: &dyn NexusStore, row: &Token) -> Result<()> {
+async fn clean_retired(session: &mut dyn TokenReconcileSession, row: &Token) -> Result<()> {
     let name = row
         .managed_name
         .as_deref()
@@ -417,23 +426,9 @@ async fn clean_retired(store: &dyn NexusStore, row: &Token) -> Result<()> {
     let path =
         files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
     if let Some(parent) = files::parent(&path, false)? {
-        match parent.open_target()? {
-            Target::Missing => {}
-            Target::Unsafe => anyhow::bail!("preserving unsafe retired workload credential output"),
-            Target::File(file) => {
-                if files::read(&file)?.is_some_and(|raw| {
-                    any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
-                        |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),
-                    )
-                }) {
-                    parent
-                        .unlink_target(&file)
-                        .context("remove retired workload credential")?;
-                }
-            }
-        }
+        parent.clean_retired(row)?;
     }
-    store
+    session
         .mark_managed_token_cleaned(&row.id, name, now())
         .await?;
     Ok(())

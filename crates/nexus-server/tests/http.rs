@@ -2148,9 +2148,21 @@ async fn memory_store_roundtrip() {
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
 async fn postgres_migration_and_roundtrip() {
+    use sqlx::migrate::Migrate;
+
     let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
     let store = Arc::new(PgStore::connect(&url).await.unwrap());
+    let migrations = sqlx::migrate!("../../migrations");
+    let mut connection = store.0.acquire().await.unwrap();
+    connection.ensure_migrations_table().await.unwrap();
+    connection
+        .apply(migrations.iter().next().unwrap())
+        .await
+        .unwrap();
+    drop(connection);
+    assert!(store.ready().await.is_err());
     store.migrate().await.unwrap();
+    store.ready().await.unwrap();
     store.migrate().await.unwrap();
     store_roundtrip(store.clone()).await;
     let scores = store.public_impact(&REVIEWS).await.unwrap();
@@ -2162,6 +2174,40 @@ async fn postgres_migration_and_roundtrip() {
     custom_tracks(store.clone()).await;
     #[cfg(unix)]
     managed_workload_tokens(store).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn postgres_reconciliation_detects_loss_of_lock_session() {
+    let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
+    let store = PgStore::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let mut session = store.begin_token_reconciliation().await.unwrap();
+    assert!(session.pending_managed_tokens().await.unwrap().is_empty());
+    let killed: bool = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid, 5000) FROM pg_locks
+         WHERE locktype = 'advisory' AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+           AND objsubid = 1 AND classid = $1::bigint::oid AND objid = $2::bigint::oid",
+    )
+    .bind(0x6e78_7774_i64)
+    .bind(0x7265_636f_i64)
+    .fetch_one(&store.0)
+    .await
+    .unwrap();
+    assert!(killed);
+    assert!(session.pending_managed_tokens().await.is_err());
+    store.ready().await.unwrap();
+}
+
+#[cfg(unix)]
+async fn pending_managed_tokens(store: &dyn NexusStore) -> Vec<Token> {
+    store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
+        .pending_managed_tokens()
+        .await
+        .unwrap()
 }
 
 #[cfg(unix)]
@@ -2251,6 +2297,9 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
             .is_none()
     );
     store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
         .revoke_managed_token(&token_id(&human), "processor", now(), false)
         .await
         .unwrap();
@@ -2267,11 +2316,12 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     let first_id = token_id(&first);
     let first_stat = fs::metadata(&path).unwrap();
     assert_eq!(first_stat.mode() & 0o777, 0o400);
+    assert_eq!(first_stat.gid(), rustix::process::getegid().as_raw());
     assert_eq!(
         fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
         0o711
     );
-    let rows = store.pending_managed_tokens().await.unwrap();
+    let rows = pending_managed_tokens(&*store).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, first_id);
     assert_eq!(rows[0].track_scope.as_ref().unwrap(), &["workload-audit"]);
@@ -2333,7 +2383,13 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     let mut stray = rows[0].clone();
     stray.id = "stray-workload-token".into();
     stray.managed_output_path = Some(orphan.to_str().unwrap().into());
-    store.create_managed_token(stray.clone()).await.unwrap();
+    store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
+        .create_managed_token(stray.clone())
+        .await
+        .unwrap();
     let no_op = reconcile(&*store, &config, &spec).await.unwrap();
     assert_eq!((no_op.kept, no_op.revoked), (1, 1));
     assert_eq!(read_token(&orphan), "not a Nexus credential");
@@ -2358,14 +2414,39 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o440);
     assert!(read_token(&path) == first);
 
+    let mut previous = first;
+    if let Some(group) = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .find(|gid| *gid != rustix::process::getegid())
+    {
+        rustix::fs::fchown(fs::File::open(&path).unwrap(), None, Some(group)).unwrap();
+        let pass = reconcile(&*store, &config, &spec).await.unwrap();
+        assert_eq!((pass.minted, pass.revoked), (1, 1));
+        assert_eq!(whoami(&router, &previous).await.status(), 401);
+        previous = read_token(&path);
+        assert_eq!(whoami(&router, &previous).await.status(), 200);
+        assert_eq!(
+            fs::metadata(&path).unwrap().gid(),
+            rustix::process::getegid().as_raw()
+        );
+    }
+
+    spec.tokens[0].mode = Some("0400".into());
+    let pass = reconcile(&*store, &config, &spec).await.unwrap();
+    assert_eq!((pass.minted, pass.revoked), (1, 1));
+    let narrowed = read_token(&path);
+    assert_eq!(whoami(&router, &previous).await.status(), 401);
+    assert_eq!(whoami(&router, &narrowed).await.status(), 200);
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o400);
+
     // Changing the rotation window crosses the original token's one-day expiry threshold.
     spec.tokens[0].ttl_days = 3;
     spec.tokens[0].rotate_before_days = Some(1);
     assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().minted, 1);
     let second = read_token(&path);
-    assert_eq!(whoami(&router, &first).await.status(), 401);
+    assert_eq!(whoami(&router, &narrowed).await.status(), 401);
     assert_eq!(whoami(&router, &second).await.status(), 200);
-    assert_ne!(fs::metadata(&path).unwrap().ino(), first_stat.ino());
 
     // Drift rotates a still-healthy token and replaces its access policy.
     spec.tokens[0].tracks = vec!["workload-review".into()];
@@ -2400,10 +2481,21 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
             .iter()
             .find(|row| row.managed_output_path.as_deref() == spec.tokens[0].output_path.to_str())
             .unwrap();
-        assert!(failed.revoked_at.is_some() && failed.managed_cleaned_at.is_some());
+        assert!(failed.revoked_at.is_some() && failed.managed_cleaned_at.is_none());
+        spec.tokens[0].output_path = path.clone();
+        assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().kept, 1);
+        assert!(
+            store
+                .token(&failed.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .managed_cleaned_at
+                .is_some()
+        );
     }
     assert_eq!(whoami(&router, &third).await.status(), 200);
-    let active = store.pending_managed_tokens().await.unwrap();
+    let active = pending_managed_tokens(&*store).await;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, token_id(&third));
 
@@ -2422,7 +2514,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     spec.tokens.clear();
     assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().revoked, 1);
     assert!(!moved.exists());
-    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
+    assert!(pending_managed_tokens(&*store).await.is_empty());
     assert_eq!(whoami(&router, &last).await.status(), 401);
     assert_eq!(whoami(&router, &human).await.status(), 200);
 }
@@ -2452,7 +2544,7 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
     )
     .await
     .unwrap();
-    let original = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let original = pending_managed_tokens(&store).await.pop().unwrap();
     let cases: &[fn(&mut ManagedTokenSpec)] = &[
         |t| t.name = ".invalid".into(),
         |t| t.name = "x".repeat(65),
@@ -2510,7 +2602,7 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
             .unwrap()
             .is_none()
     );
-    let rows = store.pending_managed_tokens().await.unwrap();
+    let rows = pending_managed_tokens(&store).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, original.id);
     assert!(rows[0].revoked_at.is_none());
@@ -2544,7 +2636,7 @@ async fn workload_runtime_failures_do_not_block_independent_work() {
             tokens: vec![removed.clone()],
         };
         reconcile(&store, &config, &spec).await.unwrap();
-        let retired = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+        let retired = pending_managed_tokens(&store).await.pop().unwrap();
         let disabled = output == "disabled/token";
         if disabled {
             let admin = store
@@ -2581,7 +2673,7 @@ async fn workload_runtime_failures_do_not_block_independent_work() {
         } else {
             assert!(principal.is_none());
         }
-        let rows = store.pending_managed_tokens().await.unwrap();
+        let rows = pending_managed_tokens(&store).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].managed_name.as_deref(), Some(good.name.as_str()));
         assert!(rows[0].revoked_at.is_none() && good.output_path.is_file());
@@ -2617,7 +2709,7 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
     decl.tracks = vec!["unknown".into()];
     let mut spec = ReconcileSpec { tokens: vec![decl] };
     assert!(reconcile(&store, &config, &spec).await.is_err());
-    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
+    assert!(pending_managed_tokens(&store).await.is_empty());
 
     spec.tokens[0].tracks = vec!["audits".into(), "reviews".into()];
     let id = "0".repeat(32);
@@ -2627,6 +2719,9 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
         .await
         .unwrap();
     store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
         .create_managed_token(Token {
             id: id.clone(),
             digest: sha256(secret.as_bytes()),
@@ -2653,7 +2748,7 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
 
     spec.tokens[0].ttl_days = 30;
     assert_eq!(reconcile(&store, &config, &spec).await.unwrap().minted, 1);
-    let long_lived = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let long_lived = pending_managed_tokens(&store).await.pop().unwrap();
     spec.tokens[0].ttl_days = 1;
     let pass = reconcile(&store, &config, &spec).await.unwrap();
     assert_eq!((pass.minted, pass.revoked), (1, 1));
@@ -2702,7 +2797,7 @@ async fn workload_retirement_and_cleanup_continue_after_write_failure() {
         ],
     };
     reconcile(&store, &config, &spec).await.unwrap();
-    let rows = store.pending_managed_tokens().await.unwrap();
+    let rows = pending_managed_tokens(&store).await;
     let retired = rows
         .iter()
         .find(|row| row.managed_name.as_deref() == Some("processor"))
@@ -2723,8 +2818,8 @@ async fn workload_retirement_and_cleanup_continue_after_write_failure() {
         error.contains("create temporary credential file")
             && error.contains("remove retired workload credential")
     );
-    let pending = store.pending_managed_tokens().await.unwrap();
-    assert_eq!(pending.len(), 3);
+    let pending = pending_managed_tokens(&store).await;
+    assert_eq!(pending.len(), 4);
     let row = store.token(&retired.id).await.unwrap().unwrap();
     assert!(row.revoked_at.is_some() && row.managed_cleaned_at.is_none());
     assert!(retired_path.exists());
@@ -2763,7 +2858,7 @@ async fn workload_prefix_change_and_hardlinked_retirement() {
         tokens: vec![workload_declaration(path.clone())],
     };
     reconcile(&store, &config, &spec).await.unwrap();
-    let original = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let original = pending_managed_tokens(&store).await.pop().unwrap();
 
     config.site.token_prefix = "changed_prefix_".into();
     let pass = reconcile(&store, &config, &spec).await.unwrap();
@@ -2779,7 +2874,7 @@ async fn workload_prefix_change_and_hardlinked_retirement() {
             .revoked_at
             .is_some()
     );
-    let active = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let active = pending_managed_tokens(&store).await.pop().unwrap();
 
     config.site.token_prefix = "retirement_".into();
     fs::hard_link(&path, &alias).unwrap();
@@ -2840,7 +2935,7 @@ async fn workload_path_handoff_and_swap() {
     let pass = reconcile(&store, &config, &spec).await.unwrap();
     assert_eq!((pass.minted, pass.revoked), (2, 2));
     assert!(!p0.exists() && p1.is_file() && p2.is_file());
-    let rows = store.pending_managed_tokens().await.unwrap();
+    let rows = pending_managed_tokens(&store).await;
     assert_eq!(rows.len(), 2);
     let mut outputs = Vec::new();
     for row in rows {
@@ -2899,10 +2994,8 @@ async fn workload_uninstalled_row_does_not_block_path_handoff() {
         tokens: vec![alpha, bravo],
     };
     reconcile(&store, &config, &spec).await.unwrap();
-    let mut uninstalled = store
-        .pending_managed_tokens()
+    let mut uninstalled = pending_managed_tokens(&store)
         .await
-        .unwrap()
         .into_iter()
         .find(|row| row.managed_name.as_deref() == Some("alpha"))
         .unwrap();
@@ -2910,7 +3003,13 @@ async fn workload_uninstalled_row_does_not_block_path_handoff() {
     uninstalled.id = stale_id.clone();
     uninstalled.digest = sha256(b"uninstalled credential");
     uninstalled.managed_output_path = Some(r.to_str().unwrap().into());
-    store.create_managed_token(uninstalled).await.unwrap();
+    store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
+        .create_managed_token(uninstalled)
+        .await
+        .unwrap();
     assert!(!r.exists());
 
     spec.tokens[0].output_path = q.clone();
@@ -2951,8 +3050,275 @@ async fn workload_refuses_to_overwrite_unmanaged_file() {
             .unwrap()
             .is_none()
     );
-    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
+    assert!(pending_managed_tokens(&store).await.is_empty());
     assert_eq!(fs::read_to_string(&path).unwrap(), "operator data");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_rejects_writable_output_parent_and_ancestor() {
+    use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().canonicalize().unwrap().join("untrusted");
+    fs::create_dir_all(parent.join("nested")).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+    let store = MemoryStore::default();
+    for (path, expected) in [
+        (
+            parent.join("token"),
+            "output directory must be owned by Nexus",
+        ),
+        (
+            parent.join("nested/token"),
+            "ancestor directory is writable by untrusted users",
+        ),
+    ] {
+        let spec = ReconcileSpec {
+            tokens: vec![workload_declaration(path.clone())],
+        };
+        let error = reconcile(&store, &workload_config(), &spec)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert!(!path.exists());
+    }
+    assert!(
+        store
+            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(pending_managed_tokens(&store).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_rejects_reserved_track_before_retiring_or_minting() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let path = root.join("token");
+    let replacement = root.join("replacement");
+    let store = MemoryStore::default();
+    let mut config = workload_config();
+    let spec = ReconcileSpec {
+        tokens: vec![workload_declaration(path.clone())],
+    };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let before = fs::read(&path).unwrap();
+    let row = pending_managed_tokens(&store).await.pop().unwrap();
+    config.tracks[0].id = "admin".into();
+    let mut decl = workload_declaration(replacement.clone());
+    decl.name = "replacement".into();
+    decl.tracks = vec!["admin".into()];
+    let error = reconcile(&store, &config, &ReconcileSpec { tokens: vec![decl] })
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("uses a reserved route"),
+        "{error:#}"
+    );
+    let rows = pending_managed_tokens(&store).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, row.id);
+    assert!(rows[0].revoked_at.is_none());
+    assert!(!replacement.exists());
+    assert!(fs::read(&path).unwrap() == before);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_recovery_cleans_matching_staging_but_preserves_unmanaged_file() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let path = root.join("token");
+    let store = MemoryStore::default();
+    let config = workload_config();
+    let spec = ReconcileSpec {
+        tokens: vec![workload_declaration(path.clone())],
+    };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let row = pending_managed_tokens(&store).await.pop().unwrap();
+    let staging = root.join(format!(".nexus-token-{}.tmp", row.id));
+    fs::rename(&path, &staging).unwrap();
+    fs::write(&path, "operator data").unwrap();
+    let pass = reconcile(&store, &config, &ReconcileSpec { tokens: vec![] })
+        .await
+        .unwrap();
+    assert_eq!(pass.revoked, 1);
+    assert!(!staging.exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "operator data");
+    assert!(
+        store
+            .token(&row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .managed_cleaned_at
+            .is_some()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workload_rotates_extended_acl_and_strips_inherited_acl() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use rustix::{
+        fs::{XattrFlags, fgetxattr, fsetxattr},
+        io::Errno,
+    };
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let path = root.join("token");
+    let store = MemoryStore::default();
+    let config = workload_config();
+    let mut decl = workload_declaration(path.clone());
+    decl.mode = Some("0440".into());
+    let spec = ReconcileSpec { tokens: vec![decl] };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let old = pending_managed_tokens(&store).await.pop().unwrap();
+
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perms, id) in [
+        (0x01u16, 7u16, u32::MAX),
+        (0x02, 4, 65534),
+        (0x04, 4, u32::MAX),
+        (0x10, 4, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perms.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    }
+    let file = fs::File::open(&path).unwrap();
+    let access_acl = "system.posix_acl_access";
+    match fsetxattr(&file, access_acl, &acl, XattrFlags::empty()) {
+        Ok(()) => {}
+        Err(Errno::OPNOTSUPP | Errno::NOSYS) => {
+            eprintln!("test filesystem does not support POSIX ACLs");
+            return;
+        }
+        Err(error) => panic!("set access ACL: {error}"),
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o440))
+        .unwrap();
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o440);
+    fsetxattr(
+        fs::File::open(&root).unwrap(),
+        "system.posix_acl_default",
+        &acl,
+        XattrFlags::empty(),
+    )
+    .unwrap();
+    let inherited = root.join("acl-probe");
+    fs::write(&inherited, "").unwrap();
+    assert!(
+        fgetxattr(
+            fs::File::open(&inherited).unwrap(),
+            access_acl,
+            &mut [0; 64]
+        )
+        .is_ok()
+    );
+
+    let pass = reconcile(&store, &config, &spec).await.unwrap();
+    assert_eq!((pass.minted, pass.revoked), (1, 1));
+    let file = fs::File::open(path).unwrap();
+    assert_eq!(
+        fgetxattr(&file, access_acl, &mut [0; 64]),
+        Err(Errno::NODATA)
+    );
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o440);
+    assert!(
+        store
+            .token(&old.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn workload_retirement_retries_directory_sync() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use std::{fs, process::Command};
+
+    let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
+    let store = PgStore::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let config = workload_config();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let path = root.join("token");
+    let mint = ReconcileSpec {
+        tokens: vec![workload_declaration(path.clone())],
+    };
+    reconcile(&store, &config, &mint).await.unwrap();
+    let row = pending_managed_tokens(&store).await.pop().unwrap();
+    let retire = ReconcileSpec { tokens: vec![] };
+    let spec_path = root.join("empty.json");
+    fs::write(&spec_path, r#"{"tokens":[]}"#).unwrap();
+    for first in [true, false] {
+        let output = Command::new("strace")
+            .args([
+                "-f",
+                "-y",
+                "-e",
+                "trace=unlinkat,fsync",
+                "-e",
+                "inject=fsync:error=EIO:when=1",
+            ])
+            .arg(env!("CARGO_BIN_EXE_nexus-server"))
+            .args(["tokens", "reconcile", "--spec"])
+            .arg(&spec_path)
+            .env("NEXUS_DATABASE_URL", &url)
+            .env_remove("NEXUS_CONFIG")
+            .env_remove("NEXUS_UPLOAD_SCOPE")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let fd = format!("<{}>)", root.display());
+        let injected = stderr.find(&fd).expect("directory fsync");
+        assert!(
+            !output.status.success()
+                && stderr[injected..]
+                    .lines()
+                    .next()
+                    .is_some_and(|line| { line.contains("EIO") && line.contains("INJECTED") }),
+            "{stderr}"
+        );
+        assert_eq!(stderr[..injected].contains("unlinkat("), first, "{stderr}");
+        assert!(!path.exists());
+        let row = store.token(&row.id).await.unwrap().unwrap();
+        assert!(row.revoked_at.is_some() && row.managed_cleaned_at.is_none());
+    }
+    reconcile(&store, &config, &retire).await.unwrap();
+    assert!(
+        store
+            .token(&row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .managed_cleaned_at
+            .is_some()
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -2986,7 +3352,7 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
     let mut old = None;
     if rotation {
         reconcile(&store, &config, &spec).await.unwrap();
-        old = Some(store.pending_managed_tokens().await.unwrap().pop().unwrap());
+        old = Some(pending_managed_tokens(&store).await.pop().unwrap());
     }
     let spec_path = root.path().join("spec.json");
     fs::write(
@@ -3004,7 +3370,7 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
                 "-f",
                 "-y",
                 "-e",
-                "trace=fsync,renameat",
+                "trace=fsync,renameat,renameat2",
                 "-e",
                 "inject=fsync:error=EIO:when=2",
             ])
@@ -3036,10 +3402,7 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
         .unwrap()
         .0;
     let active_count = 1 + usize::from(rotation);
-    assert_eq!(
-        store.pending_managed_tokens().await.unwrap().len(),
-        active_count
-    );
+    assert_eq!(pending_managed_tokens(&store).await.len(), active_count);
     if let Some(old) = &old {
         assert_ne!(id, old.id);
     }
@@ -3052,16 +3415,14 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
     assert!(
         !output.status.success()
             && !stderr.contains("renameat(")
+            && !stderr.contains("renameat2(")
             && stderr.lines().any(|line| line.contains("fsync(")
                 && line.contains(&directory_fd)
                 && line.contains("EIO")
                 && line.contains("INJECTED")),
         "{stderr}"
     );
-    assert_eq!(
-        store.pending_managed_tokens().await.unwrap().len(),
-        active_count
-    );
+    assert_eq!(pending_managed_tokens(&store).await.len(), active_count);
     for id in std::iter::once(id).chain(old.iter().map(|row| row.id.as_str())) {
         assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
     }

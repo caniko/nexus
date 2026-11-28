@@ -41,9 +41,19 @@ self: {
     then cfg.oidcIssuer
     else cfg.settings.auth.oidc_issuer or null;
   nonEmptyString = value: builtins.isString value && value != "";
-  tokenPaths = lib.mapAttrsToList (_: t: t.outputPath) cfg.workloadTokens;
   pathParts = path: lib.filter (part: part != "" && part != ".") (lib.splitString "/" path);
-  tokenParents = lib.unique (map builtins.dirOf tokenPaths);
+  normalizePath = path: "/" + lib.concatStringsSep "/" (pathParts path);
+  storeParts = pathParts builtins.storeDir;
+  isInStore = parts: lib.length parts >= lib.length storeParts && lib.take (lib.length storeParts) parts == storeParts;
+  isStrictPrefix = a: b: lib.length a < lib.length b && lib.take (lib.length a) b == a;
+  tokenPartLists = lib.mapAttrsToList (_: t: pathParts t.outputPath) cfg.workloadTokens;
+  tokenParents = lib.unique (lib.concatMap (
+      parts:
+        lib.optional (parts != [] && !(lib.elem ".." parts))
+        ("/" + lib.concatStringsSep "/" (lib.init parts))
+    )
+    tokenPartLists);
+  reservedRoutes = ["healthz" "readyz" "admin" "auth" "api" "principals" "tokens" "method" "fonts"];
   effectiveTracks =
     if (cfg.settings.tracks or []) == []
     then [
@@ -64,7 +74,7 @@ self: {
         inherit (t) tracks subjects group mode;
         ttl_days = t.ttlDays;
         rotate_before_days = t.rotateBeforeDays;
-        output_path = t.outputPath;
+        output_path = normalizePath t.outputPath;
       })
       cfg.workloadTokens;
   });
@@ -170,6 +180,12 @@ in {
       default = null;
       description = "Runtime path to the optional confidential browser client secret.";
     };
+    manageWorkloadTokens = mkOption {
+      type = types.bool;
+      default = cfg.workloadTokens != {};
+      defaultText = lib.literalExpression "config.services.nexus.workloadTokens != {}";
+      description = "Run authoritative workload-token reconciliation against the configured database on this host. Keep true while retiring the last declared workload token; leave false on secondary hosts sharing a database.";
+    };
     workloadTokens = mkOption {
       default = {};
       description = "Managed upload credentials keyed by workload name.";
@@ -213,16 +229,16 @@ in {
             description = "Credential file permissions.";
           };
           outputPath = mkOption {
-            type = credentialType;
+            type = types.addCheck types.str (lib.hasPrefix "/");
             default = "/var/lib/nexus/tokens/${name}";
             defaultText = lib.literalExpression ''"/var/lib/nexus/tokens/''${name}"'';
-            description = "Runtime credential path. Custom parents outside the state directory must already exist and be writable by Nexus.";
+            description = "Runtime credential path. Custom parents outside the state directory must already exist, be owned by Nexus, and not be group- or world-writable.";
           };
           path = mkOption {
             type = types.str;
             readOnly = true;
-            default = config.outputPath;
-            defaultText = lib.literalExpression "outputPath";
+            default = normalizePath config.outputPath;
+            defaultText = "The normalized outputPath";
             description = "Credential path for consumers.";
           };
         };
@@ -242,8 +258,20 @@ in {
           message = "Set services.nexus.oidcIssuer or services.nexus.settings.auth.oidc_issuer to a non-empty URL.";
         }
         {
-          assertion = lib.length (lib.unique (map pathParts tokenPaths)) == lib.length tokenPaths;
+          assertion = cfg.workloadTokens == {} || cfg.manageWorkloadTokens;
+          message = "services.nexus.manageWorkloadTokens must be true when services.nexus.workloadTokens is non-empty.";
+        }
+        {
+          assertion = lib.length (lib.unique tokenPartLists) == lib.length tokenPartLists;
           message = "services.nexus.workloadTokens must use distinct output paths.";
+        }
+        {
+          assertion = !(lib.any (a: lib.any (b: isStrictPrefix a b) tokenPartLists) tokenPartLists);
+          message = "services.nexus.workloadTokens output paths must not contain one another.";
+        }
+        {
+          assertion = lib.all (track: !(track.enabled or true) || !(lib.elem track.id reservedRoutes)) effectiveTracks;
+          message = "services.nexus.settings.tracks must not use reserved route names for enabled tracks.";
         }
       ]
       ++ lib.concatLists (lib.mapAttrsToList (name: t: [
@@ -267,6 +295,10 @@ in {
           {
             assertion = !(lib.elem ".." (pathParts t.outputPath));
             message = "services.nexus.workloadTokens.${name}.outputPath must not contain '..' segments.";
+          }
+          {
+            assertion = pathParts t.outputPath != [] && !(isInStore (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must name a file outside the Nix store.";
           }
         ])
         cfg.workloadTokens);
@@ -306,8 +338,7 @@ in {
           ExecStart = "${lib.getExe cfg.package} db migrate";
         };
     };
-    systemd.services.nexus-workload-tokens =
-      tokenService
+    systemd.services.nexus-workload-tokens = mkIf cfg.manageWorkloadTokens (tokenService
       // {
         description = "Reconcile Nexus workload credentials";
         after = ["nexus-migrate.service"];
@@ -316,14 +347,14 @@ in {
         wantedBy = ["multi-user.target"];
         restartTriggers = [tokenSpec cfg.package] ++ lib.optional hasSettings configFile;
         serviceConfig = tokenService.serviceConfig // {RemainAfterExit = true;};
-      };
-    systemd.services.nexus-workload-tokens-rotate = mkIf (cfg.workloadTokens != {}) (tokenService
+      });
+    systemd.services.nexus-workload-tokens-rotate = mkIf cfg.manageWorkloadTokens (tokenService
       // {
         description = "Rotate Nexus workload credentials";
         after = ["nexus-migrate.service" "nexus-workload-tokens.service"];
         requires = ["nexus-migrate.service"];
       });
-    systemd.timers.nexus-workload-tokens = mkIf (cfg.workloadTokens != {}) {
+    systemd.timers.nexus-workload-tokens = mkIf cfg.manageWorkloadTokens {
       wantedBy = ["timers.target"];
       timerConfig = {
         OnCalendar = "*-*-* 00/6:00:00";

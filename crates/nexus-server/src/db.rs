@@ -374,6 +374,38 @@ fn transition(
     })
 }
 
+/// Database operations on the session holding the reconciliation lock.
+#[async_trait]
+pub trait TokenReconcileSession: Send {
+    async fn principal_by_subject(
+        &mut self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Principal>>;
+    async fn provision_principal(
+        &mut self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Principal>;
+    async fn token(&mut self, id: &str) -> Result<Option<Token>>;
+    async fn pending_managed_tokens(&mut self) -> Result<Vec<Token>>;
+    async fn create_managed_token(&mut self, token: Token) -> Result<()>;
+    async fn revoke_managed_token(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()>;
+    async fn mark_managed_token_cleaned(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()>;
+}
+
 #[async_trait]
 pub trait NexusStore: Send + Sync {
     async fn ready(&self) -> Result<()>;
@@ -389,23 +421,7 @@ pub trait NexusStore: Send + Sync {
     async fn token(&self, id: &str) -> Result<Option<Token>>;
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>>;
     async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
-    /// Keep the returned guard alive for the entire reconciliation pass.
-    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>>;
-    async fn create_managed_token(&self, token: Token) -> Result<()>;
-    async fn pending_managed_tokens(&self) -> Result<Vec<Token>>;
-    async fn revoke_managed_token(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-        cleaned: bool,
-    ) -> Result<()>;
-    async fn mark_managed_token_cleaned(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-    ) -> Result<()>;
+    async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>>;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
         &self,

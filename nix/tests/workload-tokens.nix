@@ -1,26 +1,28 @@
 # nix eval --offline --impure --expr 'import ./nix/tests/workload-tokens.nix (builtins.getFlake ("git+file://" + toString ./.))'
 flake: let
   inherit (flake.inputs.nixpkgs) lib;
-  evalWith = settings: tokens:
+  evalWith = settings: tokens: overrides:
     (lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         flake.nixosModules.nexus
         {
           system.stateVersion = "26.05";
-          services.nexus = {
-            enable = true;
-            publicUrl = "https://nexus.test";
-            oidcIssuer = "https://oidc.test";
-            sessionKeyFile = "/run/keys/nexus-session";
-            uploadScope = "audit:write";
-            inherit settings;
-            workloadTokens = tokens;
-          };
+          services.nexus =
+            {
+              enable = true;
+              publicUrl = "https://nexus.test";
+              oidcIssuer = "https://oidc.test";
+              sessionKeyFile = "/run/keys/nexus-session";
+              uploadScope = "audit:write";
+              inherit settings;
+              workloadTokens = tokens;
+            }
+            // overrides;
         }
       ];
     }).config;
-  eval = evalWith {
+  settings = {
     tracks = [
       {id = "audit";}
       {
@@ -29,18 +31,20 @@ flake: let
       }
     ];
   };
+  eval = tokens: evalWith settings tokens {};
   token = {tracks = ["audit"];};
   config = eval {
     audit = token;
     custom =
       token
       // {
-        outputPath = "/run/keys/nexus-custom/token";
+        outputPath = "/run//keys/./nexus-custom/token/";
         group = "test-uploader";
         ttlDays = 3;
       };
   };
   empty = eval {};
+  retiring = evalWith settings {} {manageWorkloadTokens = true;};
   oneDay = eval {audit = token // {ttlDays = 1;};};
   builtinsToken = {audit.tracks = ["audits" "reviews"];};
   unit = config.systemd.services.nexus-workload-tokens;
@@ -51,12 +55,13 @@ flake: let
 in
   assert failures config == [];
   assert config.services.nexus.workloadTokens.audit.path == "/var/lib/nexus/tokens/audit";
+  assert config.services.nexus.workloadTokens.custom.path == "/run/keys/nexus-custom/token";
   assert config.services.nexus.workloadTokens.audit.rotateBeforeDays == 7;
   assert config.services.nexus.workloadTokens.custom.rotateBeforeDays == 1;
   assert oneDay.services.nexus.workloadTokens.audit.rotateBeforeDays == null;
-  assert failures (evalWith {} builtinsToken) == [];
-  assert failures (evalWith {tracks = [];} builtinsToken) == [];
-  assert failures (evalWith {} {audit.tracks = ["unknown"];}) != [];
+  assert failures (evalWith {} builtinsToken {}) == [];
+  assert failures (evalWith {tracks = [];} builtinsToken {}) == [];
+  assert failures (evalWith {} {audit.tracks = ["unknown"];} {}) != [];
   assert unit.serviceConfig.ProtectSystem == "strict";
   assert unit.serviceConfig.ReadWritePaths == ["/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
@@ -69,8 +74,17 @@ in
   assert !(rotate.serviceConfig.RemainAfterExit or false);
   assert timer.Unit == "nexus-workload-tokens-rotate.service";
   assert timer.OnCalendar == "*-*-* 00/6:00:00" && timer.Persistent && timer.RandomizedDelaySec == "15m";
-  assert empty.systemd.services.nexus-workload-tokens.serviceConfig.RemainAfterExit;
+  assert !empty.services.nexus.manageWorkloadTokens;
+  assert !(empty.systemd.services ? nexus-workload-tokens);
+  assert !(empty.systemd.services ? nexus-workload-tokens-rotate);
   assert !(empty.systemd.timers ? nexus-workload-tokens);
+  assert config.services.nexus.manageWorkloadTokens;
+  assert failures retiring == [];
+  assert retiring.systemd.services.nexus-workload-tokens.serviceConfig.RemainAfterExit;
+  assert retiring.systemd.services ? nexus-workload-tokens-rotate;
+  assert retiring.systemd.timers.nexus-workload-tokens.timerConfig == timer;
+  assert failures (evalWith settings {audit = token;} {manageWorkloadTokens = false;}) != [];
+  assert failures (evalWith {tracks = [{id = "admin";}];} {} {}) != [];
   assert rejects {Bad = token;};
   assert rejects {audit.tracks = [];};
   assert rejects {audit.tracks = ["unknown"];};
@@ -86,6 +100,12 @@ in
       };
   };
   assert rejects {audit = token // {outputPath = "/var/lib/../token";};};
+  assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
+  ["/" "/." "///" "${builtins.storeDir}/foo" "${builtins.dirOf builtins.storeDir}/./${builtins.baseNameOf builtins.storeDir}/foo"];
+  assert rejects {
+    audit = token;
+    child = token // {outputPath = "/var/lib/nexus/tokens/audit/child";};
+  };
   assert rejects {
     audit = token;
     duplicate = token // {outputPath = "/var/lib/nexus/tokens/./audit";};

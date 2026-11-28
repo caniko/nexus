@@ -96,33 +96,7 @@ impl App {
         mut config: NexusConfig,
         rate_limit: RateLimit,
     ) -> anyhow::Result<Self> {
-        config.tracks = effective_tracks(&config);
-        config.validate()?;
-        for track in config.tracks.iter().filter(|track| track.enabled) {
-            anyhow::ensure!(
-                track_supported(track.kind)
-                    && (!track.disclosure
-                        || (track.kind != TrackKind::Audit && cfg!(feature = "brick-disclosure"))),
-                "track '{}' requires an unsupported capability",
-                track.id
-            );
-            anyhow::ensure!(
-                !matches!(
-                    track.id.as_str(),
-                    "healthz"
-                        | "readyz"
-                        | "admin"
-                        | "auth"
-                        | "api"
-                        | "principals"
-                        | "tokens"
-                        | "method"
-                        | "fonts"
-                ),
-                "track '{}' uses a reserved route",
-                track.id
-            );
-        }
+        config.tracks = validated_effective_tracks(&config)?;
         Ok(Self {
             store,
             auth,
@@ -243,7 +217,41 @@ impl Page<'_> {
 
 const CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-pub(crate) fn effective_tracks(config: &NexusConfig) -> Vec<TrackConfig> {
+pub(crate) fn validated_effective_tracks(config: &NexusConfig) -> anyhow::Result<Vec<TrackConfig>> {
+    let config = NexusConfig {
+        tracks: effective_tracks(config),
+        ..config.clone()
+    };
+    config.validate()?;
+    for track in config.tracks.iter().filter(|track| track.enabled) {
+        anyhow::ensure!(
+            track_supported(track.kind)
+                && (!track.disclosure
+                    || (track.kind != TrackKind::Audit && cfg!(feature = "brick-disclosure"))),
+            "track '{}' requires an unsupported capability",
+            track.id
+        );
+        anyhow::ensure!(
+            !matches!(
+                track.id.as_str(),
+                "healthz"
+                    | "readyz"
+                    | "admin"
+                    | "auth"
+                    | "api"
+                    | "principals"
+                    | "tokens"
+                    | "method"
+                    | "fonts"
+            ),
+            "track '{}' uses a reserved route",
+            track.id
+        );
+    }
+    Ok(config.tracks)
+}
+
+fn effective_tracks(config: &NexusConfig) -> Vec<TrackConfig> {
     if !config.tracks.is_empty() {
         return config.tracks.clone();
     }

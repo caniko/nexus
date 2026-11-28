@@ -8,6 +8,104 @@ use tokio::sync::{Mutex, RwLock};
 #[derive(Default)]
 pub struct MemoryStore(RwLock<Data>, Mutex<()>);
 
+struct MemoryReconcileSession<'a> {
+    store: &'a MemoryStore,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+}
+
+#[async_trait]
+impl TokenReconcileSession for MemoryReconcileSession<'_> {
+    async fn principal_by_subject(
+        &mut self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Principal>> {
+        self.store.principal_by_subject(issuer, subject).await
+    }
+
+    async fn provision_principal(
+        &mut self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Principal> {
+        self.store.provision_principal(id, issuer, subject).await
+    }
+
+    async fn token(&mut self, id: &str) -> Result<Option<Token>> {
+        self.store.token(id).await
+    }
+
+    async fn create_managed_token(&mut self, token: Token) -> Result<()> {
+        let mut d = self.store.0.write().await;
+        if !token.is_managed()
+            || !d
+                .principals
+                .get(&token.principal_id)
+                .is_some_and(|p| p.issuer == WORKLOAD_PRINCIPAL_ISSUER && p.disabled_at.is_none())
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        d.insert_token(token)
+    }
+
+    async fn pending_managed_tokens(&mut self) -> Result<Vec<Token>> {
+        Ok(self
+            .store
+            .0
+            .read()
+            .await
+            .tokens
+            .values()
+            .filter(|t| {
+                t.managed_name.is_some()
+                    && (t.revoked_at.is_none() || t.managed_cleaned_at.is_none())
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn revoke_managed_token(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()> {
+        if let Some(token) = self
+            .store
+            .0
+            .write()
+            .await
+            .tokens
+            .get_mut(id)
+            .filter(|t| t.managed_name.as_deref() == Some(managed_name))
+        {
+            token.revoked_at.get_or_insert(now);
+            if cleaned {
+                token.managed_cleaned_at.get_or_insert(now);
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_managed_token_cleaned(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()> {
+        if let Some(token) =
+            self.store.0.write().await.tokens.get_mut(id).filter(|t| {
+                t.managed_name.as_deref() == Some(managed_name) && t.revoked_at.is_some()
+            })
+        {
+            token.managed_cleaned_at.get_or_insert(now);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Data {
     principals: HashMap<String, Principal>,
@@ -248,75 +346,11 @@ impl NexusStore for MemoryStore {
         Ok(())
     }
 
-    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>> {
-        Ok(Box::new(self.1.lock().await))
-    }
-
-    async fn create_managed_token(&self, token: Token) -> Result<()> {
-        let mut d = self.0.write().await;
-        if !token.is_managed()
-            || !d
-                .principals
-                .get(&token.principal_id)
-                .is_some_and(|p| p.issuer == WORKLOAD_PRINCIPAL_ISSUER && p.disabled_at.is_none())
-        {
-            return Err(StoreError::Unauthorized);
-        }
-        d.insert_token(token)
-    }
-
-    async fn pending_managed_tokens(&self) -> Result<Vec<Token>> {
-        Ok(self
-            .0
-            .read()
-            .await
-            .tokens
-            .values()
-            .filter(|t| {
-                t.managed_name.is_some()
-                    && (t.revoked_at.is_none() || t.managed_cleaned_at.is_none())
-            })
-            .cloned()
-            .collect())
-    }
-
-    async fn revoke_managed_token(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-        cleaned: bool,
-    ) -> Result<()> {
-        if let Some(token) = self
-            .0
-            .write()
-            .await
-            .tokens
-            .get_mut(id)
-            .filter(|t| t.managed_name.as_deref() == Some(managed_name))
-        {
-            token.revoked_at.get_or_insert(now);
-            if cleaned {
-                token.managed_cleaned_at.get_or_insert(now);
-            }
-        }
-        Ok(())
-    }
-
-    async fn mark_managed_token_cleaned(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-    ) -> Result<()> {
-        if let Some(token) =
-            self.0.write().await.tokens.get_mut(id).filter(|t| {
-                t.managed_name.as_deref() == Some(managed_name) && t.revoked_at.is_some()
-            })
-        {
-            token.managed_cleaned_at.get_or_insert(now);
-        }
-        Ok(())
+    async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>> {
+        Ok(Box::new(MemoryReconcileSession {
+            store: self,
+            _lock: self.1.lock().await,
+        }))
     }
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(

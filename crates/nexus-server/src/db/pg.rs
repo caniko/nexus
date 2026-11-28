@@ -6,6 +6,83 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, Transaction, postgres::Pg
 
 pub struct PgStore(pub PgPool);
 
+struct PgReconcileSession(PgConnection);
+
+#[async_trait]
+impl TokenReconcileSession for PgReconcileSession {
+    async fn principal_by_subject(
+        &mut self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<Principal>> {
+        principal_by_subject(&mut self.0, issuer, subject).await
+    }
+
+    async fn provision_principal(
+        &mut self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Principal> {
+        provision_principal(&mut self.0, id, issuer, subject).await
+    }
+
+    async fn token(&mut self, id: &str) -> Result<Option<Token>> {
+        token(&mut self.0, id).await
+    }
+
+    async fn create_managed_token(&mut self, token: Token) -> Result<()> {
+        if !token.is_managed() {
+            return Err(StoreError::Unauthorized);
+        }
+        let mut tx = self.0.begin().await?;
+        let active: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM principals WHERE id=$1 AND issuer=$2 AND disabled_at IS NULL FOR SHARE",
+        )
+        .bind(&token.principal_id)
+        .bind(WORKLOAD_PRINCIPAL_ISSUER)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active.is_none() {
+            return Err(StoreError::Unauthorized);
+        }
+        insert_token(&mut tx, token).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn pending_managed_tokens(&mut self) -> Result<Vec<Token>> {
+        Ok(sqlx::query_as(&format!(
+            "SELECT {TOKEN_COLS} FROM api_tokens WHERE managed_name IS NOT NULL AND (revoked_at IS NULL OR managed_cleaned_at IS NULL)",
+        ))
+        .fetch_all(&mut self.0)
+        .await?)
+    }
+
+    async fn revoke_managed_token(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3), managed_cleaned_at=CASE WHEN $4 THEN COALESCE(managed_cleaned_at,$3) ELSE managed_cleaned_at END WHERE id=$1 AND managed_name=$2")
+            .bind(id).bind(managed_name).bind(now).bind(cleaned).execute(&mut self.0).await?;
+        Ok(())
+    }
+
+    async fn mark_managed_token_cleaned(
+        &mut self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET managed_cleaned_at=COALESCE(managed_cleaned_at,$3) WHERE id=$1 AND managed_name=$2 AND revoked_at IS NOT NULL")
+            .bind(id).bind(managed_name).bind(now).execute(&mut self.0).await?;
+        Ok(())
+    }
+}
+
 impl PgStore {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
         Ok(Self(
@@ -46,6 +123,47 @@ const REVIEW_COLS: &str =
     "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
 const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
 const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at";
+
+async fn principal_by_subject(
+    db: impl sqlx::PgExecutor<'_>,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<Principal>> {
+    Ok(sqlx::query_as(
+        "SELECT id, issuer, subject, disabled_at FROM principals WHERE issuer=$1 AND subject=$2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_optional(db)
+    .await?)
+}
+
+async fn provision_principal(
+    db: impl sqlx::PgExecutor<'_>,
+    id: &str,
+    issuer: &str,
+    subject: &str,
+) -> Result<Principal> {
+    Ok(sqlx::query_as(
+        "INSERT INTO principals (id,issuer,subject) VALUES ($1,$2,$3)
+        ON CONFLICT (issuer,subject) DO UPDATE SET subject=EXCLUDED.subject
+        RETURNING id,issuer,subject,disabled_at",
+    )
+    .bind(id)
+    .bind(issuer)
+    .bind(subject)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn token(db: impl sqlx::PgExecutor<'_>, id: &str) -> Result<Option<Token>> {
+    Ok(
+        sqlx::query_as(&format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE id=$1"))
+            .bind(id)
+            .fetch_optional(db)
+            .await?,
+    )
+}
 
 async fn insert_token(tx: &mut PgConnection, v: Token) -> Result<()> {
     sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at)
@@ -181,10 +299,12 @@ async fn feedback_docs(
 #[async_trait]
 impl NexusStore for PgStore {
     async fn ready(&self) -> Result<()> {
-        let migrated: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.audit_bundles') IS NOT NULL")
-                .fetch_one(&self.0)
-                .await?;
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT to_regclass('public.audit_bundles') IS NOT NULL
+                AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL",
+        )
+        .fetch_one(&self.0)
+        .await?;
         if !migrated {
             return Err(StoreError::Backend(anyhow::anyhow!(
                 "database not migrated"
@@ -194,13 +314,7 @@ impl NexusStore for PgStore {
     }
 
     async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>> {
-        Ok(sqlx::query_as(
-            "SELECT id, issuer, subject, disabled_at FROM principals WHERE issuer=$1 AND subject=$2",
-        )
-        .bind(issuer)
-        .bind(subject)
-        .fetch_optional(&self.0)
-        .await?)
+        principal_by_subject(&self.0, issuer, subject).await
     }
 
     async fn principal(&self, id: &str) -> Result<Option<Principal>> {
@@ -218,16 +332,7 @@ impl NexusStore for PgStore {
         issuer: &str,
         subject: &str,
     ) -> Result<Principal> {
-        Ok(sqlx::query_as(
-            "INSERT INTO principals (id,issuer,subject) VALUES ($1,$2,$3)
-            ON CONFLICT (issuer,subject) DO UPDATE SET subject=EXCLUDED.subject
-            RETURNING id,issuer,subject,disabled_at",
-        )
-        .bind(id)
-        .bind(issuer)
-        .bind(subject)
-        .fetch_one(&self.0)
-        .await?)
+        provision_principal(&self.0, id, issuer, subject).await
     }
 
     async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
@@ -309,12 +414,7 @@ impl NexusStore for PgStore {
     }
 
     async fn token(&self, id: &str) -> Result<Option<Token>> {
-        Ok(
-            sqlx::query_as(&format!("SELECT {TOKEN_COLS} FROM api_tokens WHERE id=$1"))
-                .bind(id)
-                .fetch_optional(&self.0)
-                .await?,
-        )
+        token(&self.0, id).await
     }
 
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>> {
@@ -343,65 +443,14 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
-    async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>> {
+    async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>> {
         // Never return a session holding an advisory lock to the pool, even on cancellation.
         let mut connection = PgConnection::connect_with(&self.0.connect_options()).await?;
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(0x6e78_7774_7265_636f_i64)
             .execute(&mut connection)
             .await?;
-        Ok(Box::new(connection))
-    }
-
-    async fn create_managed_token(&self, token: Token) -> Result<()> {
-        if !token.is_managed() {
-            return Err(StoreError::Unauthorized);
-        }
-        let mut tx = self.0.begin().await?;
-        let active: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM principals WHERE id=$1 AND issuer=$2 AND disabled_at IS NULL FOR SHARE",
-        )
-        .bind(&token.principal_id)
-        .bind(WORKLOAD_PRINCIPAL_ISSUER)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if active.is_none() {
-            return Err(StoreError::Unauthorized);
-        }
-        insert_token(&mut tx, token).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn pending_managed_tokens(&self) -> Result<Vec<Token>> {
-        Ok(sqlx::query_as(&format!(
-            "SELECT {TOKEN_COLS} FROM api_tokens WHERE managed_name IS NOT NULL AND (revoked_at IS NULL OR managed_cleaned_at IS NULL)",
-        ))
-        .fetch_all(&self.0)
-        .await?)
-    }
-
-    async fn revoke_managed_token(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-        cleaned: bool,
-    ) -> Result<()> {
-        sqlx::query("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3), managed_cleaned_at=CASE WHEN $4 THEN COALESCE(managed_cleaned_at,$3) ELSE managed_cleaned_at END WHERE id=$1 AND managed_name=$2")
-            .bind(id).bind(managed_name).bind(now).bind(cleaned).execute(&self.0).await?;
-        Ok(())
-    }
-
-    async fn mark_managed_token_cleaned(
-        &self,
-        id: &str,
-        managed_name: &str,
-        now: i64,
-    ) -> Result<()> {
-        sqlx::query("UPDATE api_tokens SET managed_cleaned_at=COALESCE(managed_cleaned_at,$3) WHERE id=$1 AND managed_name=$2 AND revoked_at IS NOT NULL")
-            .bind(id).bind(managed_name).bind(now).execute(&self.0).await?;
-        Ok(())
+        Ok(Box::new(PgReconcileSession(connection)))
     }
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(

@@ -63,7 +63,20 @@
         toolchain = rustToolchain;
       };
       checks = {
-        default = craneLib.cargoTest (shared // {cargoExtraArgs = "--workspace";});
+        default = craneLib.cargoTest (shared
+          // {
+            cargoExtraArgs = "--workspace";
+            # Linux Nix sandboxes can map / to nobody, which reconciliation must reject.
+            # The separate native workspace test job runs the workload filesystem tests.
+            preCheck = ''
+              nexusTestFilters=()
+              if [ "$(uname -s)" = Linux ] && [ "$(stat -c %u /)" = 65534 ]; then
+                echo "Sandbox root is unmapped; workload filesystem tests run in the native workspace gate"
+                nexusTestFilters=(--skip workload)
+              fi
+            '';
+            cargoTestExtraArgs = ''-- "''${nexusTestFilters[@]}"'';
+          });
         clippy = craneLib.cargoClippy (shared // {cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";});
         fmt = craneLib.cargoFmt {inherit src;};
       };

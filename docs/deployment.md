@@ -108,16 +108,20 @@ credential from `services.nexus.workloadTokens.<name>.path`. The default file
 mode is `0440`. The file contains a raw bearer token, not the CLI's saved
 device-login JSON.
 
-NixOS reconciles the declarations at activation and checks for rotation
+Set `services.nexus.manageWorkloadTokens` on only one host per database.
+It defaults to true when that host declares workload tokens; secondary hosts
+sharing the database should leave it false with no declarations. Keep it
+explicitly true when removing the last declaration so failed retirement
+attempts are retried. The authoritative host reconciles at activation and
 every six hours, with up to 15 minutes of jitter. By default, one-day
 credentials rotate when 12 hours or less remain. Longer-lived credentials
 rotate at one third of their lifetime rounded down to whole days
 (at least one day and at most seven). Removing a declaration revokes its
-credential. Custom output parents
-must already exist and be writable by Nexus. If you move or retire a token
-outside `/var/lib/nexus/tokens`, keep its former parent in
-`systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths` for
-that activation so the service can remove the old file.
+credential. Custom output parents must already exist, be owned by Nexus,
+and not be group- or world-writable. If you move or retire a token outside
+`/var/lib/nexus/tokens`, keep its former parent in `serviceConfig.ReadWritePaths`
+for both `nexus-workload-tokens` and `nexus-workload-tokens-rotate` until the
+old file is removed.
 
 Without NixOS, run `nexus-server db migrate` and then
 `nexus-server tokens reconcile --spec /etc/nexus/workload-tokens.toml` with

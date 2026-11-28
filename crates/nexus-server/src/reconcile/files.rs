@@ -12,7 +12,10 @@ use rustix::{
     io::Errno,
 };
 
-use crate::auth::{random, token_matches};
+use crate::{
+    auth::{any_token_claim, token_matches},
+    db::Token,
+};
 
 pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "output path must be absolute");
@@ -36,7 +39,7 @@ pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
 #[derive(Clone, Copy)]
 pub(super) struct Permissions {
     mode: Mode,
-    gid: Option<Gid>,
+    gid: Gid,
 }
 
 impl Permissions {
@@ -48,7 +51,7 @@ impl Permissions {
             "0640" => 0o640,
             _ => anyhow::bail!("invalid workload token file mode"),
         };
-        let gid = group.map(resolve_group).transpose()?;
+        let gid = group.map_or_else(|| Ok(rustix::process::getegid()), resolve_group)?;
         Ok(Self {
             mode: Mode::from_bits_truncate(mode),
             gid,
@@ -58,17 +61,117 @@ impl Permissions {
     pub(super) fn matches(self, file: &File) -> Result<bool> {
         let stat = checked_stat(file)?;
         Ok(Mode::from_raw_mode(stat.st_mode) == self.mode
-            && self.gid.is_none_or(|gid| stat.st_gid == gid.as_raw()))
+            && stat.st_gid == self.gid.as_raw()
+            && !has_extended_posix_acl(file)?)
+    }
+
+    pub(super) fn requires_rotation(self, file: &File) -> Result<bool> {
+        let stat = checked_stat(file)?;
+        Ok(has_extended_posix_acl(file)?
+            || stat.st_mode & 0o007 != 0
+            || (stat.st_mode & 0o070 != 0
+                && (!self.mode.contains(Mode::RGRP) || stat.st_gid != self.gid.as_raw())))
     }
 
     pub(super) fn apply(self, file: &File) -> Result<()> {
         let stat = checked_stat(file)?;
-        if let Some(gid) = self.gid.filter(|gid| stat.st_gid != gid.as_raw()) {
-            fs::fchown(file, None, Some(gid))?;
+        strip_extended_posix_acl(file)?;
+        if stat.st_gid != self.gid.as_raw() {
+            if stat.st_mode & 0o077 != 0 {
+                fs::fchmod(file, self.mode & Mode::RWXU)?;
+            }
+            fs::fchown(file, None, Some(self.gid))?;
         }
         fs::fchmod(file, self.mode)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+const ACCESS_ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+#[cfg(target_os = "linux")]
+fn has_extended_posix_acl(file: &File) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: the size query takes a null buffer; the read takes a live writable slice.
+        let size = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                ACCESS_ACL.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        let read = if size < 0 {
+            size
+        } else {
+            let mut acl = vec![0; size as usize];
+            let read = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    ACCESS_ACL.as_ptr(),
+                    acl.as_mut_ptr().cast(),
+                    acl.len(),
+                )
+            };
+            if read >= 0 {
+                if read > size {
+                    continue;
+                }
+                return Ok(extended_acl_bytes(&acl[..read as usize]));
+            }
+            read
+        };
+        debug_assert_eq!(read, -1);
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ERANGE) => continue,
+            Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(false),
+            _ => return Err(error).context("inspect credential access ACL"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extended_acl_bytes(acl: &[u8]) -> bool {
+    let Some(entries) = acl.strip_prefix(&2u32.to_le_bytes()) else {
+        return true;
+    };
+    let (entries, remainder) = entries.as_chunks::<8>();
+    !remainder.is_empty()
+        || entries
+            .iter()
+            .any(|e| !matches!(u16::from_le_bytes([e[0], e[1]]), 0x01 | 0x04 | 0x20))
+}
+
+#[cfg(target_os = "linux")]
+fn strip_extended_posix_acl(file: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    if has_extended_posix_acl(file)? {
+        // SAFETY: the borrowed file descriptor and static C string remain valid.
+        if unsafe { libc::fremovexattr(file.as_raw_fd(), ACCESS_ACL.as_ptr()) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENODATA) {
+                return Err(error).context("remove credential access ACL");
+            }
+        }
+        ensure!(
+            !has_extended_posix_acl(file)?,
+            "credential still has an extended access ACL"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_extended_posix_acl(_: &File) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn strip_extended_posix_acl(_: &File) -> Result<()> {
+    Ok(())
 }
 
 fn resolve_group(name: &str) -> Result<Gid> {
@@ -123,11 +226,26 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
     let parent = path.parent().context("output path must have a parent")?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = fs::open("/", flags, Mode::empty())?;
+    let euid = rustix::process::geteuid().as_raw();
+    let mut components = parent.components().filter_map(|component| match component {
+        Component::Normal(name) => Some(name),
+        _ => None,
+    });
     // Resolve each component relative to a pinned descriptor, never through a symlink.
-    for component in parent.components() {
-        let Component::Normal(component) = component else {
-            continue;
+    loop {
+        let stat = fs::fstat(&dir)?;
+        let Some(component) = components.next() else {
+            ensure!(
+                stat.st_uid == euid && stat.st_mode & 0o022 == 0,
+                "credential output directory must be owned by Nexus and not group- or world-writable"
+            );
+            break;
         };
+        ensure!(
+            (stat.st_uid == 0 || stat.st_uid == euid)
+                && (stat.st_mode & 0o022 == 0 || stat.st_mode & 0o1000 != 0),
+            "credential output ancestor directory is writable by untrusted users"
+        );
         dir = match fs::openat(&dir, component, flags, Mode::empty()) {
             Ok(next) => next,
             Err(Errno::NOENT) if !create => return Ok(None),
@@ -154,6 +272,10 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
         };
     }
     Ok(Some(Parent { dir, name }))
+}
+
+pub(super) fn staging_name(token_id: &str) -> String {
+    format!(".nexus-token-{token_id}.tmp")
 }
 
 fn safe_file(stat: &fs::Stat) -> bool {
@@ -184,8 +306,8 @@ pub(super) fn read(file: &File) -> Result<Option<String>> {
 }
 
 impl Parent<'_> {
-    fn target_stat(&self) -> Result<Option<fs::Stat>> {
-        match fs::statat(&self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW) {
+    fn target_stat(&self, name: &OsStr) -> Result<Option<fs::Stat>> {
+        match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),
             Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error).context("inspect credential output"),
@@ -198,13 +320,17 @@ impl Parent<'_> {
     }
 
     pub(super) fn open_target(&self) -> Result<Target> {
-        match self.target_stat()? {
+        self.open_named(self.name)
+    }
+
+    fn open_named(&self, name: &OsStr) -> Result<Target> {
+        match self.target_stat(name)? {
             None => return Ok(Target::Missing),
             Some(stat) if !safe_file(&stat) => return Ok(Target::Unsafe),
             Some(_) => {}
         };
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = match fs::openat(&self.dir, self.name, flags, Mode::empty()) {
+        let file = match fs::openat(&self.dir, name, flags, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(Errno::NOENT) => return Ok(Target::Missing),
             Err(Errno::LOOP) => return Ok(Target::Unsafe),
@@ -219,10 +345,14 @@ impl Parent<'_> {
         })
     }
 
-    fn ensure_target(&self, expected: Option<&File>) -> Result<()> {
+    fn ensure_target(&self, name: &OsStr, expected: Option<&File>) -> Result<()> {
         let inode = |stat: fs::Stat| (stat.st_dev, stat.st_ino);
         let expected = expected.map(checked_stat).transpose()?.map(inode);
-        let current = self.target_stat()?.map(check_stat).transpose()?.map(inode);
+        let current = self
+            .target_stat(name)?
+            .map(check_stat)
+            .transpose()?
+            .map(inode);
         ensure!(
             expected == current,
             "credential output changed before replacement or removal"
@@ -232,14 +362,12 @@ impl Parent<'_> {
 
     pub(super) fn install(
         &self,
+        token_id: &str,
         value: &str,
         permissions: Permissions,
         expected: Option<&File>,
     ) -> std::result::Result<(), InstallError> {
-        let name = format!(
-            ".nexus-token-{}.tmp",
-            random().map_err(InstallError::PreRename)?
-        );
+        let name = staging_name(token_id);
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = File::from(
@@ -252,9 +380,7 @@ impl Parent<'_> {
             permissions.apply(&file)?;
             file.sync_all()?;
             drop(file);
-            self.ensure_target(expected)?;
-            fs::renameat(&self.dir, name.as_str(), &self.dir, self.name)?;
-            Ok(())
+            self.publish(&name, expected)
         })();
         if let Err(error) = result {
             let error = match fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty()) {
@@ -280,13 +406,84 @@ impl Parent<'_> {
         .map_err(InstallError::PostRename)
     }
 
-    pub(super) fn unlink_target(&self, expected: &File) -> Result<()> {
-        self.ensure_target(Some(expected))?;
-        match fs::unlinkat(&self.dir, self.name, AtFlags::empty()) {
-            Ok(()) => self.sync()?,
-            Err(Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
+    fn publish(&self, staging: &str, expected: Option<&File>) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if expected.is_none() {
+            fs::renameat_with(
+                &self.dir,
+                staging,
+                &self.dir,
+                self.name,
+                fs::RenameFlags::NOREPLACE,
+            )?;
+            return Ok(());
         }
+        self.ensure_target(self.name, expected)?;
+        fs::renameat(&self.dir, staging, &self.dir, self.name)?;
         Ok(())
     }
+
+    pub(super) fn clean_retired(&self, row: &Token) -> Result<()> {
+        let staging = staging_name(&row.id);
+        let staging = (row.id.len() == 32 && row.id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| OsStr::new(&staging));
+        for name in std::iter::once(self.name).chain(staging) {
+            match self.open_named(name)? {
+                Target::Missing => {}
+                Target::Unsafe => {
+                    anyhow::bail!("preserving unsafe retired workload credential output")
+                }
+                Target::File(file) => {
+                    if read(&file)?.is_some_and(|raw| {
+                        any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
+                            |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),
+                        )
+                    }) {
+                        self.ensure_target(name, Some(&file))?;
+                        fs::unlinkat(&self.dir, name, AtFlags::empty())
+                            .context("remove retired workload credential")?;
+                    }
+                }
+            }
+        }
+        self.sync()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn empty_slot_install_does_not_replace_an_appearing_target() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let target = root.join("target");
+    let parent = Parent {
+        dir: File::open(root).unwrap().into(),
+        name: OsStr::new("target"),
+    };
+    assert!(matches!(parent.open_target().unwrap(), Target::Missing));
+    let staging = ".staging";
+    std::fs::write(root.join(staging), "replacement").unwrap();
+    std::fs::write(&target, "appeared").unwrap();
+    let error = parent.publish(staging, None).unwrap_err();
+    assert_eq!(error.downcast_ref::<Errno>(), Some(&Errno::EXIST));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "appeared");
+    std::fs::remove_file(&target).unwrap();
+    parent.publish(staging, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "replacement");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn extended_acl_parser_treats_malformed_and_unknown_entries_as_extended() {
+    assert!(extended_acl_bytes(&[]));
+    assert!(extended_acl_bytes(&[3, 0, 0, 0]));
+    let mut acl = vec![2, 0, 0, 0];
+    for tag in [0x01, 0x04, 0x20] {
+        acl.extend([tag, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    assert!(!extended_acl_bytes(&acl));
+    acl.push(0x02);
+    assert!(extended_acl_bytes(&acl));
+    acl.extend([0; 7]);
+    assert!(extended_acl_bytes(&acl));
 }
