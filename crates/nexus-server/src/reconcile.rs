@@ -207,13 +207,24 @@ pub async fn reconcile(
             }
         }
     }
-    let mut owners = HashMap::<&Path, Vec<&str>>::new();
-    for (name, rows) in &active {
-        for path in rows
-            .iter()
-            .filter_map(|row| row.managed_output_path.as_deref())
+    let active_by_id: HashMap<&str, &Token> = active
+        .values()
+        .flatten()
+        .map(|row| (row.id.as_str(), row))
+        .collect();
+    let mut blocking_owner = HashMap::new();
+    for decl in &declarations {
+        if let Ok(Some(parent)) = files::parent(&decl.path, false)
+            && let Ok(Target::File(file)) = parent.open_target()
+            && let Ok(Some(raw)) = files::read(&file)
+            && let Some((_, id, digest)) = any_token_claim(raw.trim_end_matches(['\r', '\n']))
+            && let Some(row) = active_by_id.get(id)
+            && row.managed_output_path.as_deref() == decl.path.to_str()
+            && token_matches(&row.digest, &digest)
+            && let Some(owner) = row.managed_name.as_deref()
+            && owner != decl.name
         {
-            owners.entry(Path::new(path)).or_default().push(name);
+            blocking_owner.insert(decl.name.as_str(), owner);
         }
     }
     let mut pending: Vec<_> = declarations.iter().collect();
@@ -223,11 +234,10 @@ pub async fn reconcile(
     while !pending.is_empty() {
         let before = pending.len();
         pending.retain(|decl| {
-            if owners.get(decl.path.as_path()).is_some_and(|owners| {
-                owners
-                    .iter()
-                    .any(|owner| *owner != decl.name && !ready.contains(owner))
-            }) {
+            if blocking_owner
+                .get(decl.name.as_str())
+                .is_some_and(|owner| !ready.contains(owner))
+            {
                 return true;
             }
             ordered.push(*decl);
@@ -327,16 +337,11 @@ async fn cutover(
                         .expires_at
                         .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
             }) {
-                let repair = !decl.permissions.matches(&file)?;
-                if repair {
+                if !decl.permissions.matches(&file)? {
                     decl.permissions.apply(&file)?;
                 }
-                if repair || older.len() > 1 {
-                    file.sync_all()?;
-                }
-                if older.len() > 1 {
-                    parent.sync()?;
-                }
+                file.sync_all()?;
+                parent.sync()?;
                 summary.kept += 1;
                 return Ok(id.to_owned());
             }

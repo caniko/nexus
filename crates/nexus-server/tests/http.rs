@@ -2883,6 +2883,48 @@ async fn workload_path_handoff_and_swap() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn workload_uninstalled_row_does_not_block_path_handoff() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (p, q, r) = (root.join("p"), root.join("q"), root.join("r"));
+    let mut alpha = workload_declaration(p.clone());
+    alpha.name = "alpha".into();
+    let mut bravo = workload_declaration(q.clone());
+    bravo.name = "bravo".into();
+    let config = workload_config();
+    let store = MemoryStore::default();
+    let mut spec = ReconcileSpec {
+        tokens: vec![alpha, bravo],
+    };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let mut uninstalled = store
+        .pending_managed_tokens()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.managed_name.as_deref() == Some("alpha"))
+        .unwrap();
+    let stale_id = "0".repeat(32);
+    uninstalled.id = stale_id.clone();
+    uninstalled.digest = sha256(b"uninstalled credential");
+    uninstalled.managed_output_path = Some(r.to_str().unwrap().into());
+    store.create_managed_token(uninstalled).await.unwrap();
+    assert!(!r.exists());
+
+    spec.tokens[0].output_path = q.clone();
+    spec.tokens[1].output_path = r.clone();
+    let pass = reconcile(&store, &config, &spec).await.unwrap();
+    assert_eq!((pass.minted, pass.kept, pass.revoked), (2, 0, 3));
+    assert!(!p.exists() && q.is_file() && r.is_file());
+    let stale = store.token(&stale_id).await.unwrap().unwrap();
+    assert!(stale.revoked_at.is_some() && stale.managed_cleaned_at.is_some());
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn workload_refuses_to_overwrite_unmanaged_file() {
     use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
     use std::fs;
@@ -2917,6 +2959,18 @@ async fn workload_refuses_to_overwrite_unmanaged_file() {
 #[tokio::test]
 #[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
 async fn workload_post_rename_failure() {
+    assert_workload_post_rename_failure(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn workload_initial_mint_post_rename_failure() {
+    assert_workload_post_rename_failure(false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_workload_post_rename_failure(rotation: bool) {
     use nexus_server::reconcile::{ReconcileSpec, reconcile};
     use std::{fs, process::Command};
 
@@ -2929,8 +2983,11 @@ async fn workload_post_rename_failure() {
     let mut decl = workload_declaration(path.clone());
     decl.tracks = vec!["audits".into()];
     let mut spec = ReconcileSpec { tokens: vec![decl] };
-    reconcile(&store, &config, &spec).await.unwrap();
-    let old = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let mut old = None;
+    if rotation {
+        reconcile(&store, &config, &spec).await.unwrap();
+        old = Some(store.pending_managed_tokens().await.unwrap().pop().unwrap());
+    }
     let spec_path = root.path().join("spec.json");
     fs::write(
         &spec_path,
@@ -2978,8 +3035,15 @@ async fn workload_post_rename_failure() {
         .split_once('_')
         .unwrap()
         .0;
-    assert_ne!(id, old.id);
-    for id in [id, old.id.as_str()] {
+    let active_count = 1 + usize::from(rotation);
+    assert_eq!(
+        store.pending_managed_tokens().await.unwrap().len(),
+        active_count
+    );
+    if let Some(old) = &old {
+        assert_ne!(id, old.id);
+    }
+    for id in std::iter::once(id).chain(old.iter().map(|row| row.id.as_str())) {
         assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
     }
     let output = fail_directory_sync();
@@ -2994,23 +3058,31 @@ async fn workload_post_rename_failure() {
                 && line.contains("INJECTED")),
         "{stderr}"
     );
-    assert_eq!(store.pending_managed_tokens().await.unwrap().len(), 2);
-    for id in [id, old.id.as_str()] {
+    assert_eq!(
+        store.pending_managed_tokens().await.unwrap().len(),
+        active_count
+    );
+    for id in std::iter::once(id).chain(old.iter().map(|row| row.id.as_str())) {
         assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
     }
     spec.tokens[0].tracks = vec!["reviews".into()];
     let pass = reconcile(&store, &config, &spec).await.unwrap();
-    assert_eq!((pass.kept, pass.revoked), (1, 1));
-    assert!(fs::read_to_string(&path).unwrap() == installed);
-    assert!(
-        store
-            .token(&old.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .revoked_at
-            .is_some()
+    assert_eq!(
+        (pass.minted, pass.kept, pass.revoked),
+        (0, 1, usize::from(rotation))
     );
+    assert!(fs::read_to_string(&path).unwrap() == installed);
+    if let Some(old) = old {
+        assert!(
+            store
+                .token(&old.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked_at
+                .is_some()
+        );
+    }
 }
 
 async fn postgres_audit(store: &Arc<PgStore>) {
