@@ -65,7 +65,7 @@ mod linux {
     use nexus_core::NexusConfig;
     use nexus_server::{
         db::{MemoryStore, NexusStore, PgStore},
-        reconcile::{ManagedTokenSpec, ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile},
+        reconcile::{ManagedTokenSpec, ReconcileSpec, reconcile},
     };
     use rustix::fs::{FlockOperation, flock};
     use serde_json::json;
@@ -170,7 +170,7 @@ mod linux {
 
         let file = File::open(&path).unwrap();
         let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         rustix::fs::fchown(&file, Some(foreign), None).unwrap();
         assert_eq!(
             File::open(&path).unwrap_err().kind(),
