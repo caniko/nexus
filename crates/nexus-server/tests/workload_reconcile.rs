@@ -390,6 +390,92 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_revokes_owned_hardlinked_credentials_only_at_the_declared_path() {
+        for mode in [0o400, 0o644] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let path = root.join("p1");
+            let alias = root.join("alias");
+            let declarations = ReconcileSpec {
+                tokens: vec![
+                    named("alpha", path.clone()),
+                    named("unrelated", root.join("p2")),
+                ],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await;
+            let original = fs::read(&path).unwrap();
+            let inode = fs::metadata(&path).unwrap().ino();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            fs::hard_link(&path, &alias).unwrap();
+
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("output is a hardlinked regular file")
+            );
+            for row in old {
+                let current = store.token(&row.id).await.unwrap().unwrap();
+                assert_eq!(
+                    current.revoked_at.is_some(),
+                    row.managed_name.as_deref() == Some("alpha")
+                );
+                assert!(current.managed_cleaned_at.is_none());
+            }
+            for link in [&path, &alias] {
+                let stat = fs::metadata(link).unwrap();
+                assert_eq!(
+                    (stat.ino(), stat.nlink(), stat.mode() & 0o777),
+                    (inode, 2, mode)
+                );
+                assert!(fs::read(link).unwrap() == original);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_unparseable_owned_output_revokes_only_if_exposed() {
+        for mode in [0o400, 0o644] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let path = root.join("p1");
+            let declarations = ReconcileSpec {
+                tokens: vec![
+                    named("alpha", path.clone()),
+                    named("unrelated", root.join("p2")),
+                ],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await;
+            let bearer = fs::read_to_string(&path).unwrap();
+            let unparseable = format!("{} trailing\n", bearer.trim_end());
+            let inode = fs::metadata(&path).unwrap().ino();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&path, &unparseable).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            assert!(error.to_string().contains("unmanaged file"));
+            for row in old {
+                let current = store.token(&row.id).await.unwrap().unwrap();
+                assert_eq!(
+                    current.revoked_at.is_some(),
+                    mode == 0o644 && row.managed_name.as_deref() == Some("alpha")
+                );
+                assert!(current.managed_cleaned_at.is_none());
+            }
+            let stat = fs::metadata(&path).unwrap();
+            assert_eq!((stat.ino(), stat.mode() & 0o777), (inode, mode));
+            assert!(fs::read_to_string(&path).unwrap() == unparseable);
+        }
+    }
+
+    #[tokio::test]
     async fn workload_unreadable_output_revokes_only_if_exposed() {
         for mode in [0o004, 0o040, 0o000] {
             let root = tempfile::tempdir().unwrap();

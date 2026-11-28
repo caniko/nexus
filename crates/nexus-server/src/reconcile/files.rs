@@ -261,6 +261,7 @@ pub(super) enum Target {
     Missing,
     Unsafe,
     ForeignUnsafe,
+    Hardlinked,
     Unreadable(fs::Stat),
     File { file: File, foreign: bool },
 }
@@ -447,6 +448,10 @@ impl Parent<'_> {
         let unsafe_target = |stat: &fs::Stat| {
             if foreign(stat) {
                 Target::ForeignUnsafe
+            } else if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                && stat.st_nlink > 1
+            {
+                Target::Hardlinked
             } else {
                 Target::Unsafe
             }
@@ -564,7 +569,7 @@ impl Parent<'_> {
         for name in std::iter::once(self.name).chain(staging) {
             match self.open_named(name)? {
                 Target::Missing => {}
-                Target::Unsafe => {
+                Target::Unsafe | Target::Hardlinked => {
                     anyhow::bail!("preserving unsafe retired workload credential output")
                 }
                 Target::ForeignUnsafe => {

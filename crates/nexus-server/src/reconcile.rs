@@ -399,7 +399,7 @@ async fn audit_exposure(
             by_path.entry(path.clone()).or_default().push(row);
         }
     }
-    for (path, mut rows) in by_path {
+    for (path, rows) in by_path {
         let Ok(path) = files::normalize(Path::new(&path)) else {
             continue;
         };
@@ -414,37 +414,35 @@ async fn audit_exposure(
             continue;
         }
         match parent.open_target() {
-            Ok(Target::ForeignUnsafe) => {}
+            Ok(Target::ForeignUnsafe | Target::Hardlinked) => {}
             Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {}
             Ok(Target::File { file, foreign }) => {
                 let raw = files::read(&file).ok().flatten();
                 let matched = raw
                     .as_deref()
-                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
-                    .and_then(|(_, id, digest)| {
-                        rows.iter_mut()
-                            .find(|row| row.id == id && token_matches(&row.digest, &digest))
-                    });
-                if let Some(row) = matched {
+                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
+                for row in rows {
                     let name = row
                         .managed_name
                         .as_deref()
                         .context("missing managed token name")?;
-                    if decl_by_name[name]
-                        .permissions
-                        .requires_rotation(&file)
-                        .unwrap_or(true)
+                    if foreign
+                        || decl_by_name[name]
+                            .permissions
+                            .requires_rotation(&file)
+                            .unwrap_or(true)
                     {
                         revoke_active(session, row, summary).await?;
-                        if !foreign {
-                            cleanup.push((**row).clone());
+                        if !foreign
+                            && matched.as_ref().is_some_and(|(_, id, digest)| {
+                                row.id == *id && token_matches(&row.digest, digest)
+                            })
+                        {
+                            cleanup.push(row.clone());
                         }
                     }
-                    continue;
                 }
-                if !foreign {
-                    continue;
-                }
+                continue;
             }
             _ => continue,
         }
@@ -514,6 +512,12 @@ async fn cutover(
     let existing = match parent.open_target()? {
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
+        Target::Hardlinked => {
+            revoke_path(session, path, older, remaining, summary).await?;
+            anyhow::bail!(
+                "credential output is a hardlinked regular file; revoked active managed credentials for this path (credential output must be a singly linked regular file)"
+            );
+        }
         Target::ForeignUnsafe => {
             revoke_path(session, path, older, remaining, summary).await?;
             anyhow::bail!(
@@ -533,9 +537,11 @@ async fn cutover(
             if foreign {
                 revoke_path(session, path, older, remaining, summary).await?;
             }
-            let raw = files::read(&file)?;
+            let raw = files::read(&file);
             let verified = if let Some((found_prefix, id, digest)) = raw
-                .as_deref()
+                .as_ref()
+                .ok()
+                .and_then(|raw| raw.as_deref())
                 .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
                 && let Some(mut row) = session.token(id).await?
                 && row.managed_output_path.as_deref() == Some(path)
@@ -606,6 +612,13 @@ async fn cutover(
                     "refusing to overwrite foreign-owned unmanaged file at workload credential output path; revoked active managed credentials for this path"
                 );
             }
+            if !verified && decl.permissions.requires_rotation(&file).unwrap_or(true) {
+                revoke_path(session, path, older, remaining, summary).await?;
+                anyhow::bail!(
+                    "refusing to overwrite exposed unmanaged file at workload credential output path; revoked active managed credentials for this path"
+                );
+            }
+            raw?;
             ensure!(
                 verified,
                 "refusing to overwrite unmanaged file at workload credential output path"
