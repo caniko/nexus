@@ -32,10 +32,11 @@ flake: let
   settings = {
     tracks = [
       auditTrack
-      (auditTrack // {
-        id = "disabled";
-        enabled = false;
-      })
+      (auditTrack
+        // {
+          id = "disabled";
+          enabled = false;
+        })
     ];
   };
   eval = tokens: evalWith settings tokens {};
