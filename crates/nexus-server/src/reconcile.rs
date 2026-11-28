@@ -9,13 +9,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use nexus_core::{NexusConfig, now};
+use nexus_core::{NexusConfig, TrackConfig, now};
 use serde::Deserialize;
 
 use crate::{
     auth::{generate_token, random, token_claim, token_matches, token_scope_item},
     db::{NexusStore, Token},
+    web::{effective_tracks, track_supported},
 };
+use files::{InstallError, Target};
 
 pub use crate::db::WORKLOAD_PRINCIPAL_ISSUER;
 
@@ -72,7 +74,11 @@ struct Declaration {
 }
 
 impl Declaration {
-    fn validate(spec: &ManagedTokenSpec, config: &NexusConfig) -> Result<Self> {
+    fn validate(
+        spec: &ManagedTokenSpec,
+        config: &NexusConfig,
+        tracks: &[TrackConfig],
+    ) -> Result<Self> {
         let mut name = spec.name.bytes();
         let lower_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
         ensure!(
@@ -83,10 +89,9 @@ impl Declaration {
         );
         ensure!(
             !spec.tracks.is_empty()
-                && spec
-                    .tracks
+                && spec.tracks.iter().all(|id| tracks
                     .iter()
-                    .all(|id| config.tracks.iter().any(|t| t.id == *id && t.enabled)),
+                    .any(|t| t.id == *id && t.enabled && track_supported(t.kind))),
             "tracks must name one or more enabled Nexus tracks"
         );
         let tracks = canonical(&spec.tracks)?;
@@ -98,17 +103,21 @@ impl Declaration {
                 && scope == &config.auth.upload_scope,
             "scope must match the configured upload scope"
         );
-        let rotate_before = spec
-            .rotate_before_days
-            .unwrap_or((spec.ttl_days / 3).min(7));
         ensure!(
             (1..=365).contains(&spec.ttl_days),
             "ttl_days must be in 1..=365"
         );
-        ensure!(
-            rotate_before < spec.ttl_days,
-            "rotate_before_days must be less than ttl_days"
-        );
+        let rotate_before = match spec.rotate_before_days {
+            Some(days) => {
+                ensure!(
+                    days >= 1 && days < spec.ttl_days,
+                    "rotate_before_days must be at least 1 and less than ttl_days"
+                );
+                i64::from(days) * 86_400
+            }
+            None if spec.ttl_days == 1 => 12 * 3600,
+            None => i64::from((spec.ttl_days / 3).clamp(1, 7)) * 86_400,
+        };
         let path = files::normalize(&spec.output_path)?;
         if let Some(parent) = files::parent(&path, false)? {
             parent.check_target()?;
@@ -118,7 +127,7 @@ impl Declaration {
             tracks,
             subjects,
             ttl: i64::from(spec.ttl_days) * 86_400,
-            rotate_before: i64::from(rotate_before) * 86_400,
+            rotate_before,
             path,
             permissions: files::Permissions::validate(spec.mode.as_deref(), spec.group.as_deref())?,
         })
@@ -149,12 +158,13 @@ pub async fn reconcile(
     spec: &ReconcileSpec,
 ) -> Result<ReconcileSummary> {
     config.validate()?;
+    let tracks = effective_tracks(config);
     let mut declarations = Vec::with_capacity(spec.tokens.len());
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
     for spec in &spec.tokens {
-        let decl =
-            Declaration::validate(spec, config).context("invalid workload token declaration")?;
+        let decl = Declaration::validate(spec, config, &tracks)
+            .context("invalid workload token declaration")?;
         ensure!(
             names.insert(decl.name.clone()),
             "duplicate workload token name"
@@ -174,39 +184,88 @@ pub async fn reconcile(
     );
 
     let _guard = store.lock_token_reconciliation().await?;
+    let mut principal_ids = Vec::with_capacity(declarations.len());
     for decl in &declarations {
         let subject = format!("workload:{}", decl.name);
+        let principal = store
+            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
+            .await?;
         ensure!(
-            !store
-                .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, &subject)
-                .await?
-                .is_some_and(|p| p.disabled_at.is_some()),
+            !principal.as_ref().is_some_and(|p| p.disabled_at.is_some()),
             "workload principal {subject} is disabled"
         );
+        principal_ids.push(principal.map(|p| p.id));
     }
     let mut active = HashMap::<String, Vec<Token>>::new();
-    for row in store.active_managed_tokens().await? {
-        if let Some(name) = &row.managed_name {
-            active.entry(name.clone()).or_default().push(row);
-        }
-    }
+    let mut cleanup = Vec::new();
+    let mut errors = Vec::new();
     let mut summary = ReconcileSummary::default();
-    for decl in declarations {
+    for row in store.pending_managed_tokens().await? {
+        if let Some(name) = &row.managed_name {
+            if row.revoked_at.is_some() {
+                cleanup.push(row);
+            } else if names.contains(name) {
+                active.entry(name.clone()).or_default().push(row);
+            } else {
+                match store
+                    .revoke_managed_token(&row.id, name, now(), false)
+                    .await
+                {
+                    Ok(()) => {
+                        summary.revoked += 1;
+                        cleanup.push(row);
+                    }
+                    Err(error) => {
+                        errors.push(format!("revoke removed workload token {name}: {error:#}"))
+                    }
+                }
+            }
+        }
+    }
+    for (decl, principal_id) in declarations.into_iter().zip(principal_ids) {
         let older = active.remove(&decl.name).unwrap_or_default();
-        let keep = cutover(store, config, &decl, &older, &mut summary)
-            .await
-            .with_context(|| format!("reconcile workload token {}", decl.name))?;
-        for row in older.iter().filter(|row| row.id != keep) {
-            revoke(store, &decl.name, row, &paths).await?;
-            summary.revoked += 1;
+        let keep = match cutover(
+            store,
+            config,
+            &decl,
+            principal_id.as_deref(),
+            &older,
+            &names,
+            &mut summary,
+        )
+        .await
+        {
+            Ok(keep) => keep,
+            Err(error) => {
+                errors.push(format!("reconcile workload token {}: {error:#}", decl.name));
+                continue;
+            }
+        };
+        for row in older.into_iter().filter(|row| row.id != keep) {
+            match store
+                .revoke_managed_token(&row.id, &decl.name, now(), false)
+                .await
+            {
+                Ok(()) => {
+                    summary.revoked += 1;
+                    cleanup.push(row);
+                }
+                Err(error) => errors.push(format!(
+                    "revoke older workload token {}: {error:#}",
+                    decl.name
+                )),
+            }
         }
     }
-    for (name, rows) in active {
-        for row in &rows {
-            revoke(store, &name, row, &paths).await?;
-            summary.revoked += 1;
+    for row in cleanup {
+        if let Err(error) = clean_retired(store, &config.site.token_prefix, &row).await {
+            errors.push(format!(
+                "clean retired workload token {}: {error:#}",
+                row.managed_name.as_deref().unwrap_or_default()
+            ));
         }
     }
+    ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(summary)
 }
 
@@ -214,9 +273,61 @@ async fn cutover(
     store: &dyn NexusStore,
     config: &NexusConfig,
     decl: &Declaration,
+    principal_id: Option<&str>,
     older: &[Token],
+    declared_names: &HashSet<String>,
     summary: &mut ReconcileSummary,
 ) -> Result<String> {
+    let path = decl.path.to_str().context("output path is not UTF-8")?;
+    let scope = &config.auth.upload_scope;
+    let prefix = &config.site.token_prefix;
+    let at = now();
+    let parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
+    let existing = match parent.open_target()? {
+        Target::Missing => None,
+        Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
+        Target::File(file) => {
+            let raw = files::read(&file)?;
+            let (id, digest) = raw
+                .as_deref()
+                .and_then(|raw| token_claim(prefix, raw.trim_end_matches(['\r', '\n'])))
+                .context(
+                    "refusing to overwrite unmanaged file at workload credential output path",
+                )?;
+            if older.iter().any(|row| {
+                row.id == id
+                    && principal_id == Some(row.principal_id.as_str())
+                    && token_matches(&row.digest, &digest)
+                    && row.revoked_at.is_none()
+                    && row.managed_output_path.as_deref() == Some(path)
+                    && row.scopes.as_slice() == std::slice::from_ref(scope)
+                    && row.track_scope == decl.tracks
+                    && row.subject_allowlist == decl.subjects
+                    && row
+                        .expires_at
+                        .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
+            }) {
+                if !decl.permissions.matches(&file)? {
+                    decl.permissions.apply(&file)?;
+                    file.sync_all()?;
+                }
+                summary.kept += 1;
+                return Ok(id.to_owned());
+            }
+            ensure!(
+                store.token(id).await?.is_some_and(|row| {
+                    row.managed_name
+                        .as_deref()
+                        .is_some_and(|name| name == decl.name || !declared_names.contains(name))
+                        && row.managed_output_path.as_deref() == Some(path)
+                        && token_matches(&row.digest, &digest)
+                }),
+                "refusing to overwrite unmanaged file at workload credential output path"
+            );
+            Some(file)
+        }
+    };
+
     let subject = format!("workload:{}", decl.name);
     let principal = store
         .provision_principal(&random()?, WORKLOAD_PRINCIPAL_ISSUER, &subject)
@@ -225,37 +336,6 @@ async fn cutover(
         principal.disabled_at.is_none(),
         "workload principal {subject} is disabled"
     );
-
-    let path = decl.path.to_str().context("output path is not UTF-8")?;
-    let scope = &config.auth.upload_scope;
-    let prefix = &config.site.token_prefix;
-    let at = now();
-    let parent = files::parent(&decl.path, true)?.context("output parent disappeared")?;
-    if let Some(file) = parent.open_target()?
-        && let Some(raw) = files::read(&file)?
-        && let Some((id, digest)) = token_claim(prefix, raw.trim_end_matches(['\r', '\n']))
-        && older.iter().any(|row| {
-            row.id == id
-                && row.principal_id == principal.id
-                && token_matches(&row.digest, &digest)
-                && row.revoked_at.is_none()
-                && row.managed_output_path.as_deref() == Some(path)
-                && row.scopes.as_slice() == std::slice::from_ref(scope)
-                && row.track_scope == decl.tracks
-                && row.subject_allowlist == decl.subjects
-                && row
-                    .expires_at
-                    .is_some_and(|exp| exp > at + decl.rotate_before)
-        })
-    {
-        if !decl.permissions.matches(&file)? {
-            decl.permissions.apply(&file)?;
-            file.sync_all()?;
-        }
-        summary.kept += 1;
-        return Ok(id.to_owned());
-    }
-
     let (id, digest, formatted) = generate_token(prefix)?;
     store
         .create_managed_token(Token {
@@ -269,41 +349,64 @@ async fn cutover(
             revoked_at: None,
             managed_name: Some(decl.name.clone()),
             managed_output_path: Some(path.to_owned()),
+            managed_cleaned_at: None,
         })
         .await?;
-    if let Err(error) = parent.install(&formatted, decl.permissions) {
-        store
-            .revoke_managed_token(&id, &decl.name, now())
-            .await
-            .with_context(|| {
-                format!(
-                    "credential installation failed ({error:#}); could not revoke replacement row"
-                )
-            })?;
-        return Err(error).context("install workload credential");
+    match parent.install(&formatted, decl.permissions, existing.as_ref()) {
+        Ok(()) => {}
+        Err(InstallError::PreRename(error)) => {
+            store
+                .revoke_managed_token(&id, &decl.name, now(), true)
+                .await
+                .with_context(|| {
+                    format!(
+                        "credential installation failed ({error:#}); could not revoke replacement row"
+                    )
+                })?;
+            return Err(error).context("install workload credential");
+        }
+        Err(InstallError::PostRename(error)) => {
+            return Err(error).context("verify installed workload credential");
+        }
     }
     summary.minted += 1;
     Ok(id)
 }
 
-async fn revoke(
-    store: &dyn NexusStore,
-    name: &str,
-    row: &Token,
-    paths: &HashSet<PathBuf>,
-) -> Result<()> {
-    store.revoke_managed_token(&row.id, name, now()).await?;
-    if let Some(path) = &row.managed_output_path {
-        let path =
-            files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
-        if !paths.contains(&path)
-            && let Some(parent) = files::parent(&path, false)?
-        {
-            parent
-                .unlink_target()
-                .context("remove retired workload credential")?;
+async fn clean_retired(store: &dyn NexusStore, prefix: &str, row: &Token) -> Result<()> {
+    let name = row
+        .managed_name
+        .as_deref()
+        .context("missing managed token name")?;
+    let path = row
+        .managed_output_path
+        .as_deref()
+        .context("missing managed output path")?;
+    let path =
+        files::normalize(Path::new(path)).context("unsafe retired workload credential path")?;
+    if let Some(parent) = files::parent(&path, false)? {
+        match parent.open_target()? {
+            Target::Missing => {}
+            Target::Unsafe => tracing::warn!(
+                workload = name,
+                "preserving unsafe retired workload credential output"
+            ),
+            Target::File(file) => {
+                if files::read(&file)?.is_some_and(|raw| {
+                    token_claim(prefix, raw.trim_end_matches(['\r', '\n'])).is_some_and(
+                        |(id, digest)| id == row.id && token_matches(&row.digest, &digest),
+                    )
+                }) {
+                    parent
+                        .unlink_target(&file)
+                        .context("remove retired workload credential")?;
+                }
+            }
         }
     }
+    store
+        .mark_managed_token_cleaned(&row.id, name, now())
+        .await?;
     Ok(())
 }
 

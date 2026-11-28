@@ -201,6 +201,7 @@ pub struct Token {
     pub revoked_at: Option<i64>,
     pub managed_name: Option<String>,
     pub managed_output_path: Option<String>,
+    pub managed_cleaned_at: Option<i64>,
 }
 
 impl Token {
@@ -391,8 +392,20 @@ pub trait NexusStore: Send + Sync {
     /// Keep the returned guard alive for the entire reconciliation pass.
     async fn lock_token_reconciliation(&self) -> Result<Box<dyn Send + '_>>;
     async fn create_managed_token(&self, token: Token) -> Result<()>;
-    async fn active_managed_tokens(&self) -> Result<Vec<Token>>;
-    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()>;
+    async fn pending_managed_tokens(&self) -> Result<Vec<Token>>;
+    async fn revoke_managed_token(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()>;
+    async fn mark_managed_token_cleaned(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()>;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
         &self,

@@ -45,14 +45,14 @@ fn found(rows: sqlx::postgres::PgQueryResult) -> Result<()> {
 const REVIEW_COLS: &str =
     "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
 const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
-const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path";
+const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at";
 
 async fn insert_token(tx: &mut PgConnection, v: Token) -> Result<()> {
-    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
         .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
         .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope)
-        .bind(v.managed_name).bind(v.managed_output_path).execute(tx).await?;
+        .bind(v.managed_name).bind(v.managed_output_path).bind(v.managed_cleaned_at).execute(tx).await?;
     Ok(())
 }
 
@@ -302,6 +302,7 @@ impl NexusStore for PgStore {
         }
         v.managed_name = None;
         v.managed_output_path = None;
+        v.managed_cleaned_at = None;
         insert_token(&mut tx, v).await?;
         tx.commit().await?;
         Ok(())
@@ -372,16 +373,33 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
-    async fn active_managed_tokens(&self) -> Result<Vec<Token>> {
+    async fn pending_managed_tokens(&self) -> Result<Vec<Token>> {
         Ok(sqlx::query_as(&format!(
-            "SELECT {TOKEN_COLS} FROM api_tokens WHERE managed_name IS NOT NULL AND revoked_at IS NULL",
+            "SELECT {TOKEN_COLS} FROM api_tokens WHERE managed_name IS NOT NULL AND (revoked_at IS NULL OR managed_cleaned_at IS NULL)",
         ))
         .fetch_all(&self.0)
         .await?)
     }
 
-    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()> {
-        sqlx::query("UPDATE api_tokens SET revoked_at=$3 WHERE id=$1 AND managed_name=$2 AND revoked_at IS NULL")
+    async fn revoke_managed_token(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3), managed_cleaned_at=CASE WHEN $4 THEN COALESCE(managed_cleaned_at,$3) ELSE managed_cleaned_at END WHERE id=$1 AND managed_name=$2")
+            .bind(id).bind(managed_name).bind(now).bind(cleaned).execute(&self.0).await?;
+        Ok(())
+    }
+
+    async fn mark_managed_token_cleaned(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE api_tokens SET managed_cleaned_at=COALESCE(managed_cleaned_at,$3) WHERE id=$1 AND managed_name=$2 AND revoked_at IS NOT NULL")
             .bind(id).bind(managed_name).bind(now).execute(&self.0).await?;
         Ok(())
     }

@@ -107,6 +107,17 @@ pub(super) struct Parent<'a> {
     name: &'a OsStr,
 }
 
+pub(super) enum Target {
+    Missing,
+    Unsafe,
+    File(File),
+}
+
+pub(super) enum InstallError {
+    PreRename(anyhow::Error),
+    PostRename(anyhow::Error),
+}
+
 pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
     let name = path.file_name().context("output path must name a file")?;
     let parent = path.parent().context("output path must have a parent")?;
@@ -145,9 +156,13 @@ pub(super) fn parent(path: &Path, create: bool) -> Result<Option<Parent<'_>>> {
     Ok(Some(Parent { dir, name }))
 }
 
+fn safe_file(stat: &fs::Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink == 1
+}
+
 fn check_stat(stat: fs::Stat) -> Result<fs::Stat> {
     ensure!(
-        FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile && stat.st_nlink == 1,
+        safe_file(&stat),
         "credential output must be a singly linked regular file"
     );
     Ok(stat)
@@ -169,75 +184,108 @@ pub(super) fn read(file: &File) -> Result<Option<String>> {
 }
 
 impl Parent<'_> {
-    pub(super) fn check_target(&self) -> Result<bool> {
+    fn target_stat(&self) -> Result<Option<fs::Stat>> {
         match fs::statat(&self.dir, self.name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => {
-                check_stat(stat)?;
-                Ok(true)
-            }
-            Err(Errno::NOENT) => Ok(false),
+            Ok(stat) => Ok(Some(stat)),
+            Err(Errno::NOENT) => Ok(None),
             Err(error) => Err(error).context("inspect credential output"),
         }
     }
 
-    pub(super) fn open_target(&self) -> Result<Option<File>> {
-        if !self.check_target()? {
-            return Ok(None);
-        }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let file = File::from(
-            fs::openat(&self.dir, self.name, flags, Mode::empty())
-                .context("open credential output without following symlinks")?,
-        );
-        checked_stat(&file)?;
-        Ok(Some(file))
+    pub(super) fn check_target(&self) -> Result<()> {
+        self.target_stat()?.map(check_stat).transpose()?;
+        Ok(())
     }
 
-    pub(super) fn install(&self, value: &str, permissions: Permissions) -> Result<()> {
-        let name = format!(".nexus-token-{}.tmp", random()?);
+    pub(super) fn open_target(&self) -> Result<Target> {
+        match self.target_stat()? {
+            None => return Ok(Target::Missing),
+            Some(stat) if !safe_file(&stat) => return Ok(Target::Unsafe),
+            Some(_) => {}
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = match fs::openat(&self.dir, self.name, flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::NOENT) => return Ok(Target::Missing),
+            Err(Errno::LOOP) => return Ok(Target::Unsafe),
+            Err(error) => {
+                return Err(error).context("open credential output without following symlinks");
+            }
+        };
+        Ok(if safe_file(&fs::fstat(&file)?) {
+            Target::File(file)
+        } else {
+            Target::Unsafe
+        })
+    }
+
+    fn ensure_target(&self, expected: Option<&File>) -> Result<()> {
+        let inode = |stat: fs::Stat| (stat.st_dev, stat.st_ino);
+        let expected = expected.map(checked_stat).transpose()?.map(inode);
+        let current = self.target_stat()?.map(check_stat).transpose()?.map(inode);
+        ensure!(
+            expected == current,
+            "credential output changed before replacement or removal"
+        );
+        Ok(())
+    }
+
+    pub(super) fn install(
+        &self,
+        value: &str,
+        permissions: Permissions,
+        expected: Option<&File>,
+    ) -> std::result::Result<(), InstallError> {
+        let name = format!(
+            ".nexus-token-{}.tmp",
+            random().map_err(InstallError::PreRename)?
+        );
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut file = File::from(
             fs::openat(&self.dir, name.as_str(), flags, Mode::RUSR | Mode::WUSR)
-                .context("create temporary credential file")?,
+                .context("create temporary credential file")
+                .map_err(InstallError::PreRename)?,
         );
         let result = (|| -> Result<()> {
             file.write_all(value.as_bytes())?;
             permissions.apply(&file)?;
             file.sync_all()?;
             drop(file);
-            self.check_target()?;
+            self.ensure_target(expected)?;
             fs::renameat(&self.dir, name.as_str(), &self.dir, self.name)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let error = match fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => error,
+                Err(cleanup) => {
+                    error.context(format!("could not remove temporary credential: {cleanup}"))
+                }
+            };
+            return Err(InstallError::PreRename(error));
+        }
+        (|| -> Result<()> {
             fs::fsync(&self.dir)?;
-            let file = self
-                .open_target()?
-                .context("installed credential file is missing")?;
+            let Target::File(file) = self.open_target()? else {
+                anyhow::bail!("installed credential file is missing or unsafe");
+            };
             ensure!(
                 permissions.matches(&file)?
                     && read(&file)?.is_some_and(|raw| token_matches(&raw, value)),
                 "installed credential failed read-back verification"
             );
             Ok(())
-        })();
-        if let Err(error) = result {
-            match fs::unlinkat(&self.dir, name.as_str(), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => return Err(error),
-                Err(cleanup) => {
-                    return Err(error)
-                        .context(format!("could not remove temporary credential: {cleanup}"));
-                }
-            }
-        }
-        Ok(())
+        })()
+        .map_err(InstallError::PostRename)
     }
 
-    pub(super) fn unlink_target(&self) -> Result<()> {
-        if self.check_target()? {
-            match fs::unlinkat(&self.dir, self.name, AtFlags::empty()) {
-                Ok(()) => fs::fsync(&self.dir)?,
-                Err(Errno::NOENT) => {}
-                Err(error) => return Err(error.into()),
-            }
+    pub(super) fn unlink_target(&self, expected: &File) -> Result<()> {
+        self.ensure_target(Some(expected))?;
+        match fs::unlinkat(&self.dir, self.name, AtFlags::empty()) {
+            Ok(()) => fs::fsync(&self.dir)?,
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }

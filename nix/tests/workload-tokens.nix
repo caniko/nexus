@@ -1,7 +1,7 @@
 # nix eval --offline --impure --expr 'import ./nix/tests/workload-tokens.nix (builtins.getFlake ("git+file://" + toString ./.))'
 flake: let
   inherit (flake.inputs.nixpkgs) lib;
-  eval = tokens:
+  evalWith = settings: tokens:
     (lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
@@ -14,18 +14,21 @@ flake: let
             oidcIssuer = "https://oidc.test";
             sessionKeyFile = "/run/keys/nexus-session";
             uploadScope = "audit:write";
-            settings.tracks = [
-              {id = "audit";}
-              {
-                id = "disabled";
-                enabled = false;
-              }
-            ];
+            inherit settings;
             workloadTokens = tokens;
           };
         }
       ];
     }).config;
+  eval = evalWith {
+    tracks = [
+      {id = "audit";}
+      {
+        id = "disabled";
+        enabled = false;
+      }
+    ];
+  };
   token = {tracks = ["audit"];};
   config = eval {
     audit = token;
@@ -38,6 +41,8 @@ flake: let
       };
   };
   empty = eval {};
+  oneDay = eval {audit = token // {ttlDays = 1;};};
+  builtinsToken = {audit.tracks = ["audits" "reviews"];};
   unit = config.systemd.services.nexus-workload-tokens;
   rotate = config.systemd.services.nexus-workload-tokens-rotate;
   timer = config.systemd.timers.nexus-workload-tokens.timerConfig;
@@ -48,6 +53,10 @@ in
   assert config.services.nexus.workloadTokens.audit.path == "/var/lib/nexus/tokens/audit";
   assert config.services.nexus.workloadTokens.audit.rotateBeforeDays == 7;
   assert config.services.nexus.workloadTokens.custom.rotateBeforeDays == 1;
+  assert oneDay.services.nexus.workloadTokens.audit.rotateBeforeDays == null;
+  assert failures (evalWith {} builtinsToken) == [];
+  assert failures (evalWith {tracks = [];} builtinsToken) == [];
+  assert failures (evalWith {} {audit.tracks = ["unknown"];}) != [];
   assert unit.serviceConfig.ProtectSystem == "strict";
   assert unit.serviceConfig.ReadWritePaths == ["/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
@@ -59,7 +68,7 @@ in
   assert unit.environment.NEXUS_UPLOAD_SCOPE == "audit:write";
   assert !(rotate.serviceConfig.RemainAfterExit or false);
   assert timer.Unit == "nexus-workload-tokens-rotate.service";
-  assert timer.OnCalendar == "daily" && timer.Persistent && timer.RandomizedDelaySec == "1h";
+  assert timer.OnCalendar == "*-*-* 00/6:00:00" && timer.Persistent && timer.RandomizedDelaySec == "15m";
   assert empty.systemd.services.nexus-workload-tokens.serviceConfig.RemainAfterExit;
   assert !(empty.systemd.timers ? nexus-workload-tokens);
   assert rejects {Bad = token;};
@@ -67,6 +76,15 @@ in
   assert rejects {audit.tracks = ["unknown"];};
   assert rejects {audit.tracks = ["disabled"];};
   assert rejects {audit = token // {rotateBeforeDays = 30;};};
+  assert !(builtins.tryEval (eval {audit = token // {rotateBeforeDays = 0;};}).services.nexus.workloadTokens.audit.rotateBeforeDays).success;
+  assert rejects {
+    audit =
+      token
+      // {
+        ttlDays = 1;
+        rotateBeforeDays = 1;
+      };
+  };
   assert rejects {audit = token // {outputPath = "/var/lib/../token";};};
   assert rejects {
     audit = token;

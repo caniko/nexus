@@ -444,6 +444,7 @@ impl Auth {
                     revoked_at: None,
                     managed_name: None,
                     managed_output_path: None,
+                    managed_cleaned_at: None,
                 },
             )
             .await

@@ -44,6 +44,19 @@ self: {
   tokenPaths = lib.mapAttrsToList (_: t: t.outputPath) cfg.workloadTokens;
   pathParts = path: lib.filter (part: part != "" && part != ".") (lib.splitString "/" path);
   tokenParents = lib.unique (map builtins.dirOf tokenPaths);
+  effectiveTracks =
+    if (cfg.settings.tracks or []) == []
+    then [
+      {
+        id = "reviews";
+        enabled = true;
+      }
+      {
+        id = "audits";
+        enabled = true;
+      }
+    ]
+    else cfg.settings.tracks;
   tokenSpec = pkgs.writeText "nexus-workload-tokens.json" (builtins.toJSON {
     tokens =
       lib.mapAttrsToList (name: t: {
@@ -181,10 +194,13 @@ in {
             description = "Credential lifetime in days.";
           };
           rotateBeforeDays = mkOption {
-            type = types.ints.between 0 364;
-            default = lib.min 7 (config.ttlDays / 3);
-            defaultText = lib.literalExpression "lib.min 7 (ttlDays / 3)";
-            description = "Rotate when the remaining lifetime is at most this many days.";
+            type = types.nullOr (types.ints.between 1 364);
+            default =
+              if config.ttlDays == 1
+              then null
+              else lib.min 7 (lib.max 1 (config.ttlDays / 3));
+            defaultText = lib.literalExpression "if ttlDays == 1 then null else lib.min 7 (lib.max 1 (ttlDays / 3))";
+            description = "Rotate when the remaining lifetime is at most this many days. Null uses the server default (12 hours for a one-day token).";
           };
           group = mkOption {
             type = types.str;
@@ -239,14 +255,13 @@ in {
             assertion =
               t.tracks
               != []
-              && (!(cfg.settings ? tracks)
-                || lib.all (id:
-                  lib.any (track: track.id == id && (track.enabled or true)) cfg.settings.tracks)
-                t.tracks);
+              && lib.all (id:
+                lib.any (track: track.id == id && (track.enabled or true)) effectiveTracks)
+              t.tracks;
             message = "services.nexus.workloadTokens.${name}.tracks must list enabled Nexus tracks.";
           }
           {
-            assertion = t.rotateBeforeDays < t.ttlDays;
+            assertion = t.rotateBeforeDays == null || t.rotateBeforeDays < t.ttlDays;
             message = "services.nexus.workloadTokens.${name}.rotateBeforeDays must be less than ttlDays.";
           }
           {
@@ -311,9 +326,9 @@ in {
     systemd.timers.nexus-workload-tokens = mkIf (cfg.workloadTokens != {}) {
       wantedBy = ["timers.target"];
       timerConfig = {
-        OnCalendar = "daily";
+        OnCalendar = "*-*-* 00/6:00:00";
         Persistent = true;
-        RandomizedDelaySec = "1h";
+        RandomizedDelaySec = "15m";
         Unit = "nexus-workload-tokens-rotate.service";
       };
     };

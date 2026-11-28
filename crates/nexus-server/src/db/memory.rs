@@ -216,6 +216,7 @@ impl NexusStore for MemoryStore {
         }
         token.managed_name = None;
         token.managed_output_path = None;
+        token.managed_cleaned_at = None;
         d.insert_token(token)
     }
 
@@ -264,25 +265,56 @@ impl NexusStore for MemoryStore {
         d.insert_token(token)
     }
 
-    async fn active_managed_tokens(&self) -> Result<Vec<Token>> {
+    async fn pending_managed_tokens(&self) -> Result<Vec<Token>> {
         Ok(self
             .0
             .read()
             .await
             .tokens
             .values()
-            .filter(|t| t.managed_name.is_some() && t.revoked_at.is_none())
+            .filter(|t| {
+                t.managed_name.is_some()
+                    && (t.revoked_at.is_none() || t.managed_cleaned_at.is_none())
+            })
             .cloned()
             .collect())
     }
 
-    async fn revoke_managed_token(&self, id: &str, managed_name: &str, now: i64) -> Result<()> {
+    async fn revoke_managed_token(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+        cleaned: bool,
+    ) -> Result<()> {
+        if let Some(token) = self
+            .0
+            .write()
+            .await
+            .tokens
+            .get_mut(id)
+            .filter(|t| t.managed_name.as_deref() == Some(managed_name))
+        {
+            token.revoked_at.get_or_insert(now);
+            if cleaned {
+                token.managed_cleaned_at.get_or_insert(now);
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_managed_token_cleaned(
+        &self,
+        id: &str,
+        managed_name: &str,
+        now: i64,
+    ) -> Result<()> {
         if let Some(token) =
             self.0.write().await.tokens.get_mut(id).filter(|t| {
-                t.managed_name.as_deref() == Some(managed_name) && t.revoked_at.is_none()
+                t.managed_name.as_deref() == Some(managed_name) && t.revoked_at.is_some()
             })
         {
-            token.revoked_at = Some(now);
+            token.managed_cleaned_at.get_or_insert(now);
         }
         Ok(())
     }

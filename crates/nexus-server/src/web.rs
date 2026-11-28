@@ -96,37 +96,7 @@ impl App {
         mut config: NexusConfig,
         rate_limit: RateLimit,
     ) -> anyhow::Result<Self> {
-        if config.tracks.is_empty() {
-            config.tracks = [
-                (
-                    "reviews",
-                    TrackKind::Dandi,
-                    "DANDI reviews",
-                    cfg!(feature = "brick-disclosure"),
-                ),
-                ("audits", TrackKind::Audit, "Audits", false),
-            ]
-            .into_iter()
-            .filter(|(_, kind, _, _)| track_supported(*kind))
-            .map(|(id, kind, title, disclosure)| TrackConfig {
-                id: id.into(),
-                kind,
-                title: title.into(),
-                short_title: title.into(),
-                description: title.into(),
-                project_url: None,
-                enabled: true,
-                disclosure,
-                required_files: if kind == TrackKind::Audit {
-                    vec!["manifest.json".into(), "report.md".into()]
-                } else {
-                    vec![]
-                },
-                optional_kinds: vec![],
-                metric_tables: vec![],
-            })
-            .collect();
-        }
+        config.tracks = effective_tracks(&config);
         config.validate()?;
         for track in config.tracks.iter().filter(|track| track.enabled) {
             anyhow::ensure!(
@@ -273,7 +243,42 @@ impl Page<'_> {
 
 const CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
-fn track_supported(kind: TrackKind) -> bool {
+pub(crate) fn effective_tracks(config: &NexusConfig) -> Vec<TrackConfig> {
+    if !config.tracks.is_empty() {
+        return config.tracks.clone();
+    }
+    [
+        (
+            "reviews",
+            TrackKind::Dandi,
+            "DANDI reviews",
+            cfg!(feature = "brick-disclosure"),
+        ),
+        ("audits", TrackKind::Audit, "Audits", false),
+    ]
+    .into_iter()
+    .filter(|(_, kind, _, _)| track_supported(*kind))
+    .map(|(id, kind, title, disclosure)| TrackConfig {
+        id: id.into(),
+        kind,
+        title: title.into(),
+        short_title: title.into(),
+        description: title.into(),
+        project_url: None,
+        enabled: true,
+        disclosure,
+        required_files: if kind == TrackKind::Audit {
+            vec!["manifest.json".into(), "report.md".into()]
+        } else {
+            vec![]
+        },
+        optional_kinds: vec![],
+        metric_tables: vec![],
+    })
+    .collect()
+}
+
+pub(crate) fn track_supported(kind: TrackKind) -> bool {
     match kind {
         TrackKind::Dandi => cfg!(feature = "brick-dandi"),
         TrackKind::SubjectReview => cfg!(feature = "brick-subject-review"),

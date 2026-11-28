@@ -100,15 +100,20 @@ login and a restricted upload, and confirm that the upload is not public.
 ## Managed workload tokens
 
 Use `services.nexus.workloadTokens.<name>.tracks` to provision upload
-credentials without a reviewer login. List each track explicitly in
-`services.nexus.settings.tracks`. Leave `subjects` empty for an audit
+credentials without a reviewer login. If `services.nexus.settings.tracks`
+is omitted or empty, use the built-in `audits` and `reviews` tracks.
+Leave `subjects` empty for an audit
 uploader. Give the consumer access through the `group` option and read the
 credential from `services.nexus.workloadTokens.<name>.path`. The default file
 mode is `0440`. The file contains a raw bearer token, not the CLI's saved
 device-login JSON.
 
 NixOS reconciles the declarations at activation and checks for rotation
-daily. Removing a declaration revokes its credential. Custom output parents
+every six hours, with up to 15 minutes of jitter. By default, one-day
+credentials rotate when 12 hours or less remain. Longer-lived credentials
+rotate at one third of their lifetime rounded down to whole days
+(at least one day and at most seven). Removing a declaration revokes its
+credential. Custom output parents
 must already exist and be writable by Nexus. If you move or retire a token
 outside `/var/lib/nexus/tokens`, keep its former parent in
 `systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths` for

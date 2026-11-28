@@ -229,7 +229,6 @@ async fn main() -> Result<()> {
             if let Some(scope) = upload_scope {
                 config.auth.upload_scope = scope;
             }
-            config.validate()?;
             let spec = ReconcileSpec::load(spec)?;
             let store = PgStore::connect(&database_url).await?;
             let summary = reconcile(&store, &config, &spec).await?;

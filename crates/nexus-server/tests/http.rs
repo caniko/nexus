@@ -834,6 +834,7 @@ async fn upload_scope_disclosure_and_rendering() {
                 revoked_at: None,
                 managed_name: None,
                 managed_output_path: None,
+                managed_cleaned_at: None,
             },
         )
         .await
@@ -1565,6 +1566,7 @@ fn credential_cases(id: &str, principal: &str, expiry: Option<i64>) -> Token {
         revoked_at: None,
         managed_name: None,
         managed_output_path: None,
+        managed_cleaned_at: None,
     }
 }
 
@@ -2249,7 +2251,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
             .is_none()
     );
     store
-        .revoke_managed_token(&token_id(&human), "processor", now())
+        .revoke_managed_token(&token_id(&human), "processor", now(), false)
         .await
         .unwrap();
 
@@ -2269,7 +2271,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
         fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
         0o711
     );
-    let rows = store.active_managed_tokens().await.unwrap();
+    let rows = store.pending_managed_tokens().await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, first_id);
     assert_eq!(rows[0].track_scope.as_ref().unwrap(), &["workload-audit"]);
@@ -2327,14 +2329,23 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     }
 
     let orphan = root.join("old-output");
-    fs::write(&orphan, "").unwrap();
+    fs::write(&orphan, "not a Nexus credential").unwrap();
     let mut stray = rows[0].clone();
     stray.id = "stray-workload-token".into();
     stray.managed_output_path = Some(orphan.to_str().unwrap().into());
-    store.create_managed_token(stray).await.unwrap();
+    store.create_managed_token(stray.clone()).await.unwrap();
     let no_op = reconcile(&*store, &config, &spec).await.unwrap();
     assert_eq!((no_op.kept, no_op.revoked), (1, 1));
-    assert!(!orphan.exists());
+    assert_eq!(read_token(&orphan), "not a Nexus credential");
+    assert!(
+        store
+            .token(&stray.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .managed_cleaned_at
+            .is_some()
+    );
     let unchanged = fs::metadata(&path).unwrap();
     assert_eq!(unchanged.ino(), first_stat.ino());
     assert_eq!(
@@ -2384,9 +2395,15 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(format!("{:#}", failed.unwrap_err()).contains("create temporary credential file"));
         assert_eq!(fs::read_dir(&blocked).unwrap().count(), 0);
+        let rows = store.tokens(&rows[0].principal_id).await.unwrap();
+        let failed = rows
+            .iter()
+            .find(|row| row.managed_output_path.as_deref() == spec.tokens[0].output_path.to_str())
+            .unwrap();
+        assert!(failed.revoked_at.is_some() && failed.managed_cleaned_at.is_some());
     }
     assert_eq!(whoami(&router, &third).await.status(), 200);
-    let active = store.active_managed_tokens().await.unwrap();
+    let active = store.pending_managed_tokens().await.unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].id, token_id(&third));
 
@@ -2405,7 +2422,7 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     spec.tokens.clear();
     assert_eq!(reconcile(&*store, &config, &spec).await.unwrap().revoked, 1);
     assert!(!moved.exists());
-    assert!(store.active_managed_tokens().await.unwrap().is_empty());
+    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
     assert_eq!(whoami(&router, &last).await.status(), 401);
     assert_eq!(whoami(&router, &human).await.status(), 200);
 }
@@ -2440,6 +2457,7 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
         |t| t.subjects = vec!["bad/subject".into()],
         |t| t.ttl_days = 0,
         |t| t.ttl_days = 366,
+        |t| t.rotate_before_days = Some(0),
         |t| t.rotate_before_days = Some(t.ttl_days),
         |t| t.output_path = "/nix/store/forbidden".into(),
         |t| t.output_path = "relative".into(),
@@ -2467,6 +2485,19 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
             .is_err()
         );
     }
+    let mut invalid_config = config.clone();
+    invalid_config.site.token_prefix.clear();
+    assert!(
+        reconcile(
+            &store,
+            &invalid_config,
+            &ReconcileSpec {
+                tokens: vec![good.clone()]
+            }
+        )
+        .await
+        .is_err()
+    );
     let admin = store
         .provision_principal("operator", "test:issuer", "operator")
         .await
@@ -2504,8 +2535,263 @@ async fn invalid_workload_declarations_do_not_mutate_state() {
             .unwrap()
             .is_none()
     );
-    assert!(store.active_managed_tokens().await.unwrap().is_empty());
+    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
     assert!(!root.join("new").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_rotation_window_ttl_and_builtin_tracks() {
+    use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("token");
+    let store = MemoryStore::default();
+    let config = nexus_core::NexusConfig::default();
+    let mut decl = workload_declaration(path.clone());
+    decl.tracks = vec!["unknown".into()];
+    let mut spec = ReconcileSpec { tokens: vec![decl] };
+    assert!(reconcile(&store, &config, &spec).await.is_err());
+    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
+
+    spec.tokens[0].tracks = vec!["audits".into(), "reviews".into()];
+    let id = "0".repeat(32);
+    let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0; 32]);
+    let principal = store
+        .provision_principal("processor", WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
+        .await
+        .unwrap();
+    store
+        .create_managed_token(Token {
+            id: id.clone(),
+            digest: sha256(secret.as_bytes()),
+            principal_id: principal.id,
+            scopes: vec![config.auth.upload_scope.clone()],
+            track_scope: Some(spec.tokens[0].tracks.clone()),
+            subject_allowlist: None,
+            expires_at: Some(now() + 12 * 3600),
+            revoked_at: None,
+            managed_name: Some("processor".into()),
+            managed_output_path: Some(path.to_str().unwrap().into()),
+            managed_cleaned_at: None,
+        })
+        .await
+        .unwrap();
+    fs::write(
+        &path,
+        format!("{}{id}_{secret}\r\n", config.site.token_prefix),
+    )
+    .unwrap();
+    let pass = reconcile(&store, &config, &spec).await.unwrap();
+    assert_eq!((pass.minted, pass.revoked), (1, 1));
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 1);
+
+    spec.tokens[0].ttl_days = 30;
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().minted, 1);
+    let long_lived = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    spec.tokens[0].ttl_days = 1;
+    let pass = reconcile(&store, &config, &spec).await.unwrap();
+    assert_eq!((pass.minted, pass.revoked), (1, 1));
+    assert!(
+        store
+            .token(&long_lived.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_retirement_and_cleanup_continue_after_write_failure() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    // SAFETY: geteuid has no arguments or side effects.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let blocked = root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    let retired_path = blocked.join("retired");
+    let unsafe_path = root.join("unsafe");
+    let genuine_path = root.join("genuine");
+    let mut unsafe_decl = workload_declaration(unsafe_path.clone());
+    unsafe_decl.name = "unsafe".into();
+    let mut genuine_decl = workload_declaration(genuine_path.clone());
+    genuine_decl.name = "genuine".into();
+    let store = MemoryStore::default();
+    let config = workload_config();
+    let mut spec = ReconcileSpec {
+        tokens: vec![
+            workload_declaration(retired_path.clone()),
+            unsafe_decl,
+            genuine_decl,
+        ],
+    };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let rows = store.pending_managed_tokens().await.unwrap();
+    let retired = rows
+        .iter()
+        .find(|row| row.managed_name.as_deref() == Some("processor"))
+        .unwrap();
+    fs::remove_file(&unsafe_path).unwrap();
+    symlink(&retired_path, &unsafe_path).unwrap();
+
+    let mut failed_decl = workload_declaration(blocked.join("replacement"));
+    failed_decl.name = "write-failure".into();
+    let mut working_decl = workload_declaration(root.join("working"));
+    working_decl.name = "working".into();
+    spec.tokens = vec![failed_decl, working_decl];
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = reconcile(&store, &config, &spec).await;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("create temporary credential file")
+            && error.contains("remove retired workload credential")
+    );
+    let pending = store.pending_managed_tokens().await.unwrap();
+    assert_eq!(pending.len(), 2);
+    let row = store.token(&retired.id).await.unwrap().unwrap();
+    assert!(row.revoked_at.is_some() && row.managed_cleaned_at.is_none());
+    assert!(retired_path.exists());
+    assert!(root.join("working").exists());
+    assert!(fs::symlink_metadata(&unsafe_path).unwrap().is_symlink());
+    assert!(!genuine_path.exists());
+
+    spec.tokens.remove(0);
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 1);
+    assert!(!retired_path.exists());
+    assert!(
+        store
+            .token(&retired.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .managed_cleaned_at
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workload_refuses_to_overwrite_unmanaged_file() {
+    use nexus_server::reconcile::{ReconcileSpec, WORKLOAD_PRINCIPAL_ISSUER, reconcile};
+    use std::fs;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("operator-file");
+    let store = MemoryStore::default();
+    fs::write(&path, "operator data").unwrap();
+    let spec = ReconcileSpec {
+        tokens: vec![workload_declaration(path.clone())],
+    };
+    let error = reconcile(&store, &workload_config(), &spec)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("refusing to overwrite unmanaged file at workload credential output path")
+    );
+    assert!(
+        store
+            .principal_by_subject(WORKLOAD_PRINCIPAL_ISSUER, "workload:processor")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.pending_managed_tokens().await.unwrap().is_empty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "operator data");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn workload_post_rename_failure() {
+    use nexus_server::reconcile::{ReconcileSpec, reconcile};
+    use std::{fs, process::Command};
+
+    let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
+    let store = PgStore::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let config = nexus_core::NexusConfig::default();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap().join("token");
+    let mut decl = workload_declaration(path.clone());
+    decl.tracks = vec!["audits".into()];
+    let mut spec = ReconcileSpec { tokens: vec![decl] };
+    reconcile(&store, &config, &spec).await.unwrap();
+    let old = store.pending_managed_tokens().await.unwrap().pop().unwrap();
+    let spec_path = root.path().join("spec.json");
+    fs::write(
+        &spec_path,
+        json!({ "tokens": [{
+            "name": "processor", "tracks": ["reviews"], "ttl_days": 1,
+            "mode": "0400", "output_path": path,
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let output = Command::new("strace")
+        .args([
+            "-f",
+            "-e",
+            "trace=fsync,renameat",
+            "-e",
+            "inject=fsync:error=EIO:when=2",
+        ])
+        .arg(env!("CARGO_BIN_EXE_nexus-server"))
+        .args(["tokens", "reconcile", "--spec"])
+        .arg(spec_path)
+        .env("NEXUS_DATABASE_URL", url)
+        .env_remove("NEXUS_CONFIG")
+        .env_remove("NEXUS_UPLOAD_SCOPE")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("verify installed workload credential"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("EIO") && stderr.contains("INJECTED"),
+        "{stderr}"
+    );
+
+    let installed = fs::read_to_string(&path).unwrap();
+    let id = installed
+        .strip_prefix(&config.site.token_prefix)
+        .unwrap()
+        .split_once('_')
+        .unwrap()
+        .0;
+    assert_ne!(id, old.id);
+    for id in [id, old.id.as_str()] {
+        assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
+    }
+    spec.tokens[0].tracks = vec!["reviews".into()];
+    let pass = reconcile(&store, &config, &spec).await.unwrap();
+    assert_eq!((pass.kept, pass.revoked), (1, 1));
+    assert!(fs::read_to_string(&path).unwrap() == installed);
+    assert!(
+        store
+            .token(&old.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
 }
 
 async fn postgres_audit(store: &Arc<PgStore>) {
