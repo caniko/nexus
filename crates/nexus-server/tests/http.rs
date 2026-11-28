@@ -5,6 +5,8 @@
 ))]
 
 mod common;
+#[path = "http/highlights.rs"]
+mod highlights;
 
 use axum::{
     Router,

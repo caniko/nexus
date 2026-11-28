@@ -2,6 +2,7 @@ pub mod bundle;
 pub mod config;
 #[cfg(feature = "brick-disclosure")]
 pub mod feedback;
+pub mod highlights;
 pub mod json;
 
 #[cfg(feature = "brick-audit")]
@@ -13,6 +14,7 @@ pub use config::{
     AuditTrackSpec, AuthSettings, ConfigError, NexusConfig, SiteConfig, TelemetrySettings,
     TrackConfig, TrackKind,
 };
+pub use highlights::*;
 pub use json::{canonical_json_bytes, parse_json, sha256};
 
 #[derive(Debug, thiserror::Error)]

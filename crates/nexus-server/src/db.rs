@@ -1,3 +1,4 @@
+mod highlights;
 mod impact;
 mod memory;
 mod pg;
@@ -6,6 +7,12 @@ pub use memory::MemoryStore;
 pub use pg::PgStore;
 
 pub const WORKLOAD_PRINCIPAL_ISSUER: &str = "urn:nexus:workload";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightsInvalidation {
+    Refresh,
+    Disconnected,
+}
 
 use async_trait::async_trait;
 #[cfg(feature = "brick-audit")]
@@ -17,12 +24,13 @@ use nexus_core::ReviewBundle;
 #[cfg(feature = "brick-disclosure")]
 use nexus_core::feedback::{FeedbackRecord, Timers};
 use nexus_core::{
-    TrackConfig, TrackKind,
+    HighlightsSnapshot, TrackConfig, TrackKind,
     json::{MAX_MANIFEST_BYTES, canonical_json_bytes_limit},
     sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or(&[])
@@ -509,4 +517,12 @@ pub trait NexusStore: Send + Sync {
             .await
     }
     async fn public_impact(&self, track: &TrackConfig) -> Result<Value>;
+    fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation>;
+
+    async fn public_highlights(
+        &self,
+        tracks: &[TrackConfig],
+        public_origin: &str,
+        timeout: Duration,
+    ) -> Result<HighlightsSnapshot>;
 }
