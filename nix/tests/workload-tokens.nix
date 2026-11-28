@@ -125,6 +125,9 @@ in
     "/run/keys/.nexus-reconcile.lock/credential"
     "/tmp/nexus-owned/upload"
     "/var/tmp/nexus-owned/upload"
+    "/home/nexus/keys/upload"
+    "/root/keys/upload"
+    "/run/user/1000/upload"
   ];
   assert rejects {
     audit = token;

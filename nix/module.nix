@@ -51,10 +51,14 @@ self: {
     part
     == ".nexus-reconcile.lock"
     || (lib.hasPrefix ".nexus-token-" part && lib.hasSuffix ".tmp" part);
-  isPrivateTmp = parts:
-    lib.take 1 parts
-    == ["tmp"]
-    || lib.take 2 parts == ["var" "tmp"];
+  isSandboxHidden = parts:
+    parts
+    != []
+    && (
+      lib.elem (lib.head parts) ["tmp" "home" "root"]
+      || lib.take 2 parts == ["var" "tmp"]
+      || lib.take 2 parts == ["run" "user"]
+    );
   tokenPartLists = lib.mapAttrsToList (_: t: pathParts t.outputPath) cfg.workloadTokens;
   tokenParents = lib.unique (lib.concatMap (
       parts:
@@ -64,7 +68,7 @@ self: {
           && !(lib.elem ".." parts)
           && lib.all validPathChars parts
           && !(lib.any isReservedComponent parts)
-          && !(isPrivateTmp parts)
+          && !(isSandboxHidden parts)
         ) ("/" + lib.concatStringsSep "/" (lib.init parts))
     )
     tokenPartLists);
@@ -324,8 +328,8 @@ in {
             message = "services.nexus.workloadTokens.${name}.outputPath must not use reserved Nexus internal filenames.";
           }
           {
-            assertion = !(isPrivateTmp (pathParts t.outputPath));
-            message = "services.nexus.workloadTokens.${name}.outputPath must not be under /tmp or /var/tmp because the service runs with PrivateTmp=true.";
+            assertion = !(isSandboxHidden (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must not be under /tmp, /var/tmp, /home, /root, or /run/user because the service runs with PrivateTmp=true and ProtectHome=true.";
           }
         ])
         cfg.workloadTokens);

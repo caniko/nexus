@@ -81,7 +81,7 @@
           clippy = craneLib.cargoClippy (shared // {cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";});
           fmt = craneLib.cargoFmt {inherit src;};
         }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           workload-tokens =
             pkgs.runCommand "nexus-workload-tokens-module-check" {
               passed = import ./nix/tests/workload-tokens.nix self;

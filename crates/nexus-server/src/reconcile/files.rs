@@ -260,8 +260,8 @@ pub(super) struct Parent<'a> {
 pub(super) enum Target {
     Missing,
     Unsafe,
-    ForeignUnreadable,
-    File(File),
+    ForeignUnsafe,
+    File { file: File, foreign: bool },
 }
 
 pub(super) enum InstallError {
@@ -355,10 +355,6 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
 
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
 
-pub(super) fn is_foreign_owned(file: &File) -> Result<bool> {
-    Ok(checked_stat(file)?.st_uid != rustix::process::geteuid().as_raw())
-}
-
 pub(super) fn read(file: &File) -> Result<Option<String>> {
     let mut bytes = Vec::new();
     file.take(MAX_CREDENTIAL_BYTES as u64 + 1)
@@ -436,26 +432,41 @@ impl Parent<'_> {
     }
 
     fn open_named(&self, name: &OsStr) -> Result<Target> {
-        let stat = match self.target_stat(name)? {
-            None => return Ok(Target::Missing),
-            Some(stat) if !safe_file(&stat) => return Ok(Target::Unsafe),
-            Some(stat) => stat,
+        let Some(stat) = self.target_stat(name)? else {
+            return Ok(Target::Missing);
         };
-        let foreign = stat.st_uid != rustix::process::geteuid().as_raw();
+        let euid = rustix::process::geteuid().as_raw();
+        let foreign = |stat: &fs::Stat| {
+            stat.st_uid != euid && FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+        };
+        let unsafe_target = |stat: &fs::Stat| {
+            if foreign(stat) {
+                Target::ForeignUnsafe
+            } else {
+                Target::Unsafe
+            }
+        };
+        if !safe_file(&stat) {
+            return Ok(unsafe_target(&stat));
+        }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = match fs::openat(&self.dir, name, flags, Mode::empty()) {
             Ok(fd) => File::from(fd),
             Err(Errno::NOENT) => return Ok(Target::Missing),
             Err(Errno::LOOP) => return Ok(Target::Unsafe),
-            Err(Errno::ACCESS) if foreign => return Ok(Target::ForeignUnreadable),
+            Err(Errno::ACCESS) if foreign(&stat) => return Ok(Target::ForeignUnsafe),
             Err(error) => {
                 return Err(error).context("open credential output without following symlinks");
             }
         };
-        Ok(if safe_file(&fs::fstat(&file)?) {
-            Target::File(file)
+        let stat = fs::fstat(&file)?;
+        Ok(if safe_file(&stat) {
+            Target::File {
+                file,
+                foreign: foreign(&stat),
+            }
         } else {
-            Target::Unsafe
+            unsafe_target(&stat)
         })
     }
 
@@ -507,7 +518,7 @@ impl Parent<'_> {
         }
         (|| -> Result<()> {
             self.sync()?;
-            let Target::File(file) = self.open_target()? else {
+            let Target::File { file, .. } = self.open_target()? else {
                 anyhow::bail!("installed credential file is missing or unsafe");
             };
             ensure!(
@@ -547,12 +558,12 @@ impl Parent<'_> {
                 Target::Unsafe => {
                     anyhow::bail!("preserving unsafe retired workload credential output")
                 }
-                Target::ForeignUnreadable => {
+                Target::ForeignUnsafe => {
                     anyhow::bail!(
-                        "preserving unreadable foreign-owned retired workload credential output"
+                        "preserving unsafe foreign-owned retired workload credential output"
                     )
                 }
-                Target::File(file) => {
+                Target::File { file, .. } => {
                     if read(&file)?.is_some_and(|raw| {
                         any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
                             |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),

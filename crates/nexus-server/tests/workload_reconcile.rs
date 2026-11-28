@@ -161,6 +161,16 @@ mod linux {
     #[tokio::test]
     #[ignore = "requires CAP_CHOWN and no DAC override (e.g. a mapped user namespace)"]
     async fn workload_revokes_foreign_unreadable_credentials_only_at_the_declared_path() {
+        assert_foreign_unsafe_revocation(false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN (e.g. a mapped user namespace)"]
+    async fn workload_revokes_foreign_hardlinked_credentials_only_at_the_declared_path() {
+        assert_foreign_unsafe_revocation(true).await;
+    }
+
+    async fn assert_foreign_unsafe_revocation(hardlinked: bool) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("token");
         let store = MemoryStore::default();
@@ -192,12 +202,21 @@ mod linux {
 
         let file = File::open(&path).unwrap();
         let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let link = root.path().join("hardlink");
+        let original_bytes = fs::read(&path).unwrap();
+        if hardlinked {
+            fs::hard_link(&path, &link).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        } else {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
         rustix::fs::fchown(&file, Some(foreign), None).unwrap();
-        assert_eq!(
-            File::open(&path).unwrap_err().kind(),
-            std::io::ErrorKind::PermissionDenied
-        );
+        if !hardlinked {
+            assert_eq!(
+                File::open(&path).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
         let mut unrelated = declarations.tokens[0].clone();
         unrelated.name = "unrelated".into();
         unrelated.output_path = root.path().join("unrelated");
@@ -227,11 +246,16 @@ mod linux {
         assert!(
             error
                 .to_string()
-                .contains("preserving unreadable foreign-owned retired")
+                .contains("preserving unsafe foreign-owned retired")
         );
         let stat = fs::metadata(&path).unwrap();
         assert_eq!(stat.ino(), file.metadata().unwrap().ino());
         assert_eq!(stat.uid(), foreign.as_raw());
+        if hardlinked {
+            assert_eq!(stat.nlink(), 2);
+            assert_eq!(stat.ino(), fs::metadata(&link).unwrap().ino());
+            assert!(fs::read(&path).unwrap() == original_bytes);
+        }
         assert!(
             store
                 .token(&original.id)
@@ -332,6 +356,90 @@ mod linux {
             .env_remove("NEXUS_CONFIG")
             .env_remove("NEXUS_UPLOAD_SCOPE");
         command
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN, strace, and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+    async fn workload_revokes_foreign_credential_when_replacement_fails_before_rename() {
+        let (url, store) = postgres().await;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("token");
+        let declarations = spec(path.clone());
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let original = session
+            .pending_managed_tokens()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut other_path = original.clone();
+        other_path.id = "2".repeat(32);
+        other_path.managed_output_path = root.join("different").to_str().map(str::to_owned);
+        session
+            .create_managed_token(other_path.clone())
+            .await
+            .unwrap();
+        drop(session);
+
+        let original_bytes = fs::read(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
+        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+
+        let failed = traced_reconcile(
+            &root,
+            &path,
+            &url,
+            &[
+                "-e",
+                "trace=renameat",
+                "-e",
+                "inject=renameat:error=EIO:when=1",
+            ],
+        )
+        .output()
+        .unwrap();
+        assert!(!failed.status.success());
+        assert!(
+            fs::read_to_string(root.join("syscalls"))
+                .unwrap()
+                .contains("EIO (Input/output error) (INJECTED)")
+        );
+        assert!(fs::read(&path).unwrap() == original_bytes);
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            file.metadata().unwrap().ino()
+        );
+
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let rows = session.pending_managed_tokens().await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row.revoked_at.is_none(), row.id == other_path.id);
+            assert!(row.managed_cleaned_at.is_none());
+        }
+        drop(session);
+
+        let recovered = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((recovered.minted, recovered.revoked), (1, 1));
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let mut rows = session.pending_managed_tokens().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let recovered_id = rows.pop().unwrap().id;
+        drop(session);
+        let file = File::open(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+
+        let rotated = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((rotated.minted, rotated.revoked), (1, 1));
+        let row = store.token(&recovered_id).await.unwrap().unwrap();
+        assert!(row.revoked_at.is_some() && row.managed_cleaned_at.is_some());
     }
 
     #[tokio::test]

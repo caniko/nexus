@@ -25,7 +25,6 @@ pub use crate::db::WORKLOAD_PRINCIPAL_ISSUER;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileSpec {
-    #[serde(default)]
     pub tokens: Vec<ManagedTokenSpec>,
 }
 
@@ -236,7 +235,7 @@ pub async fn reconcile(
                 .lock_exclusive_timeout(Duration::from_millis(200))
                 .await
                 .is_ok()
-            && let Ok(Target::File(file)) = parent.open_target()
+            && let Ok(Target::File { file, .. }) = parent.open_target()
             && let Ok(Some(raw)) = files::read(&file)
             && let Some((_, id, digest)) = any_token_claim(raw.trim_end_matches(['\r', '\n']))
             && let Some(row) = active_by_id.get(id)
@@ -275,8 +274,17 @@ pub async fn reconcile(
         }
     }
     for decl in ordered {
-        let older = active.remove(&decl.name).unwrap_or_default();
-        let keep = match cutover(&mut *session, config, decl, &older, &names, &mut summary).await {
+        let mut older = active.remove(&decl.name).unwrap_or_default();
+        let keep = match cutover(
+            &mut *session,
+            config,
+            decl,
+            &mut older,
+            &names,
+            &mut summary,
+        )
+        .await
+        {
             Ok(keep) => keep,
             Err(error) if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) => {
                 return Err(error);
@@ -287,6 +295,10 @@ pub async fn reconcile(
             }
         };
         for row in older.into_iter().filter(|row| row.id != keep) {
+            if row.revoked_at.is_some() {
+                cleanup.push(row);
+                continue;
+            }
             match session
                 .revoke_managed_token(&row.id, &decl.name, now(), false)
                 .await
@@ -322,16 +334,18 @@ async fn revoke_foreign_path(
     session: &mut dyn TokenReconcileSession,
     name: &str,
     path: &str,
-    older: &[Token],
+    older: &mut [Token],
     summary: &mut ReconcileSummary,
 ) -> Result<()> {
     for row in older
-        .iter()
+        .iter_mut()
         .filter(|row| row.managed_output_path.as_deref() == Some(path))
     {
+        let at = now();
         session
-            .revoke_managed_token(&row.id, name, now(), false)
+            .revoke_managed_token(&row.id, name, at, false)
             .await?;
+        row.revoked_at = Some(at);
         summary.revoked += 1;
     }
     Ok(())
@@ -341,7 +355,7 @@ async fn cutover(
     session: &mut dyn TokenReconcileSession,
     config: &NexusConfig,
     decl: &Declaration,
-    older: &[Token],
+    older: &mut [Token],
     declared_names: &HashSet<String>,
     summary: &mut ReconcileSummary,
 ) -> Result<String> {
@@ -363,14 +377,16 @@ async fn cutover(
     let existing = match parent.open_target()? {
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
-        Target::ForeignUnreadable => {
+        Target::ForeignUnsafe => {
             revoke_foreign_path(session, &decl.name, path, older, summary).await?;
             anyhow::bail!(
-                "credential output is unreadable and owned by another user; revoked active managed credentials for this path"
+                "credential output is unsafe and owned by another user; revoked active managed credentials for this path"
             );
         }
-        Target::File(file) => {
-            let foreign = files::is_foreign_owned(&file)?;
+        Target::File { file, foreign } => {
+            if foreign {
+                revoke_foreign_path(session, &decl.name, path, older, summary).await?;
+            }
             let raw = files::read(&file)?;
             let verified = if let Some((found_prefix, id, digest)) = raw
                 .as_deref()
@@ -413,7 +429,6 @@ async fn cutover(
                 false
             };
             if !verified && foreign {
-                revoke_foreign_path(session, &decl.name, path, older, summary).await?;
                 anyhow::bail!(
                     "refusing to overwrite foreign-owned unmanaged file at workload credential output path; revoked active managed credentials for this path"
                 );
@@ -530,5 +545,17 @@ fn spec_loads_json_toml_and_fallback_without_echoing_input() {
         fs::write(&path, "sensitive_input = 'not-a-declaration'").unwrap();
         let error = ReconcileSpec::load(path).unwrap_err();
         assert!(!format!("{error:#}").contains("not-a-declaration"));
+    }
+    for (ext, empty, missing) in [
+        ("toml", "tokens = []", &["", " \n\t"][..]),
+        ("json", r#"{"tokens":[]}"#, &["{}"][..]),
+    ] {
+        let path = root.path().join(format!("spec.{ext}"));
+        fs::write(&path, empty).unwrap();
+        assert!(ReconcileSpec::load(&path).unwrap().tokens.is_empty());
+        for input in missing {
+            fs::write(&path, input).unwrap();
+            assert!(ReconcileSpec::load(&path).is_err());
+        }
     }
 }
