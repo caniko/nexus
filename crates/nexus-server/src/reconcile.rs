@@ -506,7 +506,9 @@ async fn revoke_matching_at_path(
         .await?
         .into_iter()
         .filter(|row| {
-            row.revoked_at.is_none() && row.managed_output_path.as_deref() == Some(path) && matches(row)
+            row.revoked_at.is_none()
+                && row.managed_output_path.as_deref() == Some(path)
+                && matches(row)
         })
     {
         revoke_active(session, &mut row, summary).await?;
@@ -665,8 +667,16 @@ async fn cutover(
                 );
             }
             if !verified
-                && revoke_exposed_at_path(session, path, &file, decl_by_name, older, remaining, summary)
-                    .await?
+                && revoke_exposed_at_path(
+                    session,
+                    path,
+                    &file,
+                    decl_by_name,
+                    older,
+                    remaining,
+                    summary,
+                )
+                .await?
             {
                 anyhow::bail!(
                     "refusing to overwrite exposed unmanaged file at workload credential output path; revoked active managed credentials for this path"

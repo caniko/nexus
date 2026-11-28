@@ -397,7 +397,9 @@ mod linux {
         let p1 = root.join("p1");
         let mut alpha = named("alpha", p1.clone());
         alpha.mode = Some("0440".into());
-        let mut declarations = ReconcileSpec { tokens: vec![alpha] };
+        let mut declarations = ReconcileSpec {
+            tokens: vec![alpha],
+        };
         let store = MemoryStore::default();
         let config = NexusConfig::default();
         reconcile(&store, &config, &declarations).await.unwrap();
