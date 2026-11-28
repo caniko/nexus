@@ -318,6 +318,25 @@ pub async fn reconcile(
     Ok(summary)
 }
 
+async fn revoke_foreign_path(
+    session: &mut dyn TokenReconcileSession,
+    name: &str,
+    path: &str,
+    older: &[Token],
+    summary: &mut ReconcileSummary,
+) -> Result<()> {
+    for row in older
+        .iter()
+        .filter(|row| row.managed_output_path.as_deref() == Some(path))
+    {
+        session
+            .revoke_managed_token(&row.id, name, now(), false)
+            .await?;
+        summary.revoked += 1;
+    }
+    Ok(())
+}
+
 async fn cutover(
     session: &mut dyn TokenReconcileSession,
     config: &NexusConfig,
@@ -345,52 +364,42 @@ async fn cutover(
         Target::Missing => None,
         Target::Unsafe => anyhow::bail!("credential output must be a singly linked regular file"),
         Target::ForeignUnreadable => {
-            for row in older
-                .iter()
-                .filter(|row| row.managed_output_path.as_deref() == Some(path))
-            {
-                session
-                    .revoke_managed_token(&row.id, &decl.name, now(), false)
-                    .await?;
-                summary.revoked += 1;
-            }
+            revoke_foreign_path(session, &decl.name, path, older, summary).await?;
             anyhow::bail!(
                 "credential output is unreadable and owned by another user; revoked active managed credentials for this path"
             );
         }
         Target::File(file) => {
+            let foreign = files::is_foreign_owned(&file)?;
             let raw = files::read(&file)?;
-            let (found_prefix, id, digest) = raw
+            let verified = if let Some((found_prefix, id, digest)) = raw
                 .as_deref()
                 .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
-                .context(
-                    "refusing to overwrite unmanaged file at workload credential output path",
-                )?;
-            if older.iter().any(|row| {
-                found_prefix == prefix
-                    && row.id == id
-                    && principal_id == Some(row.principal_id.as_str())
-                    && token_matches(&row.digest, &digest)
-                    && row.revoked_at.is_none()
-                    && row.managed_output_path.as_deref() == Some(path)
-                    && row.scopes.as_slice() == std::slice::from_ref(scope)
-                    && row.track_scope == decl.tracks
-                    && row.subject_allowlist == decl.subjects
-                    && row
-                        .expires_at
-                        .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
-            }) && !decl.permissions.requires_rotation(&file)?
             {
-                if !decl.permissions.matches(&file)? {
-                    decl.permissions.apply(&file)?;
+                if older.iter().any(|row| {
+                    found_prefix == prefix
+                        && row.id == id
+                        && principal_id == Some(row.principal_id.as_str())
+                        && token_matches(&row.digest, &digest)
+                        && row.revoked_at.is_none()
+                        && row.managed_output_path.as_deref() == Some(path)
+                        && row.scopes.as_slice() == std::slice::from_ref(scope)
+                        && row.track_scope == decl.tracks
+                        && row.subject_allowlist == decl.subjects
+                        && row.expires_at.is_some_and(|exp| {
+                            exp > at + decl.rotate_before && exp <= at + decl.ttl
+                        })
+                }) && !decl.permissions.requires_rotation(&file)?
+                {
+                    if !decl.permissions.matches(&file)? {
+                        decl.permissions.apply(&file)?;
+                    }
+                    file.sync_all()?;
+                    parent.sync()?;
+                    confirm_active(session, id).await?;
+                    summary.kept += 1;
+                    return Ok(id.to_owned());
                 }
-                file.sync_all()?;
-                parent.sync()?;
-                confirm_active(session, id).await?;
-                summary.kept += 1;
-                return Ok(id.to_owned());
-            }
-            ensure!(
                 session.token(id).await?.is_some_and(|row| {
                     row.managed_output_path.as_deref() == Some(path)
                         && token_matches(&row.digest, &digest)
@@ -399,7 +408,18 @@ async fn cutover(
                                 || !declared_names.contains(name)
                                 || row.revoked_at.is_some()
                         })
-                }),
+                })
+            } else {
+                false
+            };
+            if !verified && foreign {
+                revoke_foreign_path(session, &decl.name, path, older, summary).await?;
+                anyhow::bail!(
+                    "refusing to overwrite foreign-owned unmanaged file at workload credential output path; revoked active managed credentials for this path"
+                );
+            }
+            ensure!(
+                verified,
                 "refusing to overwrite unmanaged file at workload credential output path"
             );
             Some(file)

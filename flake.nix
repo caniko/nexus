@@ -62,24 +62,34 @@
         inherit pkgs;
         toolchain = rustToolchain;
       };
-      checks = {
-        default = craneLib.cargoTest (shared
-          // {
-            cargoExtraArgs = "--workspace";
-            # Linux Nix sandboxes can map / to nobody, which reconciliation must reject.
-            # The separate native workspace test job runs the workload filesystem tests.
-            preCheck = ''
-              nexusTestFilters=()
-              if [ "$(uname -s)" = Linux ] && [ "$(stat -c %u /)" = 65534 ]; then
-                echo "Sandbox root is unmapped; workload filesystem tests run in the native workspace gate"
-                nexusTestFilters=(--skip workload)
-              fi
+      checks =
+        {
+          default = craneLib.cargoTest (shared
+            // {
+              cargoExtraArgs = "--workspace";
+              # Linux Nix sandboxes can map / to nobody, which reconciliation must reject.
+              # The separate native workspace test job runs the workload filesystem tests.
+              preCheck = ''
+                nexusTestFilters=()
+                if [ "$(uname -s)" = Linux ] && [ "$(stat -c %u /)" = 65534 ]; then
+                  echo "Sandbox root is unmapped; workload filesystem tests run in the native workspace gate"
+                  nexusTestFilters=(--skip workload)
+                fi
+              '';
+              cargoTestExtraArgs = ''-- "''${nexusTestFilters[@]}"'';
+            });
+          clippy = craneLib.cargoClippy (shared // {cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";});
+          fmt = craneLib.cargoFmt {inherit src;};
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          workload-tokens =
+            pkgs.runCommand "nexus-workload-tokens-module-check" {
+              passed = import ./nix/tests/workload-tokens.nix self;
+            } ''
+              test -n "$passed"
+              touch "$out"
             '';
-            cargoTestExtraArgs = ''-- "''${nexusTestFilters[@]}"'';
-          });
-        clippy = craneLib.cargoClippy (shared // {cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";});
-        fmt = craneLib.cargoFmt {inherit src;};
-      };
+        };
       devShells = harbor-rs.lib.mkDevShells {
         inherit pkgs cross craneLib;
         packages = [pkgs.postgresql];

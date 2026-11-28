@@ -21,6 +21,13 @@ use crate::{
 pub(super) const DIR_LOCK_NAME: &str = ".nexus-reconcile.lock";
 pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn is_reserved_component(name: &OsStr) -> bool {
+    name == OsStr::new(DIR_LOCK_NAME)
+        || name
+            .to_str()
+            .is_some_and(|s| s.starts_with(".nexus-token-") && s.ends_with(".tmp"))
+}
+
 pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "output path must be absolute");
     ensure!(
@@ -36,13 +43,12 @@ pub(super) fn normalize(path: &Path) -> Result<PathBuf> {
         !path.starts_with("/nix/store"),
         "output path must be outside /nix/store"
     );
-    let name = path
-        .file_name()
-        .and_then(OsStr::to_str)
-        .context("output path must name a file")?;
+    ensure!(path.file_name().is_some(), "output path must name a file");
     ensure!(
-        name != DIR_LOCK_NAME && !(name.starts_with(".nexus-token-") && name.ends_with(".tmp")),
-        "output path uses a reserved Nexus filename"
+        !path
+            .components()
+            .any(|c| matches!(c, Component::Normal(name) if is_reserved_component(name))),
+        "output path uses a reserved Nexus internal filename"
     );
     Ok(path)
 }
@@ -348,6 +354,10 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
 }
 
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
+
+pub(super) fn is_foreign_owned(file: &File) -> Result<bool> {
+    Ok(checked_stat(file)?.st_uid != rustix::process::geteuid().as_raw())
+}
 
 pub(super) fn read(file: &File) -> Result<Option<String>> {
     let mut bytes = Vec::new();

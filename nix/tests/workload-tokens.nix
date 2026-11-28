@@ -1,4 +1,4 @@
-# nix eval --offline --impure --expr 'import ./nix/tests/workload-tokens.nix (builtins.getFlake ("git+file://" + toString ./.))'
+# nix eval .#checks.x86_64-linux.workload-tokens.drvPath
 flake: let
   inherit (flake.inputs.nixpkgs) lib;
   evalWith = settings: tokens: overrides:
@@ -113,6 +113,19 @@ in
   ];
   assert lib.all (outputPath: rejects {audit = token // {inherit outputPath;};})
   ["/" "/." "///" "/token" "${builtins.storeDir}/foo" "${builtins.dirOf builtins.storeDir}/./${builtins.baseNameOf builtins.storeDir}/foo"];
+  assert lib.all (outputPath: let
+    invalid = eval {audit = token // {inherit outputPath;};};
+  in
+    failures invalid != [] && invalid.systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths == [])
+  [
+    "/var/lib/nexus/tokens/.nexus-reconcile.lock"
+    "/var/lib/nexus/tokens/.nexus-token-abc.tmp"
+    "/var/lib/nexus/tokens/.nexus-reconcile.lock/credential"
+    "/var/lib/nexus/tokens/.nexus-token-abc.tmp/credential"
+    "/run/keys/.nexus-reconcile.lock/credential"
+    "/tmp/nexus-owned/upload"
+    "/var/tmp/nexus-owned/upload"
+  ];
   assert rejects {
     audit = token;
     child = token // {outputPath = "/var/lib/nexus/tokens/audit/child";};

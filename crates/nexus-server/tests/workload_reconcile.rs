@@ -88,6 +88,28 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_rejects_reserved_output_path_components() {
+        for path in [
+            "/var/lib/nexus/tokens/.nexus-reconcile.lock",
+            "/var/lib/nexus/tokens/.nexus-token-abc.tmp",
+            "/var/lib/nexus/tokens/.nexus-reconcile.lock/credential",
+            "/var/lib/nexus/tokens/.nexus-token-abc.tmp/credential",
+        ] {
+            let error = reconcile(
+                &MemoryStore::default(),
+                &NexusConfig::default(),
+                &spec(path.into()),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("reserved Nexus internal filename"),
+                "{path}: {error:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn workload_accepts_credentials_at_the_size_limit() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().canonicalize().unwrap().join("new/token");
@@ -219,6 +241,64 @@ mod linux {
                 .managed_cleaned_at
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN (e.g. a mapped user namespace)"]
+    async fn workload_revokes_foreign_unmanaged_credentials_only_at_the_declared_path() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("token");
+        let mut declarations = spec(path.clone());
+        let unrelated_path = root.join("unrelated");
+        let mut unrelated = spec(unrelated_path.clone()).tokens.remove(0);
+        unrelated.name = "unrelated".into();
+        declarations.tokens.push(unrelated);
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let rows = session.pending_managed_tokens().await.unwrap();
+        let original = rows
+            .iter()
+            .find(|row| row.managed_name.as_deref() == Some("processor"))
+            .unwrap();
+        let unrelated = rows
+            .iter()
+            .find(|row| row.managed_name.as_deref() == Some("unrelated"))
+            .unwrap();
+        let mut other_path = original.clone();
+        other_path.id = "2".repeat(32);
+        other_path.managed_output_path = root.join("different").to_str().map(str::to_owned);
+        session
+            .create_managed_token(other_path.clone())
+            .await
+            .unwrap();
+        drop(session);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let truncated = &fs::read(&path).unwrap()[..10];
+        fs::write(&path, truncated).unwrap();
+        let file = File::open(&path).unwrap();
+        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
+        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to overwrite foreign-owned unmanaged file")
+        );
+        let revoked = store.token(&original.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some() && revoked.managed_cleaned_at.is_none());
+        for id in [&other_path.id, &unrelated.id] {
+            assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
+        }
+        assert_eq!(fs::read(&path).unwrap(), truncated);
+        let stat = fs::metadata(&path).unwrap();
+        assert_eq!(stat.ino(), file.metadata().unwrap().ino());
+        assert_eq!(stat.uid(), foreign.as_raw());
     }
 
     async fn postgres() -> (String, PgStore) {

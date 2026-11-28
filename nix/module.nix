@@ -47,11 +47,25 @@ self: {
   isInStore = parts: lib.length parts >= lib.length storeParts && lib.take (lib.length storeParts) parts == storeParts;
   isStrictPrefix = a: b: lib.length a < lib.length b && lib.take (lib.length a) b == a;
   validPathChars = path: builtins.match ".*[[:space:][:cntrl:]\"'\\\\%].*" path == null;
+  isReservedComponent = part:
+    part
+    == ".nexus-reconcile.lock"
+    || (lib.hasPrefix ".nexus-token-" part && lib.hasSuffix ".tmp" part);
+  isPrivateTmp = parts:
+    lib.take 1 parts
+    == ["tmp"]
+    || lib.take 2 parts == ["var" "tmp"];
   tokenPartLists = lib.mapAttrsToList (_: t: pathParts t.outputPath) cfg.workloadTokens;
   tokenParents = lib.unique (lib.concatMap (
       parts:
-        lib.optional (lib.length parts >= 2 && !(lib.elem ".." parts) && lib.all validPathChars parts)
-        ("/" + lib.concatStringsSep "/" (lib.init parts))
+        lib.optional (
+          lib.length parts
+          >= 2
+          && !(lib.elem ".." parts)
+          && lib.all validPathChars parts
+          && !(lib.any isReservedComponent parts)
+          && !(isPrivateTmp parts)
+        ) ("/" + lib.concatStringsSep "/" (lib.init parts))
     )
     tokenPartLists);
   reservedRoutes = ["healthz" "readyz" "admin" "auth" "api" "principals" "tokens" "method" "fonts"];
@@ -304,6 +318,14 @@ in {
           {
             assertion = validPathChars t.outputPath;
             message = "services.nexus.workloadTokens.${name}.outputPath must not contain whitespace, control characters, quotes, backslashes, or '%'.";
+          }
+          {
+            assertion = !(lib.any isReservedComponent (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must not use reserved Nexus internal filenames.";
+          }
+          {
+            assertion = !(isPrivateTmp (pathParts t.outputPath));
+            message = "services.nexus.workloadTokens.${name}.outputPath must not be under /tmp or /var/tmp because the service runs with PrivateTmp=true.";
           }
         ])
         cfg.workloadTokens);
