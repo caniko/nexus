@@ -3366,7 +3366,7 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
     fs::write(
         &spec_path,
         json!({ "tokens": [{
-            "name": "processor", "tracks": ["reviews"], "ttl_days": 1,
+            "name": "processor", "tracks": ["audits", "reviews"], "ttl_days": 1,
             "mode": "0400", "output_path": path,
         }]})
         .to_string(),
@@ -3434,7 +3434,7 @@ async fn assert_workload_post_rename_failure(rotation: bool) {
     for id in std::iter::once(id).chain(old.iter().map(|row| row.id.as_str())) {
         assert!(store.token(id).await.unwrap().unwrap().revoked_at.is_none());
     }
-    spec.tokens[0].tracks = vec!["reviews".into()];
+    spec.tokens[0].tracks.push("reviews".into());
     let pass = reconcile(&store, &config, &spec).await.unwrap();
     assert_eq!(
         (pass.minted, pass.kept, pass.revoked),
