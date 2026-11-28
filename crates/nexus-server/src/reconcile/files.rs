@@ -289,12 +289,14 @@ fn is_safe_parent_dir(stat: &fs::Stat, euid: u32) -> bool {
     FileType::from_raw_mode(stat.st_mode) == FileType::Directory
         && stat.st_uid == euid
         && stat.st_mode & 0o022 == 0
+        && (stat.st_mode & 0o100 != 0 || stat.st_mode & 0o011 == 0)
 }
 
 fn is_safe_ancestor_dir(stat: &fs::Stat, euid: u32) -> bool {
     FileType::from_raw_mode(stat.st_mode) == FileType::Directory
         && (stat.st_uid == 0 || stat.st_uid == euid)
         && (stat.st_mode & 0o022 == 0 || stat.st_mode & 0o1000 != 0)
+        && !(stat.st_uid == euid && stat.st_mode & 0o100 == 0 && stat.st_mode & 0o011 != 0)
 }
 
 fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLookup<'_>> {
@@ -322,9 +324,8 @@ fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLook
             _ => None,
         })
         .peekable();
-    let unsafe_parent =
-        "credential output directory must be owned by Nexus and not group- or world-writable";
-    let unsafe_ancestor = "credential output ancestor directory is writable by untrusted users";
+    let unsafe_parent = "credential output directory must be owned by Nexus and not group- or world-writable or searchable only by group/other";
+    let unsafe_ancestor = "credential output ancestor directory is writable by untrusted users or has unsafe ownership or search permissions";
     // Resolve each component relative to a pinned descriptor, never through a symlink.
     loop {
         let stat = fs::fstat(&dir)?;
@@ -358,18 +359,26 @@ fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLook
                 if matches!(error, Errno::LOOP | Errno::NOTDIR) {
                     return Ok(ParentLookup::Unsafe(contextual));
                 }
-                if error == Errno::ACCESS
-                    && let Ok(stat) = fs::statat(&dir, component, AtFlags::SYMLINK_NOFOLLOW)
-                {
-                    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-                        return Ok(ParentLookup::Unsafe(contextual));
-                    }
-                    if components.peek().is_none() {
-                        if !is_safe_parent_dir(&stat, euid) {
-                            return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_parent)));
+                if error == Errno::ACCESS {
+                    match fs::statat(&dir, component, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(child) => {
+                            if FileType::from_raw_mode(child.st_mode) != FileType::Directory {
+                                return Ok(ParentLookup::Unsafe(contextual));
+                            }
+                            if components.peek().is_none() {
+                                if !is_safe_parent_dir(&child, euid) {
+                                    return Ok(ParentLookup::Unsafe(anyhow::anyhow!(
+                                        unsafe_parent
+                                    )));
+                                }
+                            } else if !is_safe_ancestor_dir(&child, euid) {
+                                return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_ancestor)));
+                            }
                         }
-                    } else if !is_safe_ancestor_dir(&stat, euid) {
-                        return Ok(ParentLookup::Unsafe(anyhow::anyhow!(unsafe_ancestor)));
+                        Err(Errno::ACCESS) if stat.st_mode & 0o011 != 0 => {
+                            return Ok(ParentLookup::Unsafe(contextual));
+                        }
+                        Err(_) => {}
                     }
                 }
                 return Err(contextual);
@@ -396,6 +405,10 @@ fn parent_impl(path: &Path, create: bool, audit_only: bool) -> Result<ParentLook
 
 pub(super) fn staging_name(token_id: &str) -> String {
     format!(".nexus-token-{token_id}.tmp")
+}
+
+fn valid_staging_id(token_id: &str) -> bool {
+    token_id.len() == 32 && token_id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn safe_file(stat: &fs::Stat) -> bool {
@@ -438,7 +451,8 @@ impl Parent<'_> {
 
     pub(super) async fn lock_exclusive_timeout(&mut self, timeout: Duration) -> Result<()> {
         let mode = Mode::RUSR | Mode::WUSR;
-        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = File::from(
             fs::openat(&self.dir, DIR_LOCK_NAME, flags, mode)
                 .context("open credential directory lock")?,
@@ -497,6 +511,13 @@ impl Parent<'_> {
 
     pub(super) fn open_target(&self) -> Result<Target> {
         self.open_named(self.name)
+    }
+
+    pub(super) fn open_staging(&self, token_id: &str) -> Result<Target> {
+        if !valid_staging_id(token_id) {
+            return Ok(Target::Missing);
+        }
+        self.open_named(OsStr::new(&staging_name(token_id)))
     }
 
     fn open_named(&self, name: &OsStr) -> Result<Target> {
@@ -626,8 +647,7 @@ impl Parent<'_> {
 
     pub(super) fn clean_retired(&self, row: &Token) -> Result<()> {
         let staging = staging_name(&row.id);
-        let staging = (row.id.len() == 32 && row.id.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| OsStr::new(&staging));
+        let staging = valid_staging_id(&row.id).then(|| OsStr::new(&staging));
         for name in std::iter::once(self.name).chain(staging) {
             match self.open_named(name)? {
                 Target::Missing => {}

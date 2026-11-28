@@ -22,13 +22,20 @@ flake: let
         }
       ];
     }).config;
+  auditTrack = {
+    id = "audit";
+    kind = "audit";
+    title = "Audit";
+    short_title = "Audit";
+    description = "Audit uploads";
+  };
   settings = {
     tracks = [
-      {id = "audit";}
-      {
+      auditTrack
+      (auditTrack // {
         id = "disabled";
         enabled = false;
-      }
+      })
     ];
   };
   eval = tokens: evalWith settings tokens {};
@@ -84,7 +91,7 @@ in
   assert retiring.systemd.services ? nexus-workload-tokens-rotate;
   assert retiring.systemd.timers.nexus-workload-tokens.timerConfig == timer;
   assert failures (evalWith settings {audit = token;} {manageWorkloadTokens = false;}) != [];
-  assert failures (evalWith {tracks = [{id = "admin";}];} {} {}) != [];
+  assert failures (evalWith {tracks = [(auditTrack // {id = "admin";})];} {} {}) != [];
   assert rejects {Bad = token;};
   assert rejects {audit.tracks = [];};
   assert rejects {audit.tracks = ["unknown"];};

@@ -417,49 +417,83 @@ async fn audit_exposure(
         let _ = parent
             .lock_exclusive_timeout(Duration::from_millis(200))
             .await;
-        match parent.open_target() {
-            Ok(Target::ForeignUnsafe | Target::Hardlinked | Target::File { foreign: true, .. }) => {
-            }
-            Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {}
+        let published = parent.open_target();
+        let published_raw = match &published {
             Ok(Target::File {
                 file,
                 foreign: false,
-            }) => {
-                let raw = files::read(&file).ok().flatten();
-                let matched = raw
-                    .as_deref()
-                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
-                for row in rows {
-                    let name = row
-                        .managed_name
-                        .as_deref()
-                        .context("missing managed token name")?;
-                    if decl_by_name[name]
-                        .permissions
-                        .requires_rotation(&file)
-                        .unwrap_or(true)
-                    {
-                        revoke_active(session, row, summary).await?;
-                        if matched.as_ref().is_some_and(|(_, id, digest)| {
-                            row.id == *id && token_matches(&row.digest, digest)
-                        }) {
-                            cleanup.push(row.clone());
-                        }
-                    }
+            }) => files::read(file).ok().flatten(),
+            _ => None,
+        };
+        let published_claim = published_raw
+            .as_deref()
+            .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
+        for row in rows {
+            if target_is_exposed(&published, row, decl_by_name) {
+                revoke_active(session, row, summary).await?;
+                if !matches!(published, Ok(Target::File { foreign: false, .. }))
+                    || published_claim.as_ref().is_some_and(|(_, id, digest)| {
+                        row.id == *id && token_matches(&row.digest, digest)
+                    })
+                {
+                    cleanup.push(row.clone());
                 }
                 continue;
             }
-            _ => continue,
-        }
-        for row in rows {
-            revoke_active(session, row, summary).await?;
-            cleanup.push(row.clone());
+            let staging = parent.open_staging(&row.id);
+            if target_is_exposed(&staging, row, decl_by_name) {
+                revoke_active(session, row, summary).await?;
+                let can_clean = match staging {
+                    Ok(Target::File {
+                        file,
+                        foreign: false,
+                    }) => files::read(&file)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
+                        .is_some_and(|(_, id, digest)| {
+                            row.id == id && token_matches(&row.digest, &digest)
+                        }),
+                    _ => true,
+                };
+                if can_clean {
+                    cleanup.push(row.clone());
+                }
+            }
         }
     }
     for rows in active.values_mut() {
         rows.retain(|row| row.revoked_at.is_none());
     }
     Ok(())
+}
+
+fn target_is_exposed(
+    target: &Result<Target>,
+    row: &Token,
+    decl_by_name: &HashMap<&str, &Declaration>,
+) -> bool {
+    match target {
+        Ok(Target::ForeignUnsafe | Target::Hardlinked | Target::File { foreign: true, .. }) => true,
+        Ok(Target::Unreadable(stat)) => files::stat_is_exposed(stat),
+        Ok(Target::File {
+            file,
+            foreign: false,
+        }) => requires_rotation(row, file, decl_by_name),
+        _ => false,
+    }
+}
+
+fn requires_rotation(
+    row: &Token,
+    file: &fs::File,
+    decl_by_name: &HashMap<&str, &Declaration>,
+) -> bool {
+    row.managed_name
+        .as_deref()
+        .and_then(|name| decl_by_name.get(name))
+        .is_none_or(|owner| owner.permissions.requires_rotation(file).unwrap_or(true))
 }
 
 async fn revoke_path(
@@ -483,10 +517,7 @@ async fn revoke_exposed_at_path(
     summary: &mut ReconcileSummary,
 ) -> Result<bool> {
     revoke_matching_at_path(session, path, older, remaining, summary, |row| {
-        row.managed_name
-            .as_deref()
-            .and_then(|name| decl_by_name.get(name))
-            .is_none_or(|owner| owner.permissions.requires_rotation(file).unwrap_or(true))
+        requires_rotation(row, file, decl_by_name)
     })
     .await
 }
@@ -557,30 +588,12 @@ async fn cutover(
         }
     };
     if let Err(error) = parent.lock_exclusive().await {
-        match parent.open_target() {
-            Ok(Target::ForeignUnsafe | Target::Hardlinked | Target::File { foreign: true, .. }) => {
-                revoke_path(session, path, older, remaining, summary).await?;
-            }
-            Ok(Target::Unreadable(stat)) if files::stat_is_exposed(&stat) => {
-                revoke_path(session, path, older, remaining, summary).await?;
-            }
-            Ok(Target::File {
-                file,
-                foreign: false,
-            }) => {
-                revoke_exposed_at_path(
-                    session,
-                    path,
-                    &file,
-                    decl_by_name,
-                    older,
-                    remaining,
-                    summary,
-                )
-                .await?;
-            }
-            _ => {}
-        }
+        let published = parent.open_target();
+        revoke_matching_at_path(session, path, older, remaining, summary, |row| {
+            target_is_exposed(&published, row, decl_by_name)
+                || target_is_exposed(&parent.open_staging(&row.id), row, decl_by_name)
+        })
+        .await?;
         return Err(error);
     }
     let mut replaced_foreign = None;

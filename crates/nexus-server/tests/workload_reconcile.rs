@@ -56,6 +56,7 @@ async fn workload_rejects_oversized_credentials_before_mutations() {
 mod linux {
     use std::{
         fs::{self, File, OpenOptions},
+        io::Write,
         os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
@@ -360,6 +361,14 @@ mod linux {
         check_exposed_bearer_in_parent(0o111, true).await;
     }
 
+    #[tokio::test]
+    async fn workload_revokes_when_only_group_or_other_can_search() {
+        for mode in [0o411, 0o611, 0o011, 0o055] {
+            check_exposed_bearer_in_parent(mode, false).await;
+        }
+        check_exposed_bearer_in_parent(0o411, true).await;
+    }
+
     async fn check_exposed_bearer_in_parent(mode: u32, ancestor: bool) {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
@@ -376,20 +385,23 @@ mod linux {
         let alpha_bearer = fs::read(&alpha).unwrap();
         let bravo_bearer = fs::read(&bravo).unwrap();
         fs::set_permissions(&alpha, fs::Permissions::from_mode(0o644)).unwrap();
+        let alpha_file = File::open(&alpha).unwrap();
         fs::set_permissions(&dir_a, fs::Permissions::from_mode(mode)).unwrap();
-        if mode != 0o777 && fs::read_dir(&dir_a).is_ok() {
+        if (mode & 0o100 == 0 && File::open(&alpha).is_ok())
+            || (mode & 0o400 == 0 && fs::read_dir(&dir_a).is_ok())
+        {
             fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
             return; // DAC override would bypass the permission check.
         }
         let dir_before = fs::metadata(&dir_a).unwrap();
-        let file_before = fs::metadata(&alpha).unwrap();
+        let file_before = alpha_file.metadata().unwrap();
 
         let result = reconcile(&store, &config, &declarations).await;
         let dir_after = fs::metadata(&dir_a);
-        let file_after = fs::metadata(&alpha);
+        let file_after = alpha_file.metadata();
         fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::metadata(&alpha).unwrap().ino(), file_before.ino());
         let error = result.unwrap_err().to_string();
         let reason = match (mode, ancestor) {
             (0o111, _) => "open credential output directory without following symlinks",
@@ -416,6 +428,7 @@ mod linux {
         assert!(fs::read(&alpha).unwrap() == alpha_bearer);
         assert!(fs::read(&bravo).unwrap() == bravo_bearer);
 
+        fs::set_permissions(&alpha, fs::Permissions::from_mode(0o600)).unwrap();
         let pass = reconcile(&store, &config, &declarations).await.unwrap();
         assert_eq!((pass.minted, pass.kept), (1, 1));
         assert!(fs::read(&alpha).unwrap() != alpha_bearer);
@@ -551,6 +564,56 @@ mod linux {
             let stat = fs::metadata(&p1).unwrap();
             assert_eq!((stat.ino(), stat.mode() & 0o777), (inode, 0o440));
             assert!(fs::read(&p1).unwrap() == bearer);
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_cleans_exposed_crash_staging_even_when_cutover_is_blocked() {
+        for moving in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let p1 = root.join("p1");
+            let mut alpha = named("alpha", p1.clone());
+            alpha.mode = Some("0440".into());
+            let mut declarations = ReconcileSpec {
+                tokens: vec![alpha],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await.pop().unwrap();
+            let staging = root.join(format!(".nexus-token-{}.tmp", old.id));
+            fs::rename(&p1, &staging).unwrap();
+            assert_eq!(fs::metadata(&staging).unwrap().mode() & 0o777, 0o440);
+            let mut unmanaged = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p1)
+                .unwrap();
+            unmanaged.write_all(b"unmanaged").unwrap();
+            let before = unmanaged.metadata().unwrap();
+            declarations.tokens[0].mode = Some("0400".into());
+            if moving {
+                fs::write(root.join("blocked"), "").unwrap();
+                declarations.tokens[0].output_path = root.join("blocked/p2");
+            }
+
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("reconcile workload token alpha:")
+            );
+            let current = store.token(&old.id).await.unwrap().unwrap();
+            assert!(current.revoked_at.is_some() && current.managed_cleaned_at.is_some());
+            assert_eq!(
+                fs::symlink_metadata(&staging).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(&p1).unwrap(), b"unmanaged");
+            let after = fs::metadata(&p1).unwrap();
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
         }
     }
 
