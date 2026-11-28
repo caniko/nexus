@@ -117,12 +117,22 @@ every six hours, with up to 15 minutes of jitter. By default, one-day
 credentials rotate when 12 hours or less remain. Longer-lived credentials
 rotate at one third of their lifetime rounded down to whole days
 (at least one day and at most seven). Removing a declaration revokes its
-credential. Custom output parents must already exist, be owned by Nexus,
-and not be group- or world-writable. If you move or retire a token outside
-`/var/lib/nexus/tokens`, keep its former parent in `serviceConfig.ReadWritePaths`
-for both `nexus-workload-tokens` and `nexus-workload-tokens-rotate` until the
-old file is removed. Prefix the path with `-` so a missing directory does not
-prevent systemd from starting the reconciler for other workloads.
+credential.
+
+On NixOS, the module initializes `/var/lib/nexus` with mode `0711` only if it
+does not already exist. Reconciliation preserves an existing stricter mode
+such as `0700`. To let consumer groups reach tokens beneath that directory,
+explicitly grant traversal with `chmod 0711 /var/lib/nexus`.
+
+Custom output parents must already exist, be owned by Nexus, and not be
+group- or world-writable. If you move or retire a token outside `/var/lib/nexus`,
+keep its former parent in `serviceConfig.ReadWritePaths` on both
+`nexus-workload-tokens` and `nexus-workload-tokens-rotate` until the old file
+is removed. Prefix the path with `-` so a missing directory does not block
+reconciliation for other workloads. If Nexus needed the token's former
+`group` to traverse a group-restricted ancestor of that path, keep that group
+in `serviceConfig.SupplementaryGroups` on both services until the old file is
+removed.
 
 Without NixOS, run `nexus-server db migrate` and then
 `nexus-server tokens reconcile --spec /etc/nexus/workload-tokens.toml` with

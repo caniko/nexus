@@ -57,6 +57,7 @@ flake: let
   builtinsToken = {audit.tracks = ["audits" "reviews"];};
   unit = config.systemd.services.nexus-workload-tokens;
   rotate = config.systemd.services.nexus-workload-tokens-rotate;
+  stateUnit = config.systemd.services.nexus-workload-tokens-state;
   timer = config.systemd.timers.nexus-workload-tokens.timerConfig;
   failures = c: lib.filter (a: !a.assertion && lib.hasInfix "services.nexus" a.message) c.assertions;
   rejects = tokens: failures (eval tokens) != [];
@@ -71,27 +72,39 @@ in
   assert failures (evalWith {tracks = [];} builtinsToken {}) == [];
   assert failures (evalWith {} {audit.tracks = ["unknown"];} {}) != [];
   assert unit.serviceConfig.ProtectSystem == "strict";
-  assert unit.serviceConfig.ReadWritePaths == ["-/run/keys/nexus-custom"];
+  assert unit.serviceConfig.ReadWritePaths == ["-/var/lib/nexus" "-/run/keys/nexus-custom"];
   assert unit.serviceConfig.SupplementaryGroups == ["test-uploader"];
-  assert unit.serviceConfig.StateDirectory == ["nexus"];
-  assert unit.serviceConfig.StateDirectoryMode == "0711";
+  assert !(unit.serviceConfig ? StateDirectory);
+  assert !(unit.serviceConfig ? StateDirectoryMode);
   assert unit.serviceConfig.RemainAfterExit;
   assert lib.elem "nexus-migrate.service" unit.requires;
+  assert lib.elem "nexus-workload-tokens-state.service" unit.requires;
+  assert lib.elem "nexus-workload-tokens-state.service" unit.after;
   assert lib.elem "nexus.service" unit.before;
   assert lib.hasInfix "tokens reconcile --spec " unit.serviceConfig.ExecStart;
   assert unit.environment.NEXUS_UPLOAD_SCOPE == "audit:write";
-  assert rotate.serviceConfig.StateDirectory == ["nexus"];
+  assert !(rotate.serviceConfig ? StateDirectory);
+  assert !(rotate.serviceConfig ? StateDirectoryMode);
+  assert lib.elem "nexus-workload-tokens-state.service" rotate.requires;
+  assert lib.elem "nexus-workload-tokens-state.service" rotate.after;
   assert !(rotate.serviceConfig.RemainAfterExit or false);
+  assert stateUnit.unitConfig.ConditionPathExists == "!/var/lib/nexus";
+  assert stateUnit.unitConfig.ConditionPathIsSymbolicLink == "!/var/lib/nexus";
+  assert stateUnit.serviceConfig.StateDirectory == ["nexus"];
+  assert stateUnit.serviceConfig.StateDirectoryMode == "0711";
+  assert stateUnit.serviceConfig.RestrictAddressFamilies == "none";
   assert timer.Unit == "nexus-workload-tokens-rotate.service";
   assert timer.OnCalendar == "*-*-* 00/6:00:00" && timer.Persistent && timer.RandomizedDelaySec == "15m";
   assert !empty.services.nexus.manageWorkloadTokens;
   assert !(empty.systemd.services ? nexus-workload-tokens);
   assert !(empty.systemd.services ? nexus-workload-tokens-rotate);
+  assert !(empty.systemd.services ? nexus-workload-tokens-state);
   assert !(empty.systemd.timers ? nexus-workload-tokens);
   assert config.services.nexus.manageWorkloadTokens;
   assert failures retiring == [];
   assert retiring.systemd.services.nexus-workload-tokens.serviceConfig.RemainAfterExit;
   assert retiring.systemd.services ? nexus-workload-tokens-rotate;
+  assert retiring.systemd.services ? nexus-workload-tokens-state;
   assert retiring.systemd.timers.nexus-workload-tokens.timerConfig == timer;
   assert failures (evalWith settings {audit = token;} {manageWorkloadTokens = false;}) != [];
   assert failures (evalWith {tracks = [(auditTrack // {id = "admin";})];} {} {}) != [];
@@ -126,7 +139,7 @@ in
   assert lib.all (outputPath: let
     invalid = eval {audit = token // {inherit outputPath;};};
   in
-    failures invalid != [] && invalid.systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths == [])
+    failures invalid != [] && invalid.systemd.services.nexus-workload-tokens.serviceConfig.ReadWritePaths == ["-/var/lib/nexus"])
   [
     "/var/lib/nexus/tokens/.nexus-reconcile.lock"
     "/var/lib/nexus/tokens/.nexus-token-abc.tmp"

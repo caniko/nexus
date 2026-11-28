@@ -106,10 +106,10 @@ self: {
       common
       // {
         Type = "oneshot";
-        StateDirectory = ["nexus"];
-        StateDirectoryMode = "0711";
         SupplementaryGroups = lib.unique (lib.filter (g: g != user) (lib.mapAttrsToList (_: t: t.group) cfg.workloadTokens));
-        ReadWritePaths = map (p: "-${p}") (lib.filter (p: p != "/var/lib/nexus" && !lib.hasPrefix "/var/lib/nexus/" p) tokenParents);
+        ReadWritePaths =
+          ["-/var/lib/nexus"]
+          ++ map (p: "-${p}") (lib.filter (p: p != "/var/lib/nexus" && !lib.hasPrefix "/var/lib/nexus/" p) tokenParents);
         ExecStart = "${lib.getExe cfg.package} tokens reconcile --spec ${tokenSpec}";
       };
   };
@@ -369,11 +369,28 @@ in {
           ExecStart = "${lib.getExe cfg.package} db migrate";
         };
     };
+    systemd.services.nexus-workload-tokens-state = mkIf cfg.manageWorkloadTokens {
+      description = "Initialize Nexus workload credential state directory";
+      before = ["nexus-workload-tokens.service" "nexus-workload-tokens-rotate.service"];
+      unitConfig = {
+        ConditionPathExists = "!/var/lib/nexus";
+        ConditionPathIsSymbolicLink = "!/var/lib/nexus";
+      };
+      serviceConfig =
+        common
+        // {
+          Type = "oneshot";
+          StateDirectory = ["nexus"];
+          StateDirectoryMode = "0711";
+          RestrictAddressFamilies = "none";
+          ExecStart = "${pkgs.coreutils}/bin/true";
+        };
+    };
     systemd.services.nexus-workload-tokens = mkIf cfg.manageWorkloadTokens (tokenService
       // {
         description = "Reconcile Nexus workload credentials";
-        after = ["nexus-migrate.service"];
-        requires = ["nexus-migrate.service"];
+        after = ["nexus-migrate.service" "nexus-workload-tokens-state.service"];
+        requires = ["nexus-migrate.service" "nexus-workload-tokens-state.service"];
         before = ["nexus.service"];
         wantedBy = ["multi-user.target"];
         restartTriggers = [tokenSpec cfg.package] ++ lib.optional hasSettings configFile;
@@ -382,8 +399,8 @@ in {
     systemd.services.nexus-workload-tokens-rotate = mkIf cfg.manageWorkloadTokens (tokenService
       // {
         description = "Rotate Nexus workload credentials";
-        after = ["nexus-migrate.service" "nexus-workload-tokens.service"];
-        requires = ["nexus-migrate.service"];
+        after = ["nexus-migrate.service" "nexus-workload-tokens-state.service" "nexus-workload-tokens.service"];
+        requires = ["nexus-migrate.service" "nexus-workload-tokens-state.service"];
       });
     systemd.timers.nexus-workload-tokens = mkIf cfg.manageWorkloadTokens {
       wantedBy = ["timers.target"];
