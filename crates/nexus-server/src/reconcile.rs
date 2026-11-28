@@ -628,9 +628,13 @@ async fn cutover(
                         older.revoked_at = row.revoked_at;
                     }
                 }
-                if !same_owner && owner_decl.is_some() && row.revoked_at.is_none() {
+                if !same_owner
+                    && row.revoked_at.is_none()
+                    && let Some(owner) = owner_decl
+                {
                     anyhow::bail!(
-                        "refusing to overwrite active managed credential of workload {actual_name} at workload credential output path"
+                        "refusing to overwrite active managed credential of workload {} at workload credential output path",
+                        owner.name
                     );
                 }
                 if !foreign
