@@ -568,6 +568,38 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn workload_rotates_group_writable_credentials_for_the_authorized_group() {
+        let root = tempfile::tempdir().unwrap();
+        let p1 = root.path().canonicalize().unwrap().join("p1");
+        let mut alpha = named("alpha", p1.clone());
+        alpha.mode = Some("0440".into());
+        let declarations = ReconcileSpec {
+            tokens: vec![alpha],
+        };
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+        let old = rows(&store).await.pop().unwrap();
+        let bearer = fs::read(&p1).unwrap();
+        let old_file = File::open(&p1).unwrap();
+        let before = old_file.metadata().unwrap();
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o660)).unwrap();
+
+        let summary = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((summary.minted, summary.revoked), (1, 1));
+        let current = rows(&store).await;
+        assert_eq!(current.len(), 1);
+        assert_ne!(current[0].id, old.id);
+        assert!(current[0].revoked_at.is_none());
+        let revoked = store.token(&old.id).await.unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some());
+        let after = fs::metadata(&p1).unwrap();
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!((after.gid(), after.mode() & 0o777), (before.gid(), 0o440));
+        assert_ne!(fs::read(&p1).unwrap(), bearer);
+    }
+
+    #[tokio::test]
     async fn workload_cleans_exposed_crash_staging_even_when_cutover_is_blocked() {
         for moving in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -614,6 +646,50 @@ mod linux {
             assert_eq!(fs::read(&p1).unwrap(), b"unmanaged");
             let after = fs::metadata(&p1).unwrap();
             assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+        }
+    }
+
+    #[tokio::test]
+    async fn workload_cleans_private_staging_beside_an_exposed_blocking_output() {
+        for (mode, hardlinked, expected_error) in [
+            (0o644, false, "unmanaged file"),
+            (0o400, true, "output is a hardlinked regular file"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let p1 = root.join("p1");
+            let declarations = ReconcileSpec {
+                tokens: vec![named("alpha", p1.clone())],
+            };
+            let store = MemoryStore::default();
+            let config = NexusConfig::default();
+            reconcile(&store, &config, &declarations).await.unwrap();
+            let old = rows(&store).await.pop().unwrap();
+            let staging = root.join(format!(".nexus-token-{}.tmp", old.id));
+            fs::rename(&p1, &staging).unwrap();
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::write(&p1, b"unmanaged").unwrap();
+            fs::set_permissions(&p1, fs::Permissions::from_mode(mode)).unwrap();
+            if hardlinked {
+                fs::hard_link(&p1, root.join("alias")).unwrap();
+            }
+            let before = fs::metadata(&p1).unwrap();
+
+            let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error:#}");
+            let current = store.token(&old.id).await.unwrap().unwrap();
+            assert!(current.revoked_at.is_some());
+            assert_eq!(current.managed_cleaned_at.is_none(), hardlinked);
+            assert_eq!(
+                fs::symlink_metadata(&staging).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(fs::read(&p1).unwrap(), b"unmanaged");
+            let after = fs::metadata(&p1).unwrap();
+            assert_eq!(
+                (after.ino(), after.mode(), after.nlink()),
+                (before.ino(), before.mode(), before.nlink())
+            );
         }
     }
 

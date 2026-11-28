@@ -114,8 +114,8 @@ impl Permissions {
     ) -> bool {
         uid != euid
             || has_acl
-            || mode & 0o007 != 0
-            || (mode & 0o070 != 0 && (!self.mode.contains(Mode::RGRP) || gid != self.gid.as_raw()))
+            || mode & 0o7037 != 0
+            || (mode & 0o040 != 0 && (!self.mode.contains(Mode::RGRP) || gid != self.gid.as_raw()))
     }
 
     pub(super) fn apply(self, file: &File) -> Result<()> {
@@ -648,40 +648,54 @@ impl Parent<'_> {
     pub(super) fn clean_retired(&self, row: &Token) -> Result<()> {
         let staging = staging_name(&row.id);
         let staging = valid_staging_id(&row.id).then(|| OsStr::new(&staging));
+        let mut first_error = None;
+        let mut removed = false;
         for name in std::iter::once(self.name).chain(staging) {
-            match self.open_named(name)? {
-                Target::Missing => {}
-                Target::Unsafe | Target::Hardlinked => {
-                    anyhow::bail!("preserving unsafe retired workload credential output")
-                }
-                Target::ForeignUnsafe => {
-                    anyhow::bail!(
-                        "preserving unsafe foreign-owned retired workload credential output"
-                    )
-                }
-                Target::Unreadable(_) => {
-                    anyhow::bail!("preserving unreadable retired workload credential output")
-                }
-                Target::File { foreign: true, .. } => {
-                    anyhow::bail!("preserving foreign-owned retired workload credential output")
-                }
-                Target::File {
-                    file,
-                    foreign: false,
-                } => {
-                    if read(&file)?.is_some_and(|raw| {
-                        any_token_claim(raw.trim_end_matches(['\r', '\n'])).is_some_and(
-                            |(_, id, digest)| id == row.id && token_matches(&row.digest, &digest),
-                        )
-                    }) {
-                        self.ensure_target(name, Some(&file), true)?;
-                        fs::unlinkat(&self.dir, name, AtFlags::empty())
-                            .context("remove retired workload credential")?;
-                    }
+            match self.clean_named(name, row) {
+                Ok(unlinked) => removed |= unlinked,
+                Err(error) => {
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        self.sync()
+        if (removed || first_error.is_none())
+            && let Err(error) = self.sync()
+        {
+            first_error.get_or_insert(error);
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn clean_named(&self, name: &OsStr, row: &Token) -> Result<bool> {
+        let file = match self.open_named(name)? {
+            Target::Missing => return Ok(false),
+            Target::Unsafe | Target::Hardlinked => {
+                anyhow::bail!("preserving unsafe retired workload credential output")
+            }
+            Target::ForeignUnsafe => {
+                anyhow::bail!("preserving unsafe foreign-owned retired workload credential output")
+            }
+            Target::Unreadable(_) => {
+                anyhow::bail!("preserving unreadable retired workload credential output")
+            }
+            Target::File { foreign: true, .. } => {
+                anyhow::bail!("preserving foreign-owned retired workload credential output")
+            }
+            Target::File {
+                file,
+                foreign: false,
+            } => file,
+        };
+        if !read(&file)?.is_some_and(|raw| {
+            any_token_claim(raw.trim_end_matches(['\r', '\n']))
+                .is_some_and(|(_, id, digest)| id == row.id && token_matches(&row.digest, &digest))
+        }) {
+            return Ok(false);
+        }
+        self.ensure_target(name, Some(&file), true)?;
+        fs::unlinkat(&self.dir, name, AtFlags::empty())
+            .context("remove retired workload credential")?;
+        Ok(true)
     }
 }
 
@@ -764,6 +778,20 @@ fn wrong_credential_owner_requires_rotation() {
     assert!(!permissions.mode_requires_rotation(1000, 1000, 0o440, 42, false));
     assert!(!permissions.mode_matches(1001, 1000, 0o440, 42, false));
     assert!(permissions.mode_requires_rotation(1001, 1000, 0o440, 42, false));
+}
+
+#[test]
+fn credential_rotation_disallows_extra_group_and_special_bits() {
+    let permissions = Permissions {
+        mode: Mode::from_bits_truncate(0o440),
+        gid: Gid::from_raw(42),
+    };
+    for mode in [0o400, 0o600, 0o440, 0o640] {
+        assert!(!permissions.mode_requires_rotation(1000, 1000, mode, 42, false));
+    }
+    for bit in [0o001, 0o002, 0o004, 0o010, 0o020, 0o1000, 0o2000, 0o4000] {
+        assert!(permissions.mode_requires_rotation(1000, 1000, 0o640 | bit, 42, false));
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

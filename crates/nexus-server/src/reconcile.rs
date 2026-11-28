@@ -429,37 +429,35 @@ async fn audit_exposure(
             .as_deref()
             .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])));
         for row in rows {
-            if target_is_exposed(&published, row, decl_by_name) {
-                revoke_active(session, row, summary).await?;
-                if !matches!(published, Ok(Target::File { foreign: false, .. }))
-                    || published_claim.as_ref().is_some_and(|(_, id, digest)| {
-                        row.id == *id && token_matches(&row.digest, digest)
-                    })
-                {
-                    cleanup.push(row.clone());
-                }
+            let staging = parent.open_staging(&row.id);
+            let published_exposed = target_is_exposed(&published, row, decl_by_name);
+            let staging_exposed = target_is_exposed(&staging, row, decl_by_name);
+            if !published_exposed && !staging_exposed {
                 continue;
             }
-            let staging = parent.open_staging(&row.id);
-            if target_is_exposed(&staging, row, decl_by_name) {
-                revoke_active(session, row, summary).await?;
-                let can_clean = match staging {
-                    Ok(Target::File {
-                        file,
-                        foreign: false,
-                    }) => files::read(&file)
-                        .ok()
-                        .flatten()
-                        .as_deref()
-                        .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
-                        .is_some_and(|(_, id, digest)| {
-                            row.id == id && token_matches(&row.digest, &digest)
-                        }),
-                    _ => true,
-                };
-                if can_clean {
-                    cleanup.push(row.clone());
-                }
+            revoke_active(session, row, summary).await?;
+            let clean_published = published_exposed
+                && (!matches!(published, Ok(Target::File { foreign: false, .. }))
+                    || published_claim.as_ref().is_some_and(|(_, id, digest)| {
+                        row.id == *id && token_matches(&row.digest, digest)
+                    }));
+            let clean_staging = match staging {
+                Ok(Target::Missing) | Err(_) => false,
+                Ok(Target::File {
+                    file,
+                    foreign: false,
+                }) => files::read(&file)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
+                    .is_some_and(|(_, id, digest)| {
+                        row.id == id && token_matches(&row.digest, &digest)
+                    }),
+                _ => true,
+            };
+            if clean_published || clean_staging {
+                cleanup.push(row.clone());
             }
         }
     }
