@@ -10,17 +10,18 @@ require certificate verification against the upstream hostname and trusted
 CA, and restrict upstream access to the ingress (prefer mutual TLS). The
 upstream proxy alone can forward over loopback to Nexus.
 
-Do not use an unencrypted relay, even as a fallback on a private LAN: session
-cookies, bearer tokens, and embargoed bundles all transit this hop. Never
-disable certificate verification or expose the bare application port on
-another interface. Do not log authorization headers, cookies, or upload
-bodies at either proxy.
+Never use an unencrypted relay, even as a private LAN fallback: this hop
+carries session cookies, bearer tokens, and embargoed bundles. Never disable
+certificate verification or expose the bare application port on another
+interface. Do not log authorization headers, cookies, or upload bodies at
+either proxy.
 
 ## PostgreSQL
 
-Create the `nexus` role and database, with the role owning only that database.
+Create the `nexus` role and database; give the role ownership of that database
+only.
 Run Nexus and its migration unit as the matching unprivileged `nexus` OS user.
-Use a local Unix socket and order the `pg_hba.conf` rule before broader rules:
+Use a local Unix socket and put this `pg_hba.conf` rule before broader rules:
 
 ```text
 local nexus nexus peer
@@ -37,7 +38,7 @@ created by pre-release Nexus builds.
 
 ## OpenID Connect
 
-Set `NEXUS_OIDC_ISSUER` to the exact discovery issuer, including any trailing
+Set `NEXUS_OIDC_ISSUER` to the exact discovery issuer, retaining any trailing
 slash. Register two clients:
 
 - **Browser:** authorization code with PKCE (S256); set the exact callback to
@@ -52,9 +53,9 @@ cookies and do not enable the local insecure-cookie switch.
 
 ## systemd credentials
 
-Store secrets outside the repository and the Nix store. Create a stable
-session key of at least 32 random bytes. If the browser client is confidential,
-provide its secret separately. Give the service credentials at runtime:
+Keep secrets out of the repository and Nix store. Create a stable session key
+of at least 32 random bytes. If the browser client is confidential, provide
+its secret separately. Load the service credentials at runtime:
 
 ```ini
 [Service]
@@ -65,10 +66,9 @@ LoadCredential=session_key:/etc/nexus/credentials/session_key
 # LoadCredential=oidc_client_secret:/etc/nexus/credentials/oidc_client_secret
 ```
 
-The server reads those names from `CREDENTIALS_DIRECTORY`. Alternatively it
-accepts explicit paths through `NEXUS_SESSION_KEY_FILE` and
-`NEXUS_OIDC_CLIENT_SECRET_FILE`. Do not pass the secret values as environment
-variables or command-line arguments.
+The server reads those names from `CREDENTIALS_DIRECTORY` or accepts explicit
+paths via `NEXUS_SESSION_KEY_FILE` and `NEXUS_OIDC_CLIENT_SECRET_FILE`. Do not
+pass secret values as environment variables or command-line arguments.
 
 ## `nexus.toml`
 
@@ -79,23 +79,23 @@ corresponding environment variables, which override TOML. Keep database
 passwords, OIDC secrets, and tokens out of TOML.
 
 If you omit tracks, the standard build serves `reviews` (DANDI, with
-disclosure) and `audits` (manifest and Markdown report). Track IDs appear in
-public, upload, and reviewer URLs; keep IDs stable after publishing. The
-reviewer console can mint workload tokens restricted to track IDs, subject
-IDs, or both. A token restricted to subjects cannot upload a subjectless
-audit bundle. Tokens default to the `nxs_` prefix.
+disclosure) and `audits` (manifest and Markdown report). Keep track IDs
+stable after publishing: they appear in public, upload, and reviewer URLs.
+The reviewer console can mint workload tokens restricted to track IDs,
+subject IDs, or both. Subject-restricted tokens cannot upload subjectless
+audit bundles. Tokens default to the `nxs_` prefix.
 
 Set `NEXUS_OTLP_ENDPOINT` to the collector's HTTP/protobuf traces URL
-(for example `https://collector.example.org/v1/traces`). Without an endpoint,
-Nexus logs locally. Export requires the `otlp` build feature, enabled by
-default. Use `RUST_LOG` to control verbosity.
+(e.g. `https://collector.example.org/v1/traces`). Without an endpoint, Nexus
+logs locally. Export requires the default-enabled `otlp` build feature. Use
+`RUST_LOG` to control verbosity.
 
 `NEXUS_RATE_LIMIT_RPS` (default 50) and `NEXUS_RATE_LIMIT_BURST` (default 100)
 set one request budget per server process. `/healthz` and `/readyz` are exempt.
 If clients need separate quotas, configure them at the ingress.
 
-Before opening ingress, verify `/readyz` both locally and through HTTPS, verify
-login and a restricted upload, and confirm that the upload is not public.
+Before opening ingress, verify that `/readyz` succeeds locally and through
+HTTPS, login works, and a restricted upload succeeds and remains private.
 
 ## Managed workload tokens
 
@@ -157,16 +157,15 @@ without touching tokens minted in the reviewer console.
 ## Static publication
 
 `nexus build --config nexus.toml --store ./store --out ./dist` writes the public
-site into a new or empty directory. Publish the whole directory at the root of
-`site.public_origin`; the site uses root-relative links. An export does not
-include the reviewer console or live search controls. If rendering fails,
-discard the partial tree.
-Use a stable source during an export rather than publishing or withdrawing
+site to a new or empty directory. Publish the whole directory at the root of
+`site.public_origin`; links are root-relative. The export omits the reviewer
+console and live search controls. If rendering fails, discard the partial
+tree. Keep the source stable during export: do not publish or withdraw
 records concurrently.
 
-Artifact files are byte-for-byte copies under SHA-256 names. The live server
-forces these files to download. A static host must do the same, without sniffing
-them as HTML or SVG. Verify that behavior on the deployed origin before
-publishing untrusted artifacts. If the host cannot enforce downloads, use the
-live server instead. The static HTML includes a CSP meta tag; only a host
-response header can enforce `frame-ancestors`.
+Artifacts are byte-for-byte copies with SHA-256 names. The live server forces
+downloads. A static host must do the same without sniffing artifacts as HTML
+or SVG. Verify this on the deployed origin before publishing untrusted
+artifacts. If the host cannot enforce downloads, use the live server instead.
+The static HTML includes a CSP meta tag; only a host response header can
+enforce `frame-ancestors`.

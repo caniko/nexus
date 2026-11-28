@@ -11,11 +11,11 @@ The dynamic server accepts private uploads and gives reviewers control over
 publication. The CLI can publish a curated local store as a static site with
 no server or client-side JavaScript.
 
-The core is split into modular bricks: shared review types, the DANDI/Sorrel
-wire contract, configurable audits, and coordinated disclosure. Audit bundles
-verify the canonical manifest and each artifact with SHA-256. The canonical
-manifest is the envelope, not a self-hashed artifact. Uploads are private by
-default; posting a disclosure record does not contact anyone or publish it.
+The core is split into modules for shared review types, the DANDI/Sorrel wire
+contract, configurable audits, and coordinated disclosure. Audit bundle
+verification checks the canonical manifest and each artifact with SHA-256.
+The manifest is the envelope, not a self-hashed artifact. Uploads default to
+private; posting a disclosure record neither contacts anyone nor publishes it.
 
 ## Configuration
 
@@ -59,12 +59,12 @@ metric_tables = ["tables/quality.csv", "tables/summary.json"]
 
 Audit tracks always require the v1 `manifest.json` envelope, `report.md`, and
 every configured metric table. Use `report_md`, `metrics_csv`, and
-`metrics_json` for those artifact kinds. Additional optional attachments must
-use a kind allowed by the track.
+`metrics_json` for those artifact kinds. Optional attachments must use a kind
+the track allows.
 
 ## CLI
 
-Both `nexus` and `nexus-upload` accept the same commands:
+`nexus` and `nexus-upload` accept the same commands:
 
 ```sh
 nexus login --config nexus.toml
@@ -75,23 +75,23 @@ nexus upload-audit --config nexus.toml --track quality-audit ./audit-bundle
 nexus build --config nexus.toml --store ./public-bundles --out ./site
 ```
 
-Use `NEXUS_CONFIG` instead of `--config` if you use the same file regularly.
+Set `NEXUS_CONFIG` instead of repeating `--config` for the same file.
 For remote commands, `--remote` overrides `NEXUS_PUBLIC_URL` and
 `site.public_origin`. For `login`, `--oidc-issuer`, `--client-id`, and `--scope`
-override their corresponding environment variables (`NEXUS_OIDC_ISSUER`,
-`NEXUS_UPLOAD_CLIENT_ID`, `NEXUS_UPLOAD_SCOPE`) and TOML settings. By default
-the device flow requests `openid` plus `auth.upload_scope`. The token is
-saved to `$XDG_CONFIG_HOME/nexus/token.json`, or `~/.config/nexus/token.json`
+override their respective environment variables (`NEXUS_OIDC_ISSUER`,
+`NEXUS_UPLOAD_CLIENT_ID`, `NEXUS_UPLOAD_SCOPE`) and TOML settings. The device
+flow defaults to requesting `openid` plus `auth.upload_scope`. The CLI saves
+the token to `$XDG_CONFIG_HOME/nexus/token.json`, or `~/.config/nexus/token.json`
 if `XDG_CONFIG_HOME` is unset. Use `--token-file` to choose another file.
 
 `verify` checks the canonical manifest and all artifact SHA-256 digests
 against a configured track without contacting the server. Uploads default to
 the first enabled track of the appropriate kind, or `reviews` and `audits`
-when the config does not define tracks. `upload-review` accepts either a
-single bundle or a track store (the `reviews`, `dandisets`, and `feedback`
-directories below). It uploads predecessors before their replacements;
+when the config defines no tracks. `upload-review` accepts a single bundle
+or a track store (the `reviews`, `dandisets`, and `feedback` directories
+below). It uploads predecessors before their replacements;
 pass `--skip-feedback` to omit feedback records. The older `upload-sorrel`
-and `upload-phemus` spellings remain available.
+and `upload-phemus` aliases still work.
 
 ### Static export store
 
@@ -110,14 +110,14 @@ public-bundles/
 ```
 
 The CLI also accepts `reviews/<dandiset_id>/<review_sha256>/` inside a review
-track. Keep each manifest's artifacts next to it at their declared paths.
-`build` publishes every validated bundle in enabled tracks. It does not
-override active disclosure holds: a held review aborts the build before
+track. Keep artifacts next to their manifest at their declared paths.
+`build` publishes every validated bundle in enabled tracks, but never
+overrides active disclosure holds: a held review aborts the build before
 rendering. Do not copy private or embargoed material into the export store.
 
 Choose a new or empty output directory. With `site.cname` set, the export
-includes a `CNAME` file. The `static-export` Cargo feature is enabled by
-default. See [static hosting requirements](docs/deployment.md#static-publication)
+includes a `CNAME` file. The `static-export` Cargo feature is on by default. See
+[static hosting requirements](docs/deployment.md#static-publication)
 before publishing the output.
 
 ## Development and deployment
