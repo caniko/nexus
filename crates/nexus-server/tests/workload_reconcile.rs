@@ -325,6 +325,82 @@ mod linux {
         assert_eq!(stat.uid(), foreign.as_raw());
     }
 
+    #[tokio::test]
+    #[ignore = "requires CAP_CHOWN (e.g. a mapped user namespace)"]
+    async fn workload_revokes_foreign_credential_during_blocked_handoff() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let p1 = root.join("p1");
+        let mut declarations = spec(p1.clone());
+        declarations.tokens[0].name = "alpha".into();
+        let mut unrelated = spec(root.join("unrelated")).tokens.remove(0);
+        unrelated.name = "unrelated".into();
+        declarations.tokens.push(unrelated);
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+
+        let mut session = store.begin_token_reconciliation().await.unwrap();
+        let rows = session.pending_managed_tokens().await.unwrap();
+        drop(session);
+        let original = fs::read(&p1).unwrap();
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o444)).unwrap();
+        let file = File::open(&p1).unwrap();
+        let foreign = rustix::process::Uid::from_raw(rustix::process::geteuid().as_raw() + 1);
+        rustix::fs::fchown(&file, Some(foreign), None).unwrap();
+        fs::write(root.join("blocked"), "").unwrap();
+        declarations.tokens[0].output_path = root.join("blocked/p2");
+        let mut bravo = spec(p1.clone()).tokens.remove(0);
+        bravo.name = "bravo".into();
+        declarations.tokens.insert(0, bravo);
+
+        let error = reconcile(&store, &config, &declarations).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reconcile workload token alpha:")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("revoked exposed token for alpha")
+        );
+        for row in rows {
+            let current = store.token(&row.id).await.unwrap().unwrap();
+            assert_eq!(
+                current.revoked_at.is_some(),
+                row.managed_name.as_deref() == Some("alpha")
+            );
+            assert!(current.managed_cleaned_at.is_none());
+        }
+        assert!(fs::read(&p1).unwrap() == original);
+        let stat = fs::metadata(&p1).unwrap();
+        assert_eq!(stat.ino(), file.metadata().unwrap().ino());
+        assert_eq!(stat.uid(), foreign.as_raw());
+    }
+
+    #[tokio::test]
+    async fn workload_world_exposure_breaks_handoff_cycle() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let p1 = root.join("p1");
+        let p2 = root.join("p2");
+        let mut declarations = spec(p1.clone());
+        declarations.tokens[0].name = "alpha".into();
+        let mut bravo = spec(p2.clone()).tokens.remove(0);
+        bravo.name = "bravo".into();
+        declarations.tokens.push(bravo);
+        let store = MemoryStore::default();
+        let config = NexusConfig::default();
+        reconcile(&store, &config, &declarations).await.unwrap();
+
+        fs::set_permissions(&p1, fs::Permissions::from_mode(0o644)).unwrap();
+        declarations.tokens[0].output_path = p2;
+        declarations.tokens[1].output_path = p1;
+        let summary = reconcile(&store, &config, &declarations).await.unwrap();
+        assert_eq!((summary.minted, summary.revoked), (2, 2));
+    }
+
     async fn postgres() -> (String, PgStore) {
         let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
         let store = PgStore::connect(&url).await.unwrap();
@@ -356,6 +432,53 @@ mod linux {
             .env_remove("NEXUS_CONFIG")
             .env_remove("NEXUS_UPLOAD_SCOPE");
         command
+    }
+
+    #[tokio::test]
+    #[ignore = "requires strace and a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+    async fn workload_revokes_only_exposed_credential_when_replacement_fails_before_rename() {
+        let (url, store) = postgres().await;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let path = root.join("token");
+        reconcile(&store, &NexusConfig::default(), &spec(path.clone()))
+            .await
+            .unwrap();
+        let original = fs::read(&path).unwrap();
+        let id: String = sqlx::query_scalar("UPDATE api_tokens SET expires_at = $1 RETURNING id")
+            .bind(nexus_core::now() + 3600)
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+
+        for exposed in [false, true] {
+            if exposed {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let failed = traced_reconcile(
+                &root,
+                &path,
+                &url,
+                &[
+                    "-e",
+                    "trace=renameat",
+                    "-e",
+                    "inject=renameat:error=EIO:when=1",
+                ],
+            )
+            .output()
+            .unwrap();
+            assert!(!failed.status.success());
+            assert!(
+                fs::read_to_string(root.join("syscalls"))
+                    .unwrap()
+                    .contains("EIO (Input/output error) (INJECTED)")
+            );
+            let row = store.token(&id).await.unwrap().unwrap();
+            assert!(row.expires_at.unwrap() > nexus_core::now());
+            assert_eq!(row.revoked_at.is_some(), exposed);
+            assert!(fs::read(&path).unwrap() == original);
+        }
     }
 
     #[tokio::test]

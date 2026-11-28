@@ -353,6 +353,13 @@ fn checked_stat(file: &File) -> Result<fs::Stat> {
     check_stat(fs::fstat(file)?)
 }
 
+pub(super) fn has_file_exposure(file: &File) -> Result<bool> {
+    let stat = checked_stat(file)?;
+    Ok(stat.st_uid != rustix::process::geteuid().as_raw()
+        || stat.st_mode & 0o007 != 0
+        || has_extended_posix_acl(file)?)
+}
+
 pub(super) const MAX_CREDENTIAL_BYTES: usize = 4096;
 
 pub(super) fn read(file: &File) -> Result<Option<String>> {

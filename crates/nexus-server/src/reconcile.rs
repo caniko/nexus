@@ -34,14 +34,21 @@ impl ReconcileSpec {
         let input = fs::read_to_string(path).context("read workload token spec")?;
         // Parser diagnostics can include raw source; don't echo declarations on error.
         let parsed = match path.extension().and_then(|ext| ext.to_str()) {
-            Some("json") => serde_json::from_str(&input).ok(),
+            Some("json") => parse_json(&input),
             Some("toml") => toml::from_str(&input).ok(),
-            _ => serde_json::from_str(&input)
-                .ok()
-                .or_else(|| toml::from_str(&input).ok()),
+            _ => parse_json(&input).or_else(|| toml::from_str(&input).ok()),
         };
         parsed.context("invalid workload token spec")
     }
+}
+
+fn parse_json(input: &str) -> Option<ReconcileSpec> {
+    let value: serde_json::Value = serde_json::from_str(input).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    // Deserialize the original input so duplicate declaration keys still fail.
+    serde_json::from_str(input).ok()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -223,29 +230,53 @@ pub async fn reconcile(
             }
         }
     }
-    let active_by_id: HashMap<&str, &Token> = active
-        .values()
+    let mut active_by_id: HashMap<_, _> = active
+        .values_mut()
         .flatten()
-        .map(|row| (row.id.as_str(), row))
+        .map(|row| (row.id.clone(), row))
         .collect();
     let mut blocking_owner = HashMap::new();
+    let mut deferred_handoffs = HashSet::new();
     for decl in &declarations {
         if let Ok(Some(mut parent)) = files::parent(&decl.path, false)
             && parent
                 .lock_exclusive_timeout(Duration::from_millis(200))
                 .await
                 .is_ok()
-            && let Ok(Target::File { file, .. }) = parent.open_target()
+            && let Ok(Target::File { file, foreign }) = parent.open_target()
             && let Ok(Some(raw)) = files::read(&file)
             && let Some((_, id, digest)) = any_token_claim(raw.trim_end_matches(['\r', '\n']))
-            && let Some(row) = active_by_id.get(id)
-            && row.managed_output_path.as_deref() == decl.path.to_str()
+            && let Some(row) = active_by_id.get_mut(id)
+            && let Some(path) = decl.path.to_str()
+            && row.managed_output_path.as_deref() == Some(path)
             && token_matches(&row.digest, &digest)
             && let Some(owner) = row.managed_name.as_deref()
             && owner != decl.name
         {
-            blocking_owner.insert(decl.name.as_str(), owner);
+            if foreign || files::has_file_exposure(&file)? {
+                let at = now();
+                session
+                    .revoke_managed_token(&row.id, owner, at, false)
+                    .await?;
+                row.revoked_at = Some(at);
+                summary.revoked += 1;
+                cleanup.push((**row).clone());
+                if foreign {
+                    // Both replacement and retired-file cleanup must leave this inode alone this pass.
+                    deferred_handoffs.insert(path);
+                    errors.push(format!(
+                        "reconcile workload token {}: revoked exposed token for {owner}; preserving foreign-owned output until the next pass",
+                        decl.name
+                    ));
+                }
+            } else {
+                blocking_owner.insert(decl.name.as_str(), owner.to_owned());
+            }
         }
+    }
+    drop(active_by_id);
+    for rows in active.values_mut() {
+        rows.retain(|row| row.revoked_at.is_none());
     }
     let mut pending: Vec<_> = declarations.iter().collect();
     let mut ordered = Vec::with_capacity(pending.len());
@@ -256,7 +287,7 @@ pub async fn reconcile(
         pending.retain(|decl| {
             if blocking_owner
                 .get(decl.name.as_str())
-                .is_some_and(|owner| !ready.contains(owner))
+                .is_some_and(|owner| !ready.contains(owner.as_str()))
             {
                 return true;
             }
@@ -274,6 +305,13 @@ pub async fn reconcile(
         }
     }
     for decl in ordered {
+        if decl
+            .path
+            .to_str()
+            .is_some_and(|path| deferred_handoffs.contains(path))
+        {
+            continue;
+        }
         let mut older = active.remove(&decl.name).unwrap_or_default();
         let keep = match cutover(
             &mut *session,
@@ -281,6 +319,7 @@ pub async fn reconcile(
             decl,
             &mut older,
             &names,
+            &mut active,
             &mut summary,
         )
         .await
@@ -316,6 +355,13 @@ pub async fn reconcile(
         }
     }
     for row in cleanup {
+        if row
+            .managed_output_path
+            .as_deref()
+            .is_some_and(|path| deferred_handoffs.contains(path))
+        {
+            continue;
+        }
         if let Err(error) = clean_retired(&mut *session, &row).await {
             if matches!(error.downcast_ref(), Some(StoreError::Backend(_))) {
                 return Err(error);
@@ -357,6 +403,7 @@ async fn cutover(
     decl: &Declaration,
     older: &mut [Token],
     declared_names: &HashSet<String>,
+    remaining: &mut HashMap<String, Vec<Token>>,
     summary: &mut ReconcileSummary,
 ) -> Result<String> {
     let subject = format!("workload:{}", decl.name);
@@ -391,21 +438,51 @@ async fn cutover(
             let verified = if let Some((found_prefix, id, digest)) = raw
                 .as_deref()
                 .and_then(|raw| any_token_claim(raw.trim_end_matches(['\r', '\n'])))
+                && let Some(row) = session.token(id).await?
+                && row.managed_output_path.as_deref() == Some(path)
+                && token_matches(&row.digest, &digest)
+                && let Some(actual_name) = row.managed_name.as_deref()
             {
-                if older.iter().any(|row| {
-                    found_prefix == prefix
-                        && row.id == id
-                        && principal_id == Some(row.principal_id.as_str())
-                        && token_matches(&row.digest, &digest)
-                        && row.revoked_at.is_none()
-                        && row.managed_output_path.as_deref() == Some(path)
-                        && row.scopes.as_slice() == std::slice::from_ref(scope)
-                        && row.track_scope == decl.tracks
-                        && row.subject_allowlist == decl.subjects
-                        && row.expires_at.is_some_and(|exp| {
-                            exp > at + decl.rotate_before && exp <= at + decl.ttl
-                        })
-                }) && !decl.permissions.requires_rotation(&file)?
+                if row.revoked_at.is_none()
+                    && actual_name != decl.name
+                    && (foreign || files::has_file_exposure(&file)?)
+                {
+                    session
+                        .revoke_managed_token(&row.id, actual_name, now(), false)
+                        .await?;
+                    summary.revoked += 1;
+                    if let Some(rows) = remaining.get_mut(actual_name) {
+                        rows.retain(|older| older.id != row.id);
+                    }
+                    anyhow::bail!(
+                        "revoked exposed token for {actual_name}; preserving workload credential output until the next pass"
+                    );
+                }
+                let exposed = !foreign
+                    && actual_name == decl.name
+                    && row.revoked_at.is_none()
+                    && decl.permissions.requires_rotation(&file)?;
+                if exposed {
+                    session
+                        .revoke_managed_token(&row.id, actual_name, at, false)
+                        .await?;
+                    if let Some(older) = older.iter_mut().find(|older| older.id == row.id) {
+                        older.revoked_at = Some(at);
+                    }
+                    summary.revoked += 1;
+                }
+                if !foreign
+                    && !exposed
+                    && row.revoked_at.is_none()
+                    && actual_name == decl.name
+                    && found_prefix == prefix
+                    && principal_id == Some(row.principal_id.as_str())
+                    && row.scopes.as_slice() == std::slice::from_ref(scope)
+                    && row.track_scope == decl.tracks
+                    && row.subject_allowlist == decl.subjects
+                    && row
+                        .expires_at
+                        .is_some_and(|exp| exp > at + decl.rotate_before && exp <= at + decl.ttl)
                 {
                     if !decl.permissions.matches(&file)? {
                         decl.permissions.apply(&file)?;
@@ -416,15 +493,9 @@ async fn cutover(
                     summary.kept += 1;
                     return Ok(id.to_owned());
                 }
-                session.token(id).await?.is_some_and(|row| {
-                    row.managed_output_path.as_deref() == Some(path)
-                        && token_matches(&row.digest, &digest)
-                        && row.managed_name.as_deref().is_some_and(|name| {
-                            name == decl.name
-                                || !declared_names.contains(name)
-                                || row.revoked_at.is_some()
-                        })
-                })
+                actual_name == decl.name
+                    || !declared_names.contains(actual_name)
+                    || row.revoked_at.is_some()
             } else {
                 false
             };
@@ -546,14 +617,16 @@ fn spec_loads_json_toml_and_fallback_without_echoing_input() {
         let error = ReconcileSpec::load(path).unwrap_err();
         assert!(!format!("{error:#}").contains("not-a-declaration"));
     }
-    for (ext, empty, missing) in [
+    let invalid_json = &["[[]]", "[]", "{}", r#"{"tokens":[],"tokens":[]}"#][..];
+    for (ext, empty, invalid) in [
         ("toml", "tokens = []", &["", " \n\t"][..]),
-        ("json", r#"{"tokens":[]}"#, &["{}"][..]),
+        ("json", r#"{"tokens":[]}"#, invalid_json),
+        ("conf", r#"{"tokens":[]}"#, invalid_json),
     ] {
         let path = root.path().join(format!("spec.{ext}"));
         fs::write(&path, empty).unwrap();
         assert!(ReconcileSpec::load(&path).unwrap().tokens.is_empty());
-        for input in missing {
+        for input in invalid {
             fs::write(&path, input).unwrap();
             assert!(ReconcileSpec::load(&path).is_err());
         }

@@ -136,7 +136,7 @@ ttl_days = 30
 output_path = "/var/lib/nexus/tokens/audit-ingest"
 ```
 
-JSON specs also work. Pass an empty spec to retire all managed tokens
+Use `tokens = []` (TOML) or `{"tokens":[]}` (JSON) to retire all managed tokens
 without touching tokens minted in the reviewer console.
 
 ## Static publication
