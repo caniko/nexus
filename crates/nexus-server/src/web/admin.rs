@@ -329,6 +329,9 @@ async fn moderate(
             },
         )
         .await?;
+    if matches!(form.action, Action::Publish | Action::Unpublish) {
+        app.refresh_highlights_after_write().await;
+    }
     Ok(Redirect::to("/admin"))
 }
 
@@ -383,6 +386,7 @@ pub async fn feedback(
     app.store
         .put_feedback(browser.credential(), track, record, timers, doc)
         .await?;
+    app.refresh_highlights_after_write().await;
     Ok(Redirect::to("/admin"))
 }
 

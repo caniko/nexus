@@ -4,16 +4,23 @@ use nexus_core::NexusConfig;
 use nexus_server::{
     auth::{Auth, AuthConfig},
     db::{MemoryStore, NexusStore, PgStore},
+    highlights::{HighlightsCache, HighlightsSinkConfig, clear_best_effort_sinks},
     web::{App, RateLimit, router},
 };
 use std::{
     collections::BTreeSet,
+    ffi::{OsStr, OsString},
+    io::ErrorKind,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
+use tokio::net::TcpListener;
 use tracing_subscriber::{EnvFilter, prelude::*};
 use url::Url;
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:8780";
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -49,7 +56,12 @@ struct ServeArgs {
     database_url: Option<String>,
     #[arg(long)]
     memory: bool,
-    #[arg(long, env = "NEXUS_LISTEN", default_value = "127.0.0.1:8780")]
+    #[arg(
+        long,
+        env = "NEXUS_LISTEN",
+        default_value = DEFAULT_LISTEN,
+        value_parser = parse_listen
+    )]
     listen: SocketAddr,
     #[arg(long, env = "NEXUS_OIDC_ISSUER")]
     issuer: Option<String>,
@@ -75,6 +87,26 @@ struct ServeArgs {
     session_key_file: Option<PathBuf>,
     #[arg(long, env = "NEXUS_OIDC_CLIENT_SECRET_FILE")]
     oidc_client_secret_file: Option<PathBuf>,
+    #[arg(long, env = "NEXUS_PUBLIC_SNAPSHOT_DIR")]
+    public_snapshot_dir: Option<PathBuf>,
+    #[arg(long, env = "NEXUS_PUBLIC_SNAPSHOT_S3_URL", hide_env_values = true)]
+    public_snapshot_s3_url: Option<String>,
+    #[arg(
+        long,
+        env = "NEXUS_PUBLIC_SNAPSHOT_S3_ACCESS_KEY_ID",
+        hide_env_values = true
+    )]
+    public_snapshot_s3_access_key_id: Option<String>,
+    #[arg(
+        long,
+        env = "NEXUS_PUBLIC_SNAPSHOT_S3_SECRET_ACCESS_KEY",
+        hide_env_values = true
+    )]
+    public_snapshot_s3_secret_access_key: Option<String>,
+    #[arg(long, env = "NEXUS_PUBLIC_SNAPSHOT_S3_REGION")]
+    public_snapshot_s3_region: Option<String>,
+    #[arg(long, env = "NEXUS_NATS_URL", hide_env_values = true)]
+    nats_url: Option<String>,
 }
 
 impl ServeArgs {
@@ -113,6 +145,219 @@ impl ServeArgs {
         config.validate()?;
         Ok(config)
     }
+}
+
+fn parse_listen(value: &str) -> std::result::Result<SocketAddr, std::net::AddrParseError> {
+    if value.is_empty() {
+        DEFAULT_LISTEN.parse()
+    } else {
+        value.parse()
+    }
+}
+
+fn cleanup_env_listen(env_listen: Option<&OsStr>) -> Option<SocketAddr> {
+    parse_listen(env_listen.unwrap_or(OsStr::new(DEFAULT_LISTEN)).to_str()?).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn cleanup_empty_env_listen_uses_default() {
+    assert_eq!(
+        cleanup_env_listen(Some(OsStr::new(""))),
+        Some(DEFAULT_LISTEN.parse().unwrap())
+    );
+    let Command::Serve(args) = Cli::try_parse_from(["nexus-server", "serve", "--listen", ""])
+        .unwrap()
+        .command
+    else {
+        unreachable!()
+    };
+    assert_eq!(args.listen, DEFAULT_LISTEN.parse().unwrap());
+}
+
+fn serve_cleanup_addrs(listen: SocketAddr, env_listen: Option<&OsStr>) -> Vec<SocketAddr> {
+    std::iter::once(listen)
+        .chain(cleanup_env_listen(env_listen).filter(|&addr| addr != listen))
+        .collect()
+}
+
+fn raw_listen_addrs(args: &[OsString], env_listen: Option<&OsStr>) -> Vec<SocketAddr> {
+    let mut seen = BTreeSet::new();
+    let mut listen: Vec<SocketAddr> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arg)| match arg.to_str()? {
+            "--listen" => args.get(i + 1)?.to_str(),
+            arg => arg.strip_prefix("--listen="),
+        })
+        .filter_map(|addr| parse_listen(addr).ok())
+        .chain(cleanup_env_listen(env_listen))
+        .filter(|addr| seen.insert(*addr))
+        .collect();
+    if listen.is_empty() {
+        listen.push(
+            DEFAULT_LISTEN
+                .parse()
+                .expect("valid default listen address"),
+        );
+    }
+    listen
+}
+
+fn raw_serve_sinks() -> Option<(Vec<SocketAddr>, HighlightsSinkConfig)> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.as_os_str() != "serve" {
+        return None;
+    }
+    let args: Vec<_> = args.take_while(|arg| arg != "--").collect();
+    if args
+        .iter()
+        .any(|arg| matches!(arg.to_str(), Some("--help" | "-h" | "--version" | "-V")))
+    {
+        return None;
+    }
+
+    let flag_value = |flag: &str| {
+        for (i, arg) in args.iter().enumerate().rev() {
+            let bytes = arg.as_encoded_bytes();
+            let Some(suffix) = bytes.strip_prefix(flag.as_bytes()) else {
+                continue;
+            };
+            if let Some(value) = suffix.strip_prefix(b"=") {
+                // SAFETY: the value is a substring of an OsStr split after ASCII '='.
+                return Some(unsafe { OsStr::from_encoded_bytes_unchecked(value) }.to_owned());
+            }
+            if suffix.is_empty() {
+                return Some(
+                    args.get(i + 1)
+                        .filter(|arg| *arg == "-" || !arg.as_encoded_bytes().starts_with(b"-"))
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        None
+    };
+    let value = |flag, env| flag_value(flag).or_else(|| std::env::var_os(env));
+    let string = |flag, env| value(flag, env).map(|arg| arg.into_string().unwrap_or_default());
+    let listen = raw_listen_addrs(&args, std::env::var_os("NEXUS_LISTEN").as_deref());
+    let sinks = HighlightsSinkConfig {
+        directory: value("--public-snapshot-dir", "NEXUS_PUBLIC_SNAPSHOT_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+        s3_url: string("--public-snapshot-s3-url", "NEXUS_PUBLIC_SNAPSHOT_S3_URL"),
+        s3_access_key_id: string(
+            "--public-snapshot-s3-access-key-id",
+            "NEXUS_PUBLIC_SNAPSHOT_S3_ACCESS_KEY_ID",
+        ),
+        s3_secret_access_key: string(
+            "--public-snapshot-s3-secret-access-key",
+            "NEXUS_PUBLIC_SNAPSHOT_S3_SECRET_ACCESS_KEY",
+        ),
+        s3_region: string(
+            "--public-snapshot-s3-region",
+            "NEXUS_PUBLIC_SNAPSHOT_S3_REGION",
+        ),
+        nats_url: string("--nats-url", "NEXUS_NATS_URL"),
+    };
+    Some((listen, sinks))
+}
+
+async fn guard_cleanup_listeners(
+    mut addrs: Vec<SocketAddr>,
+    bound: Option<&std::net::TcpListener>,
+) -> Option<Vec<(SocketAddr, TcpListener)>> {
+    // A new ephemeral bind cannot establish ownership of shared snapshots.
+    if addrs.iter().any(|addr| addr.port() == 0) {
+        return None;
+    }
+    if let Some(listener) = bound
+        && let Ok(bound) = listener.local_addr()
+    {
+        addrs.retain(|&addr| {
+            bound != addr && !wildcard_covers(bound, addr, || listener_is_dual_stack(listener))
+        });
+    }
+    addrs.sort_by_key(|addr| {
+        if addr.ip().is_unspecified() {
+            u8::from(addr.is_ipv4())
+        } else {
+            2
+        }
+    });
+    // Drop each probe before the next bind so overlapping addresses cannot mask a live listener.
+    for &addr in &addrs {
+        TcpListener::bind(addr).await.ok()?;
+    }
+
+    let mut probes = Vec::<(SocketAddr, TcpListener)>::with_capacity(addrs.len());
+    for addr in addrs {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => probes.push((addr, listener)),
+            Err(error)
+                if error.kind() == ErrorKind::AddrInUse
+                    && probes.iter().any(|(bound, listener)| {
+                        wildcard_covers(*bound, addr, || listener_is_dual_stack(listener))
+                    }) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(probes)
+}
+
+fn wildcard_covers(
+    bound: SocketAddr,
+    addr: SocketAddr,
+    is_dual_stack: impl FnOnce() -> bool,
+) -> bool {
+    bound.ip().is_unspecified()
+        && bound.port() == addr.port()
+        && (bound.is_ipv4() == addr.is_ipv4() || (bound.is_ipv6() && is_dual_stack()))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unclaimable_address_prevents_cleanup() {
+    // A link-local address needs an interface scope even with nonlocal binds enabled.
+    let addr: SocketAddr = "[fe80::1]:8780".parse().unwrap();
+    assert_ne!(
+        TcpListener::bind(addr).await.unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+    assert!(guard_cleanup_listeners(vec![addr], None).await.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ipv4_wildcard_does_not_cover_ipv6_loopback() {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let bound = listener.local_addr().unwrap();
+    let ipv4 = SocketAddr::from((Ipv4Addr::LOCALHOST, bound.port()));
+    let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, bound.port()));
+    assert!(wildcard_covers(bound, ipv4, || false));
+    assert!(!wildcard_covers(bound, ipv6, || false));
+}
+
+#[cfg(unix)]
+fn listener_is_dual_stack(listener: &impl std::os::fd::AsRawFd) -> bool {
+    let mut only_v6: libc::c_int = 1;
+    let mut len = std::mem::size_of_val(&only_v6) as libc::socklen_t;
+    // SAFETY: The listener owns the fd and both writable arguments match getsockopt's types.
+    let result = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            std::ptr::from_mut(&mut only_v6).cast(),
+            &mut len,
+        )
+    };
+    result == 0 && len as usize == std::mem::size_of_val(&only_v6) && only_v6 == 0
+}
+
+#[cfg(not(unix))]
+fn listener_is_dual_stack<T>(_: &T) -> bool {
+    false
 }
 
 #[derive(Subcommand)]
@@ -200,9 +445,32 @@ fn init_tracing(endpoint: Option<&str>) -> Result<impl FnOnce() + use<>> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    match Cli::parse().command {
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut listen_guard = None;
+    let result = runtime.block_on(run(&mut listen_guard));
+    // A directory sink may still be blocked in filesystem I/O after its worker is aborted.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.use_stderr()
+                && let Some((listen, config)) = raw_serve_sinks()
+                && let Some(_probes) = guard_cleanup_listeners(listen, None).await
+            {
+                clear_best_effort_sinks(config).await;
+                err.exit();
+            }
+            err.exit();
+        }
+    };
+    match cli.command {
         Command::Db {
             command: DbCommand::Migrate { database_url },
         } => {
@@ -240,93 +508,160 @@ async fn main() -> Result<()> {
             );
             flush_tracing();
         }
-        Command::Serve(args) => {
-            let config = args.merge_config(
-                args.config
-                    .as_ref()
-                    .map(NexusConfig::load_from_path)
-                    .transpose()?
-                    .unwrap_or_default(),
-            )?;
-            let ServeArgs {
-                database_url,
-                memory,
-                listen,
-                rate_limit_rps,
-                rate_limit_burst,
-                session_key_file,
-                oidc_client_secret_file,
-                ..
-            } = *args;
-            let rate_limit = RateLimit::new(rate_limit_rps, rate_limit_burst)
-                .context("rate limit requires 1–1,000,000,000 RPS and a positive burst")?;
-            let flush_tracing = init_tracing(config.telemetry.otlp_endpoint.as_deref())?;
-            let public_url = Url::parse(&config.site.public_origin)?;
-            let insecure = std::env::var("NEXUS_DEV_INSECURE_COOKIES").as_deref() == Ok("1");
-            ensure!(
-                !insecure || listen.ip() == Ipv4Addr::LOCALHOST,
-                "insecure cookies require a 127.0.0.1 listener"
-            );
-            ensure!(
-                public_url.path() == "/"
-                    && public_url.query().is_none()
-                    && public_url.fragment().is_none(),
-                "public URL must be an origin, without a path, query or fragment"
-            );
-            nexus_core::endpoint(public_url.as_str(), insecure)?;
-            let store: Arc<dyn NexusStore> = if memory {
-                ensure!(
-                    listen.ip() == Ipv4Addr::LOCALHOST,
-                    "MemoryStore requires a 127.0.0.1 listener"
-                );
-                Arc::new(MemoryStore::default())
-            } else {
-                let url = database_url
-                    .context("set NEXUS_DATABASE_URL or pass --memory for local development")?;
-                Arc::new(PgStore::connect(&url).await?)
+        Command::Serve(mut args) => {
+            let cleanup_addrs =
+                serve_cleanup_addrs(args.listen, std::env::var_os("NEXUS_LISTEN").as_deref());
+            let sink_config = HighlightsSinkConfig {
+                directory: args.public_snapshot_dir.take(),
+                s3_url: args.public_snapshot_s3_url.take(),
+                s3_access_key_id: args.public_snapshot_s3_access_key_id.take(),
+                s3_secret_access_key: args.public_snapshot_s3_secret_access_key.take(),
+                s3_region: args.public_snapshot_s3_region.take(),
+                nats_url: args.nats_url.take(),
             };
-            let session_key = credential(session_key_file, "session_key")?
-                .context("session_key credential is required")?;
-            let secret = credential(oidc_client_secret_file, "oidc_client_secret")?
-                .map(String::from_utf8)
-                .transpose()?
-                .map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
-            ensure!(
-                secret.as_deref() != Some(""),
-                "OIDC client secret file is empty"
-            );
-            let auth = Auth::new(
-                AuthConfig {
-                    issuer: config
-                        .auth
-                        .oidc_issuer
-                        .clone()
-                        .context("set auth.oidc_issuer or NEXUS_OIDC_ISSUER")?,
-                    web_client_id: config.auth.web_client_id.clone(),
-                    upload_client_id: config.auth.upload_client_id.clone(),
-                    upload_scope: config.auth.upload_scope.clone(),
-                    token_prefix: config.site.token_prefix.clone(),
-                    web_client_secret: secret,
-                    redirect: public_url.join("/auth/callback")?,
-                    session_key,
-                    insecure_cookies: insecure,
-                    reviewer_group: config.auth.reviewer_group.clone(),
-                    admin_subjects: config
-                        .auth
-                        .admin_subjects
-                        .iter()
-                        .cloned()
-                        .collect::<BTreeSet<_>>(),
-                },
-                Arc::clone(&store),
-            )
-            .await?;
-            let listener = tokio::net::TcpListener::bind(listen).await?;
-            tracing::info!(address = %listener.local_addr()?, "Nexus listening");
-            let result = axum::serve(listener, router(App::new(store, auth, config, rate_limit)?))
-                .with_graceful_shutdown(shutdown())
-                .await;
-            tokio::task::spawn_blocking(flush_tracing).await?;
+            // Claim the address before any startup failure can clear shared snapshots.
+            let listener = TcpListener::bind(args.listen).await?;
+            // Keep the original bound through shutdown, even if cloning it fails.
+            let listener = match listener.into_std().and_then(|listener| {
+                let clone = listener.try_clone();
+                *listen_guard = Some(listener);
+                TcpListener::from_std(clone?)
+            }) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    if let Some(_probes) =
+                        guard_cleanup_listeners(cleanup_addrs, listen_guard.as_ref()).await
+                    {
+                        clear_best_effort_sinks(sink_config).await;
+                    }
+                    return Err(error.into());
+                }
+            };
+            let highlights = match HighlightsCache::configured(sink_config.clone()) {
+                Ok(cache) => Arc::new(cache),
+                Err(err) => {
+                    if let Some(_probes) =
+                        guard_cleanup_listeners(cleanup_addrs, listen_guard.as_ref()).await
+                    {
+                        clear_best_effort_sinks(sink_config).await;
+                    }
+                    return Err(err);
+                }
+            };
+            let mut flush_tracing = None;
+            let startup = async {
+                let config = args.merge_config(
+                    args.config
+                        .as_ref()
+                        .map(NexusConfig::load_from_path)
+                        .transpose()?
+                        .unwrap_or_default(),
+                )?;
+                let ServeArgs {
+                    database_url,
+                    memory,
+                    listen,
+                    rate_limit_rps,
+                    rate_limit_burst,
+                    session_key_file,
+                    oidc_client_secret_file,
+                    ..
+                } = *args;
+                let rate_limit = RateLimit::new(rate_limit_rps, rate_limit_burst)
+                    .context("rate limit requires 1–1,000,000,000 RPS and a positive burst")?;
+                flush_tracing = Some(init_tracing(config.telemetry.otlp_endpoint.as_deref())?);
+                let public_url = Url::parse(&config.site.public_origin)?;
+                let insecure = std::env::var("NEXUS_DEV_INSECURE_COOKIES").as_deref() == Ok("1");
+                ensure!(
+                    !insecure || listen.ip() == Ipv4Addr::LOCALHOST,
+                    "insecure cookies require a 127.0.0.1 listener"
+                );
+                ensure!(
+                    public_url.path() == "/"
+                        && public_url.query().is_none()
+                        && public_url.fragment().is_none(),
+                    "public URL must be an origin, without a path, query or fragment"
+                );
+                nexus_core::endpoint(public_url.as_str(), insecure)?;
+                let store: Arc<dyn NexusStore> = if memory {
+                    ensure!(
+                        listen.ip() == Ipv4Addr::LOCALHOST,
+                        "MemoryStore requires a 127.0.0.1 listener"
+                    );
+                    Arc::new(MemoryStore::default())
+                } else {
+                    let url = database_url
+                        .context("set NEXUS_DATABASE_URL or pass --memory for local development")?;
+                    Arc::new(PgStore::connect(&url).await?)
+                };
+                let session_key = credential(session_key_file, "session_key")?
+                    .context("session_key credential is required")?;
+                let secret = credential(oidc_client_secret_file, "oidc_client_secret")?
+                    .map(String::from_utf8)
+                    .transpose()?
+                    .map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
+                ensure!(
+                    secret.as_deref() != Some(""),
+                    "OIDC client secret file is empty"
+                );
+                let auth = Auth::new(
+                    AuthConfig {
+                        issuer: config
+                            .auth
+                            .oidc_issuer
+                            .clone()
+                            .context("set auth.oidc_issuer or NEXUS_OIDC_ISSUER")?,
+                        web_client_id: config.auth.web_client_id.clone(),
+                        upload_client_id: config.auth.upload_client_id.clone(),
+                        upload_scope: config.auth.upload_scope.clone(),
+                        token_prefix: config.site.token_prefix.clone(),
+                        web_client_secret: secret,
+                        redirect: public_url.join("/auth/callback")?,
+                        session_key,
+                        insecure_cookies: insecure,
+                        reviewer_group: config.auth.reviewer_group.clone(),
+                        admin_subjects: config
+                            .auth
+                            .admin_subjects
+                            .iter()
+                            .cloned()
+                            .collect::<BTreeSet<_>>(),
+                    },
+                    Arc::clone(&store),
+                )
+                .await?;
+                let app = App::new(store, auth, config, rate_limit)?
+                    .with_highlights_cache(Arc::clone(&highlights))?;
+                let address = listener.local_addr()?;
+                // Publish only after all other fallible startup steps have succeeded.
+                app.initialize_highlights().await?;
+                tracing::info!(%address, "Nexus listening");
+                Ok(app)
+            }
+            .await;
+            let result = match startup {
+                Ok(app) => {
+                    let result = axum::serve(listener, router(app.clone()))
+                        .with_graceful_shutdown(shutdown())
+                        .await;
+                    app.drain_highlights_sinks().await;
+                    result.map_err(Into::into)
+                }
+                Err(error) => {
+                    if let Some(_probes) =
+                        guard_cleanup_listeners(cleanup_addrs, listen_guard.as_ref()).await
+                    {
+                        highlights.clear_sinks_fail_closed().await;
+                    }
+                    Err(error)
+                }
+            };
+            if let Some(flush) = flush_tracing {
+                let flushed = tokio::task::spawn_blocking(flush).await;
+                if result.is_ok() {
+                    flushed?;
+                }
+            }
             result?;
         }
     }
@@ -364,6 +699,38 @@ fn explicit_flags_override_only_their_config_fields() {
     assert_eq!(merged.auth.upload_scope, "file:write");
     assert_eq!(merged.auth.reviewer_group, "file-reviewers");
     assert_eq!(merged.auth.admin_subjects, ["file-admin"]);
+}
+
+#[test]
+fn raw_listen_addrs_includes_default_when_env_is_unset() {
+    let cli_listen = "127.0.0.1:8790";
+    let args = ["--listen", cli_listen, "--typo"].map(OsString::from);
+    assert_eq!(
+        raw_listen_addrs(&args, None),
+        [
+            cli_listen.parse::<SocketAddr>().unwrap(),
+            DEFAULT_LISTEN.parse().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn serve_cleanup_addrs_includes_default_when_env_is_unset() {
+    let cli_listen = "127.0.0.1:8790";
+    let Command::Serve(args) =
+        Cli::try_parse_from(["nexus-server", "serve", "--listen", cli_listen])
+            .unwrap()
+            .command
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        serve_cleanup_addrs(args.listen, None),
+        [
+            cli_listen.parse::<SocketAddr>().unwrap(),
+            DEFAULT_LISTEN.parse().unwrap()
+        ]
+    );
 }
 
 async fn shutdown() {

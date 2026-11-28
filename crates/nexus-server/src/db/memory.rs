@@ -5,8 +5,17 @@ use nexus_core::parse_json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::{Mutex, RwLock};
 
-#[derive(Default)]
-pub struct MemoryStore(RwLock<Data>, Mutex<()>);
+pub struct MemoryStore(RwLock<Data>, Mutex<()>, tokio::sync::broadcast::Sender<()>);
+
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self(
+            Default::default(),
+            Mutex::new(()),
+            tokio::sync::broadcast::channel(1).0,
+        )
+    }
+}
 
 struct MemoryReconcileSession<'a> {
     store: &'a MemoryStore,
@@ -238,16 +247,145 @@ impl TrackData {
         matches!(
             doc["status"].as_str(),
             Some("republished" | "no_response_published")
-        ) && record.subject.review_ids.iter().all(|id| {
-            self.reviews.get(id).is_some_and(|r| {
-                r.published_at.is_some() && r.dandiset_id.as_ref() == Some(&record.subject_id)
+        ) && !record.subject.review_ids.is_empty()
+            && record.subject.review_ids.iter().all(|id| {
+                self.reviews.get(id).is_some_and(|r| {
+                    r.published_at.is_some() && r.dandiset_id.as_ref() == Some(&record.subject_id)
+                })
             })
-        })
     }
 }
 
 #[async_trait]
 impl NexusStore for MemoryStore {
+    fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation> {
+        use tokio::sync::{broadcast::error::RecvError, mpsc};
+
+        let mut updates = self.2.subscribe();
+        let (tx, rx) = mpsc::channel(1);
+        // Catch up on writes made before this subscription.
+        let _ = tx.try_send(HighlightsInvalidation::Refresh);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    event = updates.recv() => match event {
+                        Ok(()) | Err(RecvError::Lagged(_)) => {
+                            let _ = tx.try_send(HighlightsInvalidation::Refresh);
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    async fn public_highlights(
+        &self,
+        tracks: &[TrackConfig],
+        public_origin: &str,
+        _timeout: Duration,
+    ) -> Result<HighlightsSnapshot> {
+        use highlights::{AuditRow, Projection, ReviewRow};
+
+        let data = self.0.read().await;
+        let origin = public_origin.trim_end_matches('/');
+        let mut projection = Projection::default();
+        let (sorrel, phemus) = highlights::selected_tracks(tracks);
+        for track in sorrel.into_iter().chain(phemus) {
+            let Some(d) = data.tracks.get(&track.id) else {
+                continue;
+            };
+            match track.kind {
+                TrackKind::Dandi | TrackKind::SubjectReview => {
+                    for r in d.latest() {
+                        let assets = items(&r.document["assets"]);
+                        let findings = items(&r.document["findings"]);
+                        projection.review(
+                            track,
+                            origin,
+                            ReviewRow {
+                                id: r.id.clone(),
+                                dandiset_id: r.dandiset_id.clone().expect("review has a subject"),
+                                published_at: r.published_at.expect("latest reviews are published"),
+                                name: d.snapshots.get(&r.id).and_then(|s| s.name.clone()),
+                                mode: r.document["mode"].as_str().map(str::to_owned),
+                                assets_opened: assets
+                                    .iter()
+                                    .filter(|a| a["open_status"] == "ok")
+                                    .count() as i64,
+                                assets_total: assets.len() as i64,
+                                published_findings: findings.len() as i64,
+                                human_verified_findings: findings
+                                    .iter()
+                                    .filter(|f| f["human_verified"] == true)
+                                    .count()
+                                    as i64,
+                            },
+                        )?;
+                    }
+                    #[cfg(feature = "brick-disclosure")]
+                    if track.disclosure {
+                        for (record, _, doc) in d.feedback.values() {
+                            if doc["status"] == "republished" && d.feedback_is_public(record, doc) {
+                                projection.republished_feedback(record.units_corrected);
+                            }
+                        }
+                    }
+                }
+                TrackKind::Audit => {
+                    for a in d.reviews.values() {
+                        let Some(published_at) = a.published_at else {
+                            continue;
+                        };
+                        let files = items(&a.document["files"]);
+                        #[cfg(feature = "brick-audit")]
+                        let metric_tables_verified = files
+                            .iter()
+                            .filter_map(|f| Some((f["path"].as_str()?, f["sha256"].as_str()?)))
+                            .filter(|&(path, sha)| {
+                                track.metric_tables.iter().any(|table| table == path)
+                                    && data.artifacts.get(sha).is_some_and(|bytes| {
+                                        nexus_core::bundle::MetricTable::parse(path, bytes).is_ok()
+                                    })
+                            })
+                            .count() as u64;
+                        #[cfg(not(feature = "brick-audit"))]
+                        let metric_tables_verified = 0;
+                        let moat_sha = files
+                            .iter()
+                            .filter_map(|f| {
+                                let path = f["path"].as_str()?;
+                                (path == "moat_metrics.csv" || path.ends_with("/moat_metrics.csv"))
+                                    .then_some((path, f["sha256"].as_str()?))
+                            })
+                            .min()
+                            .map(|(_, sha)| sha.to_owned());
+                        projection.audit(
+                            track,
+                            origin,
+                            AuditRow {
+                                id: a.id.clone(),
+                                title: a.document["title"]
+                                    .as_str()
+                                    .expect("validated audit title")
+                                    .into(),
+                                published_at,
+                                moat_sha,
+                            },
+                            metric_tables_verified,
+                        )?;
+                    }
+                }
+            }
+        }
+        let moat = projection
+            .moat_sha()
+            .and_then(|sha| data.artifacts.get(sha));
+        Ok(projection.finish(moat.map(Vec::as_slice)))
+    }
+
     async fn ready(&self) -> Result<()> {
         Ok(())
     }
@@ -535,6 +673,10 @@ impl NexusStore for MemoryStore {
                 "review disclosure hold overridden"
             );
         }
+        drop(data);
+        if matches!(action, Action::Publish | Action::Unpublish) {
+            let _ = self.2.send(());
+        }
         Ok(())
     }
 
@@ -644,9 +786,13 @@ impl NexusStore for MemoryStore {
             }
         }
         credential.check_expiry()?;
-        Ok(d.feedback
+        let created = d
+            .feedback
             .insert(record.feedback_id.clone(), (record, timers, doc))
-            .is_none())
+            .is_none();
+        drop(data);
+        let _ = self.2.send(());
+        Ok(created)
     }
 
     async fn feedback(

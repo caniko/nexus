@@ -1,12 +1,14 @@
 mod admin;
 mod api;
 pub(crate) mod feeds;
+mod highlights;
 mod public;
 mod svg;
 
 use crate::{
     auth::{Auth, Browser},
-    db::{NexusStore, StoreError},
+    db::{HighlightsInvalidation, NexusStore, StoreError},
+    highlights::{HighlightsCache, HighlightsSinkConfig},
 };
 use askama::Template;
 use axum::{
@@ -17,12 +19,18 @@ use axum::{
     routing::{get, post},
 };
 use nexus_core::{NexusConfig, SiteConfig, TrackConfig, TrackKind};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
+use tokio::{sync::Semaphore, time::Instant};
 use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor,
 };
 use tower_http::{
-    compression::CompressionLayer, set_header::SetResponseHeaderLayer, timeout::TimeoutLayer,
+    compression::{CompressionLayer, DefaultPredicate, Predicate},
+    set_header::SetResponseHeaderLayer,
+    timeout::TimeoutLayer,
     trace::TraceLayer,
 };
 #[cfg(any(
@@ -30,7 +38,7 @@ use tower_http::{
     feature = "brick-audit",
     feature = "brick-disclosure"
 ))]
-use {axum::routing::put, tokio::sync::Semaphore, tower_http::limit::RequestBodyLimitLayer};
+use {axum::routing::put, tower_http::limit::RequestBodyLimitLayer};
 
 /// Per-process request budget, independent of any client-supplied proxy headers.
 #[derive(Clone, Copy)]
@@ -57,11 +65,32 @@ impl Default for RateLimit {
     }
 }
 
+struct HighlightsWatcher {
+    id: u64,
+    cache: Weak<HighlightsCache>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for HighlightsWatcher {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.task.get_mut() {
+            watcher.abort();
+        }
+        if let Some(cache) = self.cache.upgrade() {
+            cache.clear_watcher(self.id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct App {
     pub(crate) store: Arc<dyn NexusStore>,
     auth: Option<Arc<Auth>>,
     config: Arc<NexusConfig>,
+    highlights: Arc<HighlightsCache>,
+    highlights_owner: u64,
+    highlights_watcher: Arc<OnceLock<HighlightsWatcher>>,
+    highlights_ws: Arc<Semaphore>,
     rate_limit: RateLimit,
     #[cfg(any(
         feature = "brick-subject-review",
@@ -97,10 +126,16 @@ impl App {
         rate_limit: RateLimit,
     ) -> anyhow::Result<Self> {
         config.tracks = validated_effective_tracks(&config)?;
+        let highlights = Arc::new(HighlightsCache::default());
+        let highlights_owner = highlights.claim_owner()?;
         Ok(Self {
             store,
             auth,
             config: Arc::new(config),
+            highlights,
+            highlights_owner,
+            highlights_watcher: Arc::default(),
+            highlights_ws: Arc::new(Semaphore::new(256)),
             rate_limit,
             #[cfg(any(
                 feature = "brick-subject-review",
@@ -113,6 +148,150 @@ impl App {
 
     pub fn config(&self) -> &NexusConfig {
         &self.config
+    }
+
+    pub fn with_highlights_sinks(self, config: HighlightsSinkConfig) -> anyhow::Result<Self> {
+        self.with_highlights_cache(Arc::new(HighlightsCache::configured(config)?))
+    }
+
+    pub fn with_highlights_cache(
+        mut self,
+        highlights: Arc<HighlightsCache>,
+    ) -> anyhow::Result<Self> {
+        self.highlights_owner = highlights.claim_owner()?;
+        self.highlights = highlights;
+        self.highlights_watcher = Arc::default();
+        Ok(self)
+    }
+
+    #[doc(hidden)]
+    pub fn highlights_owner(&self) -> u64 {
+        self.highlights_owner
+    }
+
+    fn start_highlights_watcher(&self) {
+        let watcher_id = self.highlights_owner;
+        if !self.highlights.is_owner(watcher_id) {
+            return;
+        }
+        // The App owns cancellation separately from the cache held by the refresh.
+        self.highlights_watcher.get_or_init(|| {
+            let mut invalidations = self.store.highlights_invalidations();
+            let cache = Arc::clone(&self.highlights);
+            let store = Arc::clone(&self.store);
+            let config = Arc::clone(&self.config);
+            let watcher = tokio::spawn(async move {
+                use HighlightsInvalidation::{Disconnected, Refresh};
+
+                let refresh = async || {
+                    if let Err(error) = cache.refresh(watcher_id, &store, &config, true).await {
+                        tracing::warn!(%error, "public highlights invalidation failed");
+                    }
+                };
+                let mut in_flight = None;
+                let mut pending_refresh = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        signal = invalidations.recv() => match signal {
+                            None | Some(Disconnected) => {
+                                cache.fail_closed_disconnected(watcher_id);
+                                in_flight = None;
+                                pending_refresh = false;
+                                if signal.is_none() {
+                                    break;
+                                }
+                            }
+                            Some(Refresh) => {
+                                if !cache.mark_listener_connected(watcher_id) {
+                                    break;
+                                }
+                                if in_flight.is_none() {
+                                    in_flight = Some(Box::pin(refresh()));
+                                } else {
+                                    pending_refresh = true;
+                                }
+                            }
+                        },
+                        () = async {
+                            if let Some(refresh) = &mut in_flight {
+                                refresh.await;
+                            }
+                        }, if in_flight.is_some() => {
+                            in_flight = (pending_refresh && cache.is_listener_connected(watcher_id))
+                                .then(|| Box::pin(refresh()));
+                            pending_refresh = false;
+                        }
+                    }
+                }
+            });
+            HighlightsWatcher {
+                id: watcher_id,
+                cache: Arc::downgrade(&self.highlights),
+                task: tokio::sync::Mutex::new(Some(watcher)),
+            }
+        });
+    }
+
+    /// Subscribe before priming the cache, without scheduling a retry on startup failure.
+    pub async fn initialize_highlights(&self) -> anyhow::Result<()> {
+        self.highlights.disarm_owned_sinks(self.highlights_owner)?;
+        self.start_highlights_watcher();
+        self.highlights
+            .refresh(self.highlights_owner, &self.store, &self.config, false)
+            .await?;
+        self.highlights.arm_sinks(self.highlights_owner)
+    }
+
+    pub async fn drain_highlights_sinks(&self) {
+        if !self.highlights.is_owner(self.highlights_owner) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(6);
+        if let Some(watcher) = self.highlights_watcher.get() {
+            let projection = tokio::time::timeout(Duration::from_secs(2), async {
+                if let Some(task) = watcher.task.lock().await.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+                self.highlights
+                    .refresh(self.highlights_owner, &self.store, &self.config, false)
+                    .await
+            })
+            .await;
+            if !matches!(projection, Ok(Ok(()))) {
+                tracing::warn!(?projection, "final public highlights projection failed");
+                self.highlights
+                    .fail_closed_disconnected(self.highlights_owner);
+            }
+        }
+        self.highlights
+            .drain_sinks(
+                self.highlights_owner,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await;
+    }
+
+    pub async fn refresh_highlights(&self) -> anyhow::Result<()> {
+        self.start_highlights_watcher();
+        self.highlights
+            .refresh(self.highlights_owner, &self.store, &self.config, true)
+            .await
+    }
+
+    async fn refresh_highlights_after_write(&self) {
+        // Finish the refresh even if the response times out after the store committed.
+        let app = self.clone();
+        if let Err(error) = tokio::spawn(async move {
+            if let Err(error) = app.refresh_highlights().await {
+                tracing::error!(%error, "public highlights refresh failed");
+            }
+        })
+        .await
+        {
+            tracing::error!(%error, "public highlights refresh task failed");
+        }
     }
 
     pub(crate) fn static_view(&self) -> Self {
@@ -408,6 +587,7 @@ pub fn router(app: App) -> Router {
             ))
             .with_state(app);
     }
+    app.start_highlights_watcher();
     let governor = GovernorConfigBuilder::default()
         .key_extractor(GlobalKeyExtractor)
         .period(app.rate_limit.period)
@@ -415,6 +595,15 @@ pub fn router(app: App) -> Router {
         .finish()
         .expect("validated rate limit");
     let routes = public_routes()
+        .route(
+            "/api/public/v1/highlights",
+            get(highlights::json).options(highlights::options),
+        )
+        .route(
+            "/api/public/v1/highlights.bin",
+            get(highlights::bin).options(highlights::options),
+        )
+        .route("/api/public/v1/highlights/ws", get(highlights::ws))
         .route("/auth/login", get(admin::login))
         .route("/auth/callback", get(admin::callback))
         .route("/auth/logout", get(admin::logout_page).post(admin::logout))
@@ -477,7 +666,12 @@ pub fn router(app: App) -> Router {
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(ready))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .layer(CompressionLayer::new())
+        // A coded response must not reuse the strong ETag of the identity bytes.
+        .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(
+            |_: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &axum::http::Extensions| {
+                !headers.contains_key(header::ETAG)
+            },
+        )))
         .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
             tracing::info_span!("http.request", method = %request.method(), route = request.extensions().get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str).unwrap_or(""))
         }))
