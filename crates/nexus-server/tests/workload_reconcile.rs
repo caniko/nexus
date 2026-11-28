@@ -648,15 +648,15 @@ mod linux {
                 assert_eq!((summary.minted, summary.revoked), (1, 1));
             } else {
                 fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
-                let error = result.unwrap_err();
+                let error = result.unwrap_err().to_string();
                 assert!(
-                    error
-                        .to_string()
-                        .starts_with("clean retired workload token processor")
+                    error.starts_with("clean retired workload token processor"),
+                    "{error}"
                 );
-                assert!(error.chain().any(|cause| {
-                    cause.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::ACCESS)
-                }));
+                assert!(
+                    error.contains(&rustix::io::Errno::ACCESS.to_string()),
+                    "{error}"
+                );
                 assert!(p1.is_file());
             }
             let retired = store.token(&old.id).await.unwrap().unwrap();
