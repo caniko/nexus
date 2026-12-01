@@ -5,7 +5,14 @@ use nexus_core::parse_json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::{Mutex, RwLock};
 
-pub struct MemoryStore(RwLock<Data>, Mutex<()>, tokio::sync::broadcast::Sender<()>);
+mod live;
+
+pub struct MemoryStore(
+    RwLock<Data>,
+    Mutex<()>,
+    tokio::sync::broadcast::Sender<()>,
+    tokio::sync::broadcast::Sender<crate::live::LiveEvent>,
+);
 
 impl Default for MemoryStore {
     fn default() -> Self {
@@ -13,6 +20,7 @@ impl Default for MemoryStore {
             Default::default(),
             Mutex::new(()),
             tokio::sync::broadcast::channel(1).0,
+            tokio::sync::broadcast::channel(1024).0,
         )
     }
 }
@@ -137,6 +145,7 @@ impl TokenReconcileSession for MemoryReconcileSession<'_> {
 
 #[derive(Default)]
 struct Data {
+    live: live::Data,
     principals: HashMap<String, Principal>,
     by_subject: HashMap<(String, String), String>,
     sessions: HashMap<String, Session>,
@@ -218,6 +227,21 @@ impl Data {
 }
 
 impl TrackData {
+    fn public_impact(&self, track: &TrackConfig) -> Value {
+        #[cfg(not(feature = "brick-disclosure"))]
+        let _ = track;
+        #[cfg(feature = "brick-disclosure")]
+        let feedback: Vec<_> = self
+            .feedback
+            .values()
+            .filter(|(record, _, doc)| track.disclosure && self.feedback_is_public(record, doc))
+            .map(|(_, _, doc)| doc)
+            .collect();
+        #[cfg(not(feature = "brick-disclosure"))]
+        let feedback = vec![];
+        impact::score(&self.latest(), &feedback)
+    }
+
     fn snapshot(&self, id: &str) -> Option<&Snapshot> {
         self.reviews
             .values()
@@ -258,6 +282,10 @@ impl TrackData {
 
 #[async_trait]
 impl NexusStore for MemoryStore {
+    fn live(&self) -> Option<&dyn LiveStore> {
+        Some(self)
+    }
+
     fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation> {
         use tokio::sync::{broadcast::error::RecvError, mpsc};
 
@@ -334,6 +362,7 @@ impl NexusStore for MemoryStore {
                         }
                     }
                 }
+                TrackKind::LiveFeed => {}
                 TrackKind::Audit => {
                     for a in d.reviews.values() {
                         let Some(published_at) = a.published_at else {
@@ -624,6 +653,7 @@ impl NexusStore for MemoryStore {
         data.check_credential(actor)?;
         let d = data.tracks.get_mut(&track.id).ok_or(StoreError::NotFound)?;
         let entry = d.reviews.get(id).ok_or(StoreError::NotFound)?;
+        let withdrawn = entry.published_at.is_some() && matches!(action, Action::Unpublish);
         #[cfg(feature = "brick-disclosure")]
         let open = track.disclosure
             && matches!(action, Action::Publish)
@@ -664,6 +694,13 @@ impl NexusStore for MemoryStore {
         let entry = d.reviews.get_mut(id).ok_or(StoreError::NotFound)?;
         entry.state = state.to_owned();
         entry.published_at = publication;
+        if matches!(action, Action::Publish | Action::Unpublish) {
+            if let Some(origin) = approval.live_origin {
+                live::project(&mut data, &self.3, track, origin, withdrawn);
+            } else if withdrawn {
+                live::clear_projection(&mut data.live, track);
+            }
+        }
         if override_by.is_some() {
             tracing::info!(
                 principal = actor.principal_id,
@@ -886,19 +923,10 @@ impl NexusStore for MemoryStore {
 
     async fn public_impact(&self, track: &TrackConfig) -> Result<Value> {
         let data = self.0.read().await;
-        let Some(d) = data.tracks.get(&track.id) else {
-            return Ok(impact::score(&[], &[]));
-        };
-        #[cfg(feature = "brick-disclosure")]
-        let feedback: Vec<_> = d
-            .feedback
-            .values()
-            .filter(|(record, _, doc)| track.disclosure && d.feedback_is_public(record, doc))
-            .map(|(_, _, doc)| doc)
-            .collect();
-        #[cfg(not(feature = "brick-disclosure"))]
-        let feedback = vec![];
-        Ok(impact::score(&d.latest(), &feedback))
+        Ok(data
+            .tracks
+            .get(&track.id)
+            .map_or_else(|| impact::score(&[], &[]), |d| d.public_impact(track)))
     }
 }
 

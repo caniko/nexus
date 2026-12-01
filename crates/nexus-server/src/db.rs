@@ -1,8 +1,11 @@
 mod highlights;
 mod impact;
+mod live;
 mod memory;
 mod pg;
+mod projection;
 
+pub use live::{LiveStore, LiveWrite};
 pub use memory::MemoryStore;
 pub use pg::PgStore;
 
@@ -186,6 +189,7 @@ impl<'a> Credential<'a> {
 pub struct PublicationApproval<'a> {
     pub dandiset_meta_sha256: Option<&'a str>,
     pub hold_override: Option<&'a str>, // administrator's reason
+    pub live_origin: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -223,11 +227,6 @@ pub(crate) fn permits(list: Option<&[String]>, value: Option<&str>) -> bool {
     list.is_none_or(|list| value.is_some_and(|value| list.iter().any(|item| item == value)))
 }
 
-#[cfg(any(
-    feature = "brick-subject-review",
-    feature = "brick-audit",
-    feature = "brick-disclosure"
-))]
 impl Token {
     fn check_scope(&self, track_id: &str, subject: Option<&str>) -> Result<()> {
         if !permits(self.track_scope.as_deref(), Some(track_id))
@@ -300,7 +299,9 @@ impl Package {
     ) -> Result<(&str, &nexus_core::Upload, &[nexus_core::bundle::Artifact])> {
         match self {
             #[cfg(feature = "brick-subject-review")]
-            Self::Review(r) if kind != TrackKind::Audit => Ok((&r.id, &r.upload, &r.review.files)),
+            Self::Review(r) if matches!(kind, TrackKind::Dandi | TrackKind::SubjectReview) => {
+                Ok((&r.id, &r.upload, &r.review.files))
+            }
             #[cfg(feature = "brick-audit")]
             Self::Audit(p) if kind == TrackKind::Audit => Ok((&p.id, &p.upload, &p.manifest.files)),
             _ => Err(StoreError::Conflict),
@@ -423,6 +424,10 @@ pub trait TokenReconcileSession: Send {
 
 #[async_trait]
 pub trait NexusStore: Send + Sync {
+    fn live(&self) -> Option<&dyn LiveStore> {
+        None
+    }
+
     async fn ready(&self) -> Result<()>;
     async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>>;
     async fn principal(&self, id: &str) -> Result<Option<Principal>>;

@@ -61,7 +61,7 @@ pub async fn render_static_site(
         let method = format!("{root}/method");
         paths.insert(method.clone(), html_path(&method));
         let mut resources = vec!["feed.xml".into(), "rss.xml".into()];
-        if track.kind != TrackKind::Audit {
+        if matches!(track.kind, TrackKind::Dandi | TrackKind::SubjectReview) {
             resources.extend(
                 [
                     "data/results.tsv",

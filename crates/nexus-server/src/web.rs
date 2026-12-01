@@ -2,6 +2,7 @@ mod admin;
 mod api;
 pub(crate) mod feeds;
 mod highlights;
+mod live;
 mod public;
 mod svg;
 
@@ -10,13 +11,14 @@ use crate::{
     db::{HighlightsInvalidation, NexusStore, StoreError},
     highlights::{HighlightsCache, HighlightsSinkConfig},
 };
+use anyhow::Context;
 use askama::Template;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use nexus_core::{NexusConfig, SiteConfig, TrackConfig, TrackKind};
 use std::{
@@ -27,18 +29,18 @@ use tokio::{sync::Semaphore, time::Instant};
 use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor,
 };
+#[cfg(any(
+    feature = "brick-subject-review",
+    feature = "brick-audit",
+    feature = "brick-disclosure"
+))]
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::{
     compression::{CompressionLayer, DefaultPredicate, Predicate},
     set_header::SetResponseHeaderLayer,
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
-#[cfg(any(
-    feature = "brick-subject-review",
-    feature = "brick-audit",
-    feature = "brick-disclosure"
-))]
-use {axum::routing::put, tower_http::limit::RequestBodyLimitLayer};
 
 /// Per-process request budget, independent of any client-supplied proxy headers.
 #[derive(Clone, Copy)]
@@ -91,6 +93,8 @@ pub struct App {
     highlights_owner: u64,
     highlights_watcher: Arc<OnceLock<HighlightsWatcher>>,
     highlights_ws: Arc<Semaphore>,
+    live_streams: Arc<Semaphore>,
+    stop_live_streams: tokio::sync::watch::Sender<bool>,
     rate_limit: RateLimit,
     #[cfg(any(
         feature = "brick-subject-review",
@@ -136,6 +140,8 @@ impl App {
             highlights_owner,
             highlights_watcher: Arc::default(),
             highlights_ws: Arc::new(Semaphore::new(256)),
+            live_streams: Arc::new(Semaphore::new(256)),
+            stop_live_streams: tokio::sync::watch::channel(false).0,
             rate_limit,
             #[cfg(any(
                 feature = "brick-subject-review",
@@ -148,6 +154,39 @@ impl App {
 
     pub fn config(&self) -> &NexusConfig {
         &self.config
+    }
+
+    pub fn stop_live_streams(&self) {
+        self.stop_live_streams.send_replace(true);
+    }
+
+    pub(crate) fn live(&self) -> Result<&dyn crate::db::LiveStore> {
+        self.store.live().ok_or(Error::Unavailable)
+    }
+
+    pub async fn initialize_live(&self) -> anyhow::Result<()> {
+        let origin =
+            crate::live::origin(&self.config.site.public_origin).expect("validated origin");
+        let store = self.store.live().context("live storage unavailable")?;
+        for track in self
+            .config
+            .tracks
+            .iter()
+            .filter(|track| track.enabled && track.kind != TrackKind::LiveFeed)
+        {
+            store.project_publications(track, &origin).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    async fn project_live_track(&self, track: &TrackConfig) -> Result<()> {
+        if let Some(store) = self.store.live() {
+            let origin =
+                crate::live::origin(&self.config.site.public_origin).expect("validated origin");
+            store.project_publications(track, &origin).await?;
+        }
+        Ok(())
     }
 
     pub fn with_highlights_sinks(self, config: HighlightsSinkConfig) -> anyhow::Result<Self> {
@@ -357,7 +396,7 @@ impl App {
 
     pub fn review_track(&self, id: &str) -> Result<&TrackConfig> {
         let track = self.track(id)?;
-        (track.kind != TrackKind::Audit)
+        matches!(track.kind, TrackKind::Dandi | TrackKind::SubjectReview)
             .then_some(track)
             .ok_or(Error::NotFound)
     }
@@ -406,7 +445,8 @@ pub(crate) fn validated_effective_tracks(config: &NexusConfig) -> anyhow::Result
         anyhow::ensure!(
             track_supported(track.kind)
                 && (!track.disclosure
-                    || (track.kind != TrackKind::Audit && cfg!(feature = "brick-disclosure"))),
+                    || (matches!(track.kind, TrackKind::Dandi | TrackKind::SubjectReview)
+                        && cfg!(feature = "brick-disclosure"))),
             "track '{}' requires an unsupported capability",
             track.id
         );
@@ -470,6 +510,7 @@ pub(crate) fn track_supported(kind: TrackKind) -> bool {
         TrackKind::Dandi => cfg!(feature = "brick-dandi"),
         TrackKind::SubjectReview => cfg!(feature = "brick-subject-review"),
         TrackKind::Audit => cfg!(feature = "brick-audit"),
+        TrackKind::LiveFeed => true,
     }
 }
 
@@ -551,6 +592,11 @@ pub(crate) fn public_routes() -> Router<App> {
         .route("/robots.txt", get(feeds::robots))
         .route("/llms.txt", get(feeds::llms))
         .route("/feed.xml", get(feeds::site_atom))
+        .route("/api/public/v1/values", get(live::values))
+        .route("/api/public/v1/values/{track}/{key}", get(live::value))
+        .route("/api/public/v1/values/batch", post(live::batch))
+        .route("/api/public/v1/developments", get(live::developments))
+        .route("/api/public/v1/stream", get(live::stream))
         .route("/{track}/feed.xml", get(feeds::track_atom))
         .route("/{track}/rss.xml", get(feeds::track_rss))
         .route("/{track}", get(public::track_index))
@@ -604,6 +650,9 @@ pub fn router(app: App) -> Router {
             get(highlights::bin).options(highlights::options),
         )
         .route("/api/public/v1/highlights/ws", get(highlights::ws))
+        .route("/api/v1/{track}/values", put(live::put_values))
+        .route("/api/v1/{track}/developments", post(live::post_development))
+        .route("/api/v1/federation/ingest", post(live::ingest))
         .route("/auth/login", get(admin::login))
         .route("/auth/callback", get(admin::callback))
         .route("/auth/logout", get(admin::logout_page).post(admin::logout))

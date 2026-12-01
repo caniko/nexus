@@ -1,4 +1,5 @@
 use super::*;
+mod live;
 #[cfg(feature = "brick-dandi")]
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
@@ -25,6 +26,7 @@ fn reconcile_lock_timeout_fits_postgres_milliseconds() {
 pub struct PgStore {
     pub pool: PgPool,
     reconcile_lock_timeout: Duration,
+    live_listener: tokio::sync::OnceCell<live::Listener>,
 }
 
 struct PgReconcileSession(PgConnection);
@@ -119,15 +121,22 @@ impl TokenReconcileSession for PgReconcileSession {
 }
 
 impl PgStore {
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self {
+            pool,
+            reconcile_lock_timeout: RECONCILE_LOCK_TIMEOUT,
+            live_listener: Default::default(),
+        }
+    }
+
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        Ok(Self {
-            pool: PgPoolOptions::new()
+        Ok(Self::from_pool(
+            PgPoolOptions::new()
                 .max_connections(12)
                 .acquire_timeout(Duration::from_secs(5))
                 .connect(url)
                 .await?,
-            reconcile_lock_timeout: RECONCILE_LOCK_TIMEOUT,
-        })
+        ))
     }
 
     pub fn with_reconcile_lock_timeout(mut self, timeout: Duration) -> Self {
@@ -359,13 +368,17 @@ async fn set_statement_timeout(
 
 #[async_trait]
 impl NexusStore for PgStore {
+    fn live(&self) -> Option<&dyn LiveStore> {
+        Some(self)
+    }
+
     fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation> {
         use HighlightsInvalidation::{Disconnected, Refresh};
         use sqlx::postgres::PgListener;
         use std::time::Duration;
         use tokio::{sync::mpsc, time::timeout};
 
-        let pool = self.0.clone();
+        let pool = self.pool.clone();
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
             let listen = async {
@@ -436,7 +449,7 @@ impl NexusStore for PgStore {
             } else {
                 query_budget.max(Duration::from_millis(1))
             };
-        let mut tx = tokio::time::timeout_at(query_deadline, self.0.begin())
+        let mut tx = tokio::time::timeout_at(query_deadline, self.pool.begin())
             .await
             .map_err(|_| {
                 StoreError::Backend(anyhow::anyhow!(
@@ -491,6 +504,7 @@ impl NexusStore for PgStore {
                         }
                     }
                 }
+                TrackKind::LiveFeed => {}
                 TrackKind::Audit => {
                     #[cfg(feature = "brick-audit")]
                     let verified = {
@@ -564,7 +578,8 @@ impl NexusStore for PgStore {
     async fn ready(&self) -> Result<()> {
         let migrated: bool = sqlx::query_scalar(
             "SELECT to_regclass('public.audit_bundles') IS NOT NULL
-                AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL",
+                AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL
+                AND to_regclass('public.live_values') IS NOT NULL",
         )
         .fetch_one(&self.pool)
         .await?;
@@ -1073,6 +1088,7 @@ impl NexusStore for PgStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            TrackKind::LiveFeed => return Err(StoreError::NotFound),
             TrackKind::Audit => {
                 sqlx::query("UPDATE audit_bundles SET published_at=$2 WHERE id=$1 AND track_id=$3")
                     .bind(id)
@@ -1083,6 +1099,12 @@ impl NexusStore for PgStore {
             }
         }
         if matches!(action, Action::Publish | Action::Unpublish) {
+            let withdrawn = entry.published_at.is_some() && matches!(action, Action::Unpublish);
+            if let Some(origin) = approval.live_origin {
+                live::project(&mut tx, track, origin, withdrawn).await?;
+            } else if withdrawn {
+                live::clear_projection(&mut tx, track).await?;
+            }
             sqlx::query("SELECT pg_notify('nexus_public_highlights', '')")
                 .execute(&mut *tx)
                 .await?;
@@ -1298,15 +1320,20 @@ impl NexusStore for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let entries = sqlx::query_as::<_, StoredEntry>(&format!(
-            "SELECT {REVIEW_COLS} FROM v_latest_reviews WHERE track_id=$1 ORDER BY dandiset_id COLLATE \"C\", id COLLATE \"C\""
-        )).bind(&track.id).fetch_all(&mut *tx).await?
-            .into_iter().map(StoredEntry::decode).collect::<Result<Vec<_>>>()?;
-        let feedback = feedback_docs(&mut *tx, track, None, true).await?;
+        let score = impact_score(&mut tx, track).await?;
         tx.commit().await?;
-        Ok(impact::score(
-            &entries.iter().collect::<Vec<_>>(),
-            &feedback.iter().collect::<Vec<_>>(),
-        ))
+        Ok(score)
     }
+}
+
+async fn impact_score(tx: &mut Transaction<'_, Postgres>, track: &TrackConfig) -> Result<Value> {
+    let entries = sqlx::query_as::<_, StoredEntry>(&format!(
+            "SELECT {REVIEW_COLS} FROM v_latest_reviews WHERE track_id=$1 ORDER BY dandiset_id COLLATE \"C\", id COLLATE \"C\""
+        )).bind(&track.id).fetch_all(&mut **tx).await?
+        .into_iter().map(StoredEntry::decode).collect::<Result<Vec<_>>>()?;
+    let feedback = feedback_docs(&mut **tx, track, None, true).await?;
+    Ok(impact::score(
+        &entries.iter().collect::<Vec<_>>(),
+        &feedback.iter().collect::<Vec<_>>(),
+    ))
 }

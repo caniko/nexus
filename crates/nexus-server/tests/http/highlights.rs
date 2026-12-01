@@ -190,7 +190,7 @@ async fn seed_review(
                 PUBLISHED_AT,
                 PublicationApproval {
                     dandiset_meta_sha256: metadata,
-                    hold_override: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -911,7 +911,12 @@ async fn postgres_publication_lifecycle() {
         .connect_with(options.application_name("nexus-highlights-peer"))
         .await
         .unwrap();
-    publication_lifecycle(store.clone(), Arc::new(PgStore(peer_pool)), Some(&store.0)).await;
+    publication_lifecycle(
+        store.clone(),
+        Arc::new(PgStore::from_pool(peer_pool)),
+        Some(&store.0),
+    )
+    .await;
 
     let (oidc, _provider) = mock_oidc().await;
     let app = configured_app(

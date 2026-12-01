@@ -111,7 +111,7 @@ async fn get(app: &App, headers: HeaderMap, format: Format) -> Response {
     response
 }
 
-fn none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
+pub(super) fn none_match(headers: &HeaderMap, etag: &HeaderValue) -> bool {
     headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
         let mut quoted = false;
         value

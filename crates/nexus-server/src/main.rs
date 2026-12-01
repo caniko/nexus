@@ -4,6 +4,7 @@ use nexus_core::NexusConfig;
 use nexus_server::{
     auth::{Auth, AuthConfig},
     db::{MemoryStore, NexusStore, PgStore},
+    federation::{client as ship_client, ship_once},
     highlights::{HighlightsCache, HighlightsSinkConfig, clear_best_effort_sinks},
     web::{App, RateLimit, router},
 };
@@ -32,6 +33,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve(Box<ServeArgs>),
+    /// Send pending public values and developments once.
+    Ship {
+        #[arg(long, env = "NEXUS_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long, env = "NEXUS_PUBLIC_URL")]
+        public_url: Option<Url>,
+        #[arg(long)]
+        target: Option<String>,
+    },
     Db {
         #[command(subcommand)]
         command: DbCommand,
@@ -471,6 +483,47 @@ async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
         }
     };
     match cli.command {
+        Command::Ship {
+            config,
+            database_url,
+            public_url,
+            target,
+        } => {
+            let mut config = config
+                .map(NexusConfig::load_from_path)
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(url) = public_url {
+                config.site.public_origin = url.to_string();
+            }
+            let store = Arc::new(PgStore::connect(&database_url).await?);
+            let app = App::new_static(store.clone(), config)?;
+            let config = app.config();
+            let origin = Url::parse(&config.site.public_origin)?
+                .origin()
+                .ascii_serialization();
+            let targets = config
+                .ship_targets
+                .iter()
+                .filter(|t| target.as_ref().is_none_or(|id| id == &t.id));
+            ensure!(
+                target.is_none() || targets.clone().next().is_some(),
+                "unknown shipping target"
+            );
+            app.initialize_live().await?;
+            let client = ship_client()?;
+            let live = store.live().context("live storage unavailable")?;
+            let mut failure = None;
+            for target in targets {
+                if let Err(error) = ship_once(live, &client, &origin, target, true).await {
+                    eprintln!("{}: {error:#}", target.id);
+                    failure.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+        }
         Command::Db {
             command: DbCommand::Migrate { database_url },
         } => {
@@ -630,20 +683,48 @@ async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
                     Arc::clone(&store),
                 )
                 .await?;
-                let app = App::new(store, auth, config, rate_limit)?
+                let origin = public_url.origin().ascii_serialization();
+                let client = (!config.ship_targets.is_empty())
+                    .then(ship_client)
+                    .transpose()?;
+                let app = App::new(Arc::clone(&store), auth, config, rate_limit)?
                     .with_highlights_cache(Arc::clone(&highlights))?;
                 let address = listener.local_addr()?;
+                app.initialize_live().await?;
                 // Publish only after all other fallible startup steps have succeeded.
                 app.initialize_highlights().await?;
                 tracing::info!(%address, "Nexus listening");
-                Ok(app)
+                Ok((app, store, client, origin))
             }
             .await;
             let result = match startup {
-                Ok(app) => {
+                Ok((app, store, client, origin)) => {
+                    let mut shippers = Vec::new();
+                    if let Some(client) = client {
+                        for target in app.config().ship_targets.iter().cloned() {
+                            let (store, client, origin) =
+                                (Arc::clone(&store), client.clone(), origin.clone());
+                            shippers.push(tokio::spawn(async move {
+                                let Some(store) = store.live() else { return };
+                                loop {
+                                    if let Err(error) = ship_once(store, &client, &origin, &target, false).await {
+                                        tracing::warn!(target = %target.id, %error, "peer shipping failed");
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(target.poll_interval_secs)).await;
+                                }
+                            }));
+                        }
+                    }
+                    let shutting_down = app.clone();
                     let result = axum::serve(listener, router(app.clone()))
-                        .with_graceful_shutdown(shutdown())
+                        .with_graceful_shutdown(async move {
+                            shutdown().await;
+                            shutting_down.stop_live_streams();
+                        })
                         .await;
+                    for task in shippers {
+                        task.abort();
+                    }
                     app.drain_highlights_sinks().await;
                     result.map_err(Into::into)
                 }
