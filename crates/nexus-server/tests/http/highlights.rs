@@ -914,7 +914,7 @@ async fn postgres_publication_lifecycle() {
     publication_lifecycle(
         store.clone(),
         Arc::new(PgStore::from_pool(peer_pool)),
-        Some(&store.0),
+        Some(&store.pool),
     )
     .await;
 
@@ -940,7 +940,7 @@ async fn postgres_publication_lifecycle() {
     let reviews_lock = "LOCK TABLE reviews IN ACCESS EXCLUSIVE MODE";
     let audit_lock = "LOCK TABLE audit_bundles IN ACCESS EXCLUSIVE MODE";
     for (lock, attempts) in [
-        (reviews_lock, store.0.options().get_max_connections() + 1),
+        (reviews_lock, store.pool.options().get_max_connections() + 1),
         (audit_lock, 1),
     ] {
         let mut tx = blocker.begin().await.unwrap();
