@@ -37,7 +37,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "json", "migrate", "macros", "chrono"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "tls-rustls-ring-webpki", "json", "migrate", "macros", "chrono"] }
 subtle = "2"
 tartan-ui-assets.workspace = true
 tempfile = "3"
