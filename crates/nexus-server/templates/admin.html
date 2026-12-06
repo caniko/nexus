@@ -2,16 +2,28 @@
 {% block content %}
 <h1>Reviewer console</h1>
 <p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a></p>
-<ul>{% for track in tracks %}<li><a href="/admin/{{ track.id }}">{{ track.title }}</a></li>{% endfor %}</ul>
+<nav aria-label="Review tracks"><ul>
+  <li><a href="/admin"{% if selected.is_none() %} aria-current="page"{% endif %}>All tracks</a></li>
+  {% for track in tracks %}<li><a href="/admin/{{ track.id }}"{% if let Some(active) = selected %}{% if active.id == track.id %} aria-current="page"{% endif %}{% endif %}>{{ track.title }}</a></li>{% endfor %}
+</ul></nav>
+{% if show_reviews || show_audits %}
+<nav aria-label="Moderation state">
+  <a href="{{ path }}"{% if state.is_empty() %} aria-current="true"{% endif %}>All states</a>
+  {% for filter in states %} · <a href="{{ path }}?state={{ filter }}"{% if state.as_str() == *filter %} aria-current="true"{% endif %}>{{ filter }}</a>{% endfor %}
+</nav>
+{% endif %}
+{% if show_reviews %}
 <h2>Reviews</h2>
 <p>Publishing makes a review public. It does not verify its findings.</p>
 <ul>{% for row in reviews %}{% let entry = row.entry %}
 {% let summary = row.summary %}
-<li>{% if let Some(id) = entry.dandiset_id %}{{ row.label }} {{ id }}: {% endif %}<a href="/{{ entry.track_id }}/reviews/{{ entry.id }}">{{ summary.label }}</a> · {{ entry.state }}
+<li>{% if let Some(id) = entry.dandiset_id %}{{ row.label }} {{ id }}: {% endif %}<a href="/{{ entry.track_id }}/reviews/{{ entry.id }}">{{ summary.label }}</a> · {% if entry.published_at.is_some() %}published{% else %}{{ entry.state }}{% endif %}
+  {% if row.hold_active %}<span class="tag">Active disclosure hold</span>{% endif %}
   {% include "review-summary.html" %}
   <details><summary>Review SHA-256</summary><code class="hash">{{ entry.id }}</code></details>
   <form method="post" action="/admin/{{ entry.track_id }}/reviews/{{ entry.id }}/state">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="return_to" value="{{ return_to }}">
     {% if entry.published_at.is_some() %}
     <button name="action" value="unpublish">Unpublish</button>
     {% else %}
@@ -21,7 +33,7 @@
       {% if !row.metadata_sha.is_empty() %}
       <p>Check the <a href="#metadata-{{ entry.track_id }}-{{ row.metadata_sha }}">metadata revision</a> before publishing.</p>
       {% endif %}
-      {% if admin && row.disclosure %}
+      {% if admin && row.hold_active %}
       <label><input type="checkbox" name="override_hold" value="true"> Override active disclosure hold</label>
       <label>Override reason <input name="override_reason"></label>
       {% endif %}
@@ -33,34 +45,89 @@
 {% for (track, id, sha, doc) in metadata %}
 <details class="fullnote" id="metadata-{{ track }}-{{ sha }}"><summary>{{ track }} / {{ id }} metadata · <code class="hash">{{ sha }}</code></summary><pre>{{ doc }}</pre></details>
 {% endfor %}
-{% if let Some(track) = disclosure_track %}
+{% endif %}
+{% if show_disclosure %}
 <h2>Disclosure queue</h2>
 <ul>{% for item in disclosure %}
-  <li><strong>{{ item.id }} · {{ item.bucket }}</strong> ({{ item.status }}). Reminder: {{ item.reminder_due }}. Grace ends: {{ item.eligible }}.</li>
+  <li><strong>{{ item.id }} · {{ item.bucket }}</strong> ({{ item.status }}). Reminder: {{ item.reminder_due }}. Grace ends: {{ item.eligible }}.
+    <details><summary>Current JSON</summary><pre>{{ item.raw_doc }}</pre></details>
+  </li>
 {% else %}<li>No disclosure records.</li>{% endfor %}</ul>
+{% for track in disclosure_tracks %}
 <form method="post" action="/admin/{{ track.id }}/feedback">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="feedback">Record feedback for {{ track.title }} (complete <a href="/{{ track.id }}/schema/feedback-1.json">v1 JSON document</a>)</label>
-  <textarea id="feedback" name="record" rows="7" required></textarea>
+  <input type="hidden" name="return_to" value="{{ return_to }}">
+  <label for="feedback-{{ track.id }}">Record feedback for {{ track.title }} (complete <a href="/{{ track.id }}/schema/feedback-1.json">v1 JSON document</a>)</label>
+  <textarea id="feedback-{{ track.id }}" name="record" rows="7" required></textarea>
   <button>Save feedback record</button>
 </form>
+{% endfor %}
 {% endif %}
+{% if show_audits %}
 <h2>Audit bundles</h2>
 <ul>{% for entry in audits %}
 <li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.document["title"].as_str().unwrap_or("Audit bundle") }}</a>
   <details><summary>Bundle SHA-256</summary><code class="hash">{{ entry.id }}</code></details>
   <form method="post" action="/admin/{{ entry.track_id }}/bundles/{{ entry.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="return_to" value="{{ return_to }}">
     {% if entry.published_at.is_some() %}<button name="action" value="unpublish">Unpublish</button>
     {% else %}<button name="action" value="publish">Publish</button>{% endif %}
   </form></li>
 {% else %}<li>No bundles queued.</li>{% endfor %}</ul>
+{% endif %}
+{% if selected.is_some() %}
+{% if !live_tracks.is_empty() %}
+<h2>Live Values</h2>
+<ul>{% for value in live_values %}
+  <li><code>{{ value.data.key }}</code> · {% if value.data.is_public %}Public{% else %}Private{% endif %} · <code>{{ value.data.value }}</code></li>
+{% else %}<li>No live values.</li>{% endfor %}</ul>
+<h2>Recent Developments</h2>
+<ul>{% for development in developments %}
+  <li>{{ development.data.title }} · {% if development.data.is_public %}Public{% else %}Private{% endif %} · {{ development.data.occurred_at }}<p>{{ development.data.summary }}</p></li>
+{% else %}<li>No developments.</li>{% endfor %}</ul>
+{% endif %}
+{% else if !live_tracks.is_empty() %}
+<h2>Live Feeds</h2>
+<ul>{% for track in live_tracks %}<li><a href="/admin/{{ track.id }}">{{ track.title }}</a></li>{% endfor %}</ul>
+{% endif %}
+{% if !live_tracks.is_empty() || !ship_states.is_empty() %}
+<h2>Peer Shipping status</h2>
+<p>Shipping status is shared across each peer’s tracks.</p>
+<div class="scroll" tabindex="0" role="region" aria-label="Peer shipping status">
+<table class="ledger">
+  <thead><tr><th scope="col">Peer ID</th><th scope="col">Last shipped</th><th scope="col">Last acknowledged sequence</th><th scope="col">Consecutive failures</th><th scope="col">Last error</th></tr></thead>
+  <tbody>{% for peer in ship_states %}
+  <tr><th scope="row">{{ peer.target_id }}</th><td>{% if let Some(date) = peer.last_shipped_at %}{{ date }}{% else %}Never{% endif %}</td><td>{{ peer.last_acked_seq }}</td><td>{{ peer.consecutive_failures }}</td><td>{{ peer.last_error.as_deref().unwrap_or("None") }}</td></tr>
+  {% else %}<tr><td colspan="5">No shipping peers configured.</td></tr>{% endfor %}</tbody>
+</table>
+</div>
+{% endif %}
 {% if admin %}
-<h2>Offboard a principal</h2>
-<form method="post" action="/admin/principals/disable">
-  <input type="hidden" name="csrf" value="{{ csrf }}">
-  <label for="disable-principal">Principal ID to disable</label><input id="disable-principal" name="principal" required>
-  <button>Disable principal</button>
-</form>
+<h2>Principals</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Principals">
+<table class="ledger">
+  <thead><tr><th scope="col">ID</th><th scope="col">Issuer</th><th scope="col">Subject</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+  <tbody>{% for principal in principals %}
+    <tr><th scope="row"><code class="hash">{{ principal.id }}</code></th><td>{{ principal.issuer }}</td><td>{{ principal.subject }}</td>
+    <td>{% if principal.disabled_at.is_some() %}Disabled{% else %}Active{% endif %}</td><td>
+      {% if principal.disabled_at.is_some() %}
+      <form method="post" action="/admin/principals/{{ principal.id }}/enable">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <button>Re-enable</button>
+      </form>
+      {% else if principal.id != principal_id %}
+      <form method="post" action="/admin/principals/disable">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <input type="hidden" name="principal" value="{{ principal.id }}">
+        <button>Disable</button>
+      </form>
+      {% else %}Current admin{% endif %}
+    </td></tr>
+  {% endfor %}</tbody>
+</table>
+</div>
 {% endif %}
 {% endblock %}

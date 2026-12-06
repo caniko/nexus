@@ -120,6 +120,19 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
     newer.doc["asset_selection"]["scope"] = json!("nwb");
     newer.doc["asset_selection"]["policy"] = json!("sample");
     newer.doc["findings"][0]["statement_md"] = json!("Replacement finding");
+    newer.doc["findings"][0]["metric"] = json!("flag_rate");
+    newer.doc["findings"][0]["value"] = json!(0.4);
+    newer.doc["findings"][0]["threshold"] = json!(0.2);
+    newer.doc["contributor"] = json!({
+        "name": "Ada Example", "affiliation": "Example Lab",
+        "orcid": "0000-0001-2345-6789", "handle": "ada-reviewer",
+    });
+    let deliverable = sha256(&newer.files["artifacts/report.html"]);
+    newer.doc["improvements"] = json!([{
+        "id": "i01", "kind": "metadata_fix", "addresses": ["f01"],
+        "description_md": "Added **quality labels**.", "metric": "flag_rate",
+        "before": 0.4, "after": 0, "deliverable_sha256": deliverable,
+    }]);
     // Find a replacement whose hash loses the old timestamp/ID tie-break.
     let newer_id = (0..256)
         .find_map(|variant| {
@@ -152,8 +165,19 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
                 .unwrap();
         }
     }
+    let mut draft = review_fixture("000123");
+    draft.doc["supersedes"] = json!(newer_id);
+    let draft_id = id(&draft.doc);
+    store
+        .put(
+            credential,
+            &REVIEWS,
+            Package::Review(ReviewBundle::validate(&draft_id, draft).unwrap()),
+        )
+        .await
+        .unwrap();
     let (oidc, _provider) = mock_oidc().await;
-    let router = app(store, &oidc, false).await;
+    let router = app(store.clone(), &oidc, false).await;
     let index = get(&router, "/reviews", None).await;
     assert_eq!(index.status(), StatusCode::OK);
     let index = text(index).await;
@@ -169,6 +193,111 @@ async fn superseded_reviews_do_not_count_or_win_publication_ties() {
     )));
     assert!(subject.contains("Replacement finding"));
     assert!(!subject.contains("Superseded finding"));
+    let older_page = get(&router, &format!("/reviews/reviews/{older_id}"), None).await;
+    assert_eq!(older_page.status(), StatusCode::OK);
+    assert!(text(older_page).await.contains(&format!(
+        "Superseded by</strong> <a class=\"hash\" href=\"/reviews/reviews/{newer_id}\""
+    )));
+    let newer_page = get(&router, &format!("/reviews/reviews/{newer_id}"), None).await;
+    assert_eq!(newer_page.status(), StatusCode::OK);
+    let newer_page = text(newer_page).await;
+    assert!(!newer_page.contains("Superseded by"));
+    assert!(!newer_page.contains(&draft_id));
+    for expected in [
+        "<h2>Improvements</h2>",
+        "<strong>metadata_fix</strong>",
+        "Added <strong>quality labels</strong>.",
+        "href=\"#finding-f01\">f01</a>",
+        "id=\"finding-f01\"",
+        "<dt>Before</dt><dd>0.4</dd><dt>After</dt><dd>0</dd>",
+        "<dt>Severity</dt><dd>minor</dd><dt>Scope</dt><dd>dandiset</dd>",
+        "<dt>Value</dt><dd>0.4</dd><dt>Threshold</dt><dd>0.2</dd>",
+        "<dt>Name</dt><dd>Ada Example</dd>",
+        "<dt>Affiliation</dt><dd>Example Lab</dd>",
+        "<dt>ORCID</dt><dd>0000-0001-2345-6789</dd>",
+        "<dt>Handle</dt><dd>ada-reviewer</dd>",
+        &format!(
+            "Deliverable: <a download=\"artifacts/report.html\" href=\"/reviews/artifacts/{deliverable}\""
+        ),
+        &format!("<dt>Supersedes</dt><dd><a class=\"hash\" href=\"/reviews/reviews/{older_id}\""),
+    ] {
+        assert!(newer_page.contains(expected), "missing {expected}");
+    }
+    store
+        .moderate(
+            credential,
+            &REVIEWS,
+            &older_id,
+            Action::Unpublish,
+            now(),
+            PublicationApproval::default(),
+        )
+        .await
+        .unwrap();
+    let path = format!("/reviews/reviews/{newer_id}");
+    let link =
+        format!("<dt>Supersedes</dt><dd><a class=\"hash\" href=\"/reviews/reviews/{older_id}\"");
+    let public = text(get(&router, &path, None).await).await;
+    assert!(public.contains(&format!(
+        "<dt>Supersedes</dt><dd><code class=\"hash\">{older_id}</code></dd>"
+    )));
+    assert!(!public.contains(&link));
+    let cookie = login_cookie(&router, &oidc).await;
+    assert!(
+        text(get(&router, &path, Some(&cookie)).await)
+            .await
+            .contains(&link)
+    );
+}
+
+#[tokio::test]
+async fn audit_ledger_paginates_filtered_results_without_a_status_dropdown() {
+    let store = Arc::new(MemoryStore::default());
+    let principal = store
+        .provision_principal("reviewer", "mock://issuer/", "reviewer")
+        .await
+        .unwrap();
+    let credential = Credential::principal(&principal.id);
+    for n in 0..101 {
+        let mut upload = audit_fixture();
+        upload.doc["title"] = json!(format!("Fixture bundle {n:03}"));
+        let id = id(&upload.doc);
+        let bundle =
+            AuditBundle::validate_for_track(&AUDITS.audit_spec().unwrap(), &id, upload).unwrap();
+        store
+            .put(credential, &AUDITS, Package::Audit(bundle))
+            .await
+            .unwrap();
+        store
+            .moderate(
+                credential,
+                &AUDITS,
+                &id,
+                Action::Publish,
+                n,
+                PublicationApproval::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let (oidc, _provider) = mock_oidc().await;
+    let nexus = app(store, &oidc, false).await;
+    let first = text(get(&nexus, "/audits?q=Fixture&sort=title", None).await).await;
+    assert_eq!(first.matches("/audits/bundles/").count(), 100);
+    assert!(first.contains("Fixture bundle 000"));
+    assert!(!first.contains("Fixture bundle 100"));
+    assert!(!first.contains("<select name=\"status\""));
+    assert!(!first.contains("Previous results"));
+    assert!(first.contains("href=\"/audits?q=Fixture&#38;sort=title&#38;page=1\">Next results"));
+    let second = text(get(&nexus, "/audits?q=Fixture&sort=title&page=1", None).await).await;
+    assert_eq!(second.matches("/audits/bundles/").count(), 1);
+    assert!(second.contains("Fixture bundle 100"));
+    assert!(
+        second.contains("href=\"/audits?q=Fixture&#38;sort=title&#38;page=0\">Previous results")
+    );
+    assert!(!second.contains("Next results"));
+    let default = text(get(&nexus, "/audits", None).await).await;
+    assert!(default.contains("href=\"/audits?page=1\">Next results"));
 }
 
 #[tokio::test]
@@ -197,7 +326,8 @@ async fn editorial_public_routes() {
     assert!(tracker.contains("property=\"og:description\""));
     assert!(tracker.contains("property=\"og:url\" content=\"http://127.0.0.1:8780/reviews\""));
     assert!(tracker.contains("href=\"/favicon.svg\""));
-    assert!(tracker.contains("href=\"/auth/login\""));
+    assert!(tracker.contains("href=\"/auth/login?next=%2Freviews\""));
+    assert!(home.contains("href=\"/auth/login\""));
     assert!(!tracker.contains("href=\"/auth/logout\""));
     assert!(!tracker.contains("href=\"/admin\""));
     assert!(!tracker.contains("untrusted.example"));
@@ -262,7 +392,11 @@ fn assert_strict_html(response: &axum::response::Response) {
 }
 
 async fn begin(router: &Router, oidc: &Mock) -> (String, String) {
-    let response = get(router, "/auth/login", None).await;
+    begin_at(router, oidc, "/auth/login").await
+}
+
+async fn begin_at(router: &Router, oidc: &Mock, login: &str) -> (String, String) {
+    let response = get(router, login, None).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
     let query: std::collections::HashMap<_, _> = location.query_pairs().into_owned().collect();
@@ -282,6 +416,11 @@ async fn begin(router: &Router, oidc: &Mock) -> (String, String) {
     )
 }
 
+fn assert_redirect(response: &axum::response::Response, target: &str) {
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], target);
+}
+
 fn hidden(html: &str, prefix: &str, end: char) -> String {
     html.split_once(prefix)
         .unwrap()
@@ -293,12 +432,285 @@ fn hidden(html: &str, prefix: &str, end: char) -> String {
 }
 
 #[tokio::test]
+async fn admin_gets_redirect_before_route_and_query_validation() {
+    let (oidc, server) = mock_oidc().await;
+    let router = app_with(
+        Arc::new(MemoryStore::default()),
+        &oidc,
+        true,
+        nexus_core::NexusConfig {
+            tracks: vec![track("sorrel", nexus_core::TrackKind::Dandi, false)],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+
+    for (path, next, status) in [
+        ("/admin/sorrel", "%2Fadmin%2Fsorrel", StatusCode::OK),
+        (
+            "/admin/sorrel?foo=1",
+            "%2Fadmin%2Fsorrel%3Ffoo%3D1",
+            StatusCode::OK,
+        ),
+        (
+            "/admin/nonexistent",
+            "%2Fadmin%2Fnonexistent",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/admin/", "%2Fadmin%2F", StatusCode::NOT_FOUND),
+        (
+            "/admin/sorrel?state=pending&state=accepted",
+            "%2Fadmin%2Fsorrel%3Fstate%3Dpending%26state%3Daccepted",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let target = format!("/auth/login?next={next}");
+        let response = get(&router, path, None).await;
+        assert_redirect(&response, &target);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let (callback, binding) = begin_at(&router, &oidc, &target).await;
+        let response = get(&router, &callback, Some(&binding)).await;
+        assert_redirect(&response, path);
+        let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+        let page = get(&router, path, Some(cookie)).await;
+        assert_eq!(page.status(), status);
+        if status == StatusCode::NOT_FOUND {
+            assert_strict_html(&page);
+            assert!(text(page).await.contains("<h1>Not Found</h1>"));
+        }
+    }
+
+    let stale = get(&router, "/admin", Some("__Host-nexus_session=invalid")).await;
+    assert_redirect(&stale, "/auth/login?next=%2Fadmin");
+    assert_eq!(
+        stale.headers()[header::SET_COOKIE],
+        "__Host-nexus_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+    );
+    assert_redirect(
+        &get(&router, "/admin/tokens", None).await,
+        "/auth/login?next=%2Fadmin%2Ftokens",
+    );
+    let bearer = send(
+        &router,
+        request(Method::GET, "/admin/sorrel").header(header::AUTHORIZATION, "Bearer upload"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(bearer.status(), StatusCode::FORBIDDEN);
+    assert!(!bearer.headers().contains_key(header::LOCATION));
+    let post = form(&router, "/admin/tokens", "", &[]).await;
+    assert_eq!(post.status(), StatusCode::UNAUTHORIZED);
+    assert!(!post.headers().contains_key(header::LOCATION));
+    assert!(text(post).await.contains("authentication required"));
+
+    oidc.ordinary_browser.store(true, Ordering::Relaxed);
+    let ordinary = login_cookie(&router, &oidc).await;
+    let page = get(&router, "/admin/sorrel", Some(&ordinary)).await;
+    assert_eq!(page.status(), StatusCode::FORBIDDEN);
+    assert!(!page.headers().contains_key(header::LOCATION));
+    assert_strict_html(&page);
+    let page = text(page).await;
+    assert!(page.contains("Your account does not have reviewer or administrator permissions."));
+    assert!(page.contains("href=\"/auth/logout\""));
+    assert!(!page.contains("href=\"/auth/login"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn login_rejects_unsafe_returns_and_skips_oidc_when_signed_in() {
+    let (oidc, server) = mock_oidc().await;
+    let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let long = format!("/{}", "x".repeat(2048));
+    for next in [
+        "//evil.com",
+        "/\\evil.com",
+        "https://evil.com",
+        "/reviews\\other",
+        "/auth/logout",
+        "/auth/login",
+        "/auth/callback",
+        "/auth/logout/other",
+        "/auth/login?next=/",
+        "/auth/callback#fragment",
+        "/./auth/login",
+        "/\nreviews",
+        "/\u{7f}",
+        &long,
+    ] {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("next", next)
+            .finish();
+        let login = format!("/auth/login?{query}");
+        let (callback, binding) = begin_at(&router, &oidc, &login).await;
+        assert_redirect(&get(&router, &callback, Some(&binding)).await, "/");
+    }
+
+    let cookie = login_cookie(&router, &oidc).await;
+    for (query, target) in [
+        ("%2Freviews%3Fsort%3Dtitle", "/reviews?sort=title"),
+        ("%2F%2Fevil.com", "/"),
+    ] {
+        let response = get(&router, &format!("/auth/login?next={query}"), Some(&cookie)).await;
+        assert_redirect(&response, target);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_redirect(&get(&router, "/auth/logout", None).await, "/");
+    server.abort();
+}
+
+#[tokio::test]
+async fn oidc_code_callback_clears_binding_after_failed_exchange() {
+    let (oidc, _provider) = mock_oidc().await;
+    let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let (callback, binding) = begin(&router, &oidc).await;
+    let callback = callback.replace("mock-web-code", "exchange-failure");
+    let unbound = get(&router, &callback, None).await;
+    assert_eq!(unbound.status(), StatusCode::UNAUTHORIZED);
+    assert!(!unbound.headers().contains_key(header::SET_COOKIE));
+    let failed = get(&router, &callback, Some(&binding)).await;
+    assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        failed.headers()[header::SET_COOKIE],
+        "__Host-nexus_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+    );
+    let replay = get(&router, &callback, Some(&binding)).await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state() {
+    let (oidc, server) = mock_oidc().await;
+    let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let (older_callback, _) = begin(&router, &oidc).await;
+    for matches_binding in [false, true] {
+        let (callback, binding) = begin(&router, &oidc).await;
+        let denied = if matches_binding {
+            &callback
+        } else {
+            &older_callback
+        };
+        let state = denied.split_once("&state=").unwrap().1;
+        let response = get(
+            &router,
+            &format!(
+                "/auth/callback?error=access_denied&state={state}&error_description=do-not-echo"
+            ),
+            Some(&binding),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_strict_html(&response);
+        if matches_binding {
+            assert_eq!(
+                response.headers()[header::SET_COOKIE],
+                "__Host-nexus_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
+            );
+        } else {
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+        let page = text(response).await;
+        assert!(page.contains("Sign-in was denied."));
+        assert!(page.contains("Try signing in again"));
+        assert!(!page.contains("do-not-echo"));
+        let response = get(&router, &callback, Some(&binding)).await;
+        if matches_binding {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        } else {
+            assert_redirect(&response, "/");
+        }
+    }
+    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 1);
+    for query in ["", "?error=server_error", "?code=mock-web-code"] {
+        let response = get(&router, &format!("/auth/callback{query}"), None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        assert!(
+            text(response)
+                .await
+                .contains("Sign-in could not be completed.")
+        );
+    }
+    server.abort();
+}
+
+async fn device_upload_token(oidc: &Mock) -> String {
+    let client = reqwest::Client::new();
+    let device: Value = client
+        .post(format!("{}device", oidc.issuer))
+        .form(&[
+            ("client_id", "nexus-upload"),
+            ("scope", "openid reviews:write"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token: Value = client
+        .post(format!("{}token", oidc.issuer))
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", "nexus-upload"),
+            ("device_code", device["device_code"].as_str().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    token["access_token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn first_device_flow_token_provisions_a_principal_without_browser_login() {
+    let (oidc, server) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let router = app(store.clone(), &oidc, false).await;
+    let unscoped = oidc.jwt(|claims| claims["scope"] = json!("openid"));
+    let response = whoami(&router, &unscoped).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(text(response).await, "authentication required");
+    assert!(
+        store
+            .principal_by_subject(&oidc.issuer, "test-person")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let response = whoami(&router, &device_upload_token(&oidc).await).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let actor: Value = serde_json::from_str(&text(response).await).unwrap();
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actor["principal_id"], principal.id);
+    assert_eq!(actor["auth_kind"], "oidc");
+    assert_eq!(oidc.device_polls.load(Ordering::Relaxed), 1);
+    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn oidc_pkce_jwks_csrf_and_offboarding() {
     let (oidc, server) = mock_oidc().await;
     let store = Arc::new(MemoryStore::default());
-    let nexus = app(store.clone(), &oidc, true).await;
+    let mut config = nexus_core::NexusConfig::default();
+    config.auth.admin_subjects.push("alternate-reviewer".into());
+    let nexus = app_with(store.clone(), &oidc, true, config, Default::default()).await;
     let jwt = oidc.jwt(|_| {});
-    assert_eq!(whoami(&nexus, &jwt).await.status(), 401); // Must exist in Nexus.
 
     let (callback, binding) = begin(&nexus, &oidc).await;
     let (one, other) = tokio::join!(
@@ -335,7 +747,7 @@ async fn oidc_pkce_jwks_csrf_and_offboarding() {
     );
     let (unbound, binding2) = begin(&nexus, &oidc).await;
     assert_eq!(get(&nexus, &unbound, Some(&binding)).await.status(), 401);
-    assert_eq!(get(&nexus, &unbound, Some(&binding2)).await.status(), 401);
+    assert_redirect(&get(&nexus, &unbound, Some(&binding2)).await, "/");
 
     let valid = whoami(&nexus, &jwt).await;
     assert_eq!(valid.status(), 200);
@@ -355,7 +767,6 @@ async fn oidc_pkce_jwks_csrf_and_offboarding() {
         ("scope", json!("openid reviews:writer")),
         ("scope", Value::Null),
         ("cnf", json!({"jkt": "sender-constrained-token"})),
-        ("sub", json!("stranger")),
     ] {
         let wrong = oidc.jwt(|c| c[key] = value);
         assert_eq!(whoami(&nexus, &wrong).await.status(), 401, "{key}");
@@ -405,20 +816,31 @@ async fn oidc_pkce_jwks_csrf_and_offboarding() {
     .await;
     let workload = hidden(&minted, "id=\"new-token\">", '<');
     assert_eq!(whoami(&nexus, &workload).await.status(), 200);
+    let disable_path = format!("/admin/principals/{principal}/disable");
     assert_eq!(
-        form(
+        form(&nexus, &disable_path, &cookie, &[("csrf", &csrf)])
+            .await
+            .status(),
+        400
+    );
+    oidc.alternate_reviewer.store(true, Ordering::Relaxed);
+    let (other_admin, other_csrf) = session(&nexus, &oidc).await;
+    assert_redirect(
+        &form(
             &nexus,
-            &format!("/admin/principals/{principal}/disable"),
-            &cookie,
-            &[("csrf", &csrf)]
+            &disable_path,
+            &other_admin,
+            &[("csrf", &other_csrf)],
         )
-        .await
-        .status(),
-        303
+        .await,
+        "/admin",
     );
     assert_eq!(whoami(&nexus, &jwt).await.status(), 401);
     assert_eq!(whoami(&nexus, &workload).await.status(), 401);
-    assert_eq!(get(&nexus, "/admin", Some(&cookie)).await.status(), 401);
+    assert_redirect(
+        &get(&nexus, "/admin", Some(&cookie)).await,
+        "/auth/login?next=%2Fadmin",
+    );
     server.abort();
 }
 
@@ -547,6 +969,10 @@ async fn upload_scope_disclosure_and_rendering() {
     unverified["human_verified"] = json!(false);
     unverified["metric"] = json!("quality_labels");
     unverified["n_units"] = json!(10);
+    unverified["scope"] = json!("unit");
+    unverified["asset_id"] = json!("asset-one");
+    unverified["unit_ids"] = json!([3, "cluster-seven"]);
+    unverified["unit_id_namespace"] = json!("nwb_unit_id");
     review.doc["findings"]
         .as_array_mut()
         .unwrap()
@@ -733,6 +1159,10 @@ async fn upload_scope_disclosure_and_rendering() {
         "artifacts/report.html</a>",
         "artifacts/report.html · quality_labels · 10 units assessed</a>",
         "Evidence location: <code>#evidence</code>",
+        "<dt>Asset ID</dt><dd>asset-one</dd>",
+        "<dt>Unit IDs</dt><dd>[3,",
+        "cluster-seven",
+        "<dt>Unit ID namespace</dt><dd>nwb_unit_id</dd>",
     ] {
         assert!(html.contains(label), "{label}");
     }
@@ -788,7 +1218,11 @@ async fn upload_scope_disclosure_and_rendering() {
     assert_eq!(put(&nexus, &p_api, &jwt, &wire_p).await, 201);
     assert_eq!(put(&nexus, &p_api, &jwt, &wire_p).await, 200);
     assert_eq!(get(&nexus, &p_page, None).await.status(), 404);
-    assert_eq!(get(&nexus, &p_page, Some(cookie)).await.status(), 200);
+    let private_audit = get(&nexus, &p_page, Some(cookie)).await;
+    assert_eq!(private_audit.status(), 200);
+    let private_audit = text(private_audit).await;
+    assert!(private_audit.contains("Moderation: <span class=\"tag\">pending</span>"));
+    assert!(private_audit.contains("href=\"/admin/audits\">Back to reviewer console</a>"));
     assert_eq!(
         form(
             &nexus,
@@ -805,11 +1239,9 @@ async fn upload_scope_disclosure_and_rendering() {
             .await
             .contains("Audit fixture")
     );
-    assert!(
-        text(get(&nexus, &p_page, None).await)
-            .await
-            .contains("Audit summary")
-    );
+    let public_audit = text(get(&nexus, &p_page, None).await).await;
+    assert!(public_audit.contains("Audit summary"));
+    assert!(!public_audit.contains("Reviewer status"));
     assert_eq!(
         form(
             &nexus,
@@ -874,6 +1306,603 @@ fn sent_feedback(rid: &str) -> Value {
         "status":"sent","first_notified_at":"2026-01-01T00:00:00Z","publish_eligible_at":"2026-01-31T00:00:00Z",
         "events":[{"at":"2026-01-01T00:00:00Z","status":"sent","actor":"reviewer","subject":subject,
             "channel":"email","recipient":"private@example.test"}]})
+}
+
+#[tokio::test]
+async fn admin_track_sections_redirects_filters_and_feedback() {
+    admin_track_governance(Arc::new(MemoryStore::default())).await;
+}
+
+async fn admin_track_governance(store: Arc<dyn NexusStore>) {
+    use nexus_core::{NexusConfig, TrackKind, config::ShipTarget};
+    use nexus_server::live::{Development, LiveValue};
+
+    let (oidc, server) = mock_oidc().await;
+    let sorrel = track("sorrel", TrackKind::Dandi, true);
+    let audits = track("audits", TrackKind::Audit, false);
+    let router = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        NexusConfig {
+            tracks: vec![
+                sorrel.clone(),
+                audits.clone(),
+                track("live", TrackKind::LiveFeed, false),
+                track("other-live", TrackKind::LiveFeed, false),
+            ],
+            ship_targets: [
+                ("peer-test", "live"),
+                ("peer-other", "other-live"),
+                ("peer-sorrel", "sorrel"),
+            ]
+            .map(|(id, track)| ShipTarget {
+                id: id.into(),
+                remote_url: "https://peer.example.test".into(),
+                token_file: "/unused".into(),
+                tracks: vec![track.into()],
+                target_track: None,
+                target_track_prefix: None,
+                include_live_values: true,
+                include_developments: true,
+                poll_interval_secs: 30,
+                max_batch_size: 10,
+            })
+            .into(),
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = Credential::principal(&principal.id);
+
+    let older = review_fixture("000123");
+    let older_id = id(&older.doc);
+    let mut newer = review_fixture("000124");
+    newer.doc["created_at"] = json!("2026-10-05T00:00:00Z");
+    // Order the hashes oppositely to the creation dates.
+    let newer_id = (0..256)
+        .find_map(|variant| {
+            newer.doc["unique_metadata"] = json!({"variant": variant});
+            let hash = id(&newer.doc);
+            (hash > older_id).then_some(hash)
+        })
+        .unwrap();
+    for (rid, upload) in [(&older_id, older), (&newer_id, newer)] {
+        store
+            .put(
+                actor,
+                &sorrel,
+                Package::Review(ReviewBundle::validate(rid, upload).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    let audit = audit_fixture();
+    let audit_id = id(&audit.doc);
+    store
+        .put(
+            actor,
+            &audits,
+            Package::Audit(
+                AuditBundle::validate_for_track(&audits.audit_spec().unwrap(), &audit_id, audit)
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let moderate = format!("/admin/sorrel/reviews/{older_id}/state");
+    for (return_to, target) in [
+        ("/admin/sorrel", "/admin/sorrel"),
+        ("/admin/sorrel?state=pending", "/admin/sorrel?state=pending"),
+        ("https://other.example/admin", "/admin"),
+        ("//other.example/admin", "/admin"),
+        ("/sorrel", "/admin"),
+        ("/administer", "/admin"),
+        ("/admin/%2e%2e/sorrel", "/admin"),
+    ] {
+        assert_redirect(
+            &form(
+                &router,
+                &moderate,
+                &cookie,
+                &[
+                    ("csrf", &csrf),
+                    ("action", "accept"),
+                    ("return_to", return_to),
+                ],
+            )
+            .await,
+            target,
+        );
+    }
+    assert_redirect(
+        &form(
+            &router,
+            &format!("/admin/audits/bundles/{audit_id}/publish"),
+            &cookie,
+            &[
+                ("csrf", &csrf),
+                ("action", "publish"),
+                ("return_to", "/admin/audits"),
+            ],
+        )
+        .await,
+        "/admin/audits",
+    );
+
+    let mut feedback = sent_feedback(&older_id);
+    let date = |days| {
+        chrono::DateTime::from_timestamp(now() + days * 86_400, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let sent = date(-1_i64);
+    feedback["first_notified_at"] = json!(sent);
+    feedback["publish_eligible_at"] = json!(date(29_i64));
+    feedback["events"][0]["at"] = json!(sent);
+    assert_redirect(
+        &form(
+            &router,
+            "/admin/sorrel/feedback",
+            &cookie,
+            &[
+                ("csrf", &csrf),
+                ("record", &feedback.to_string()),
+                ("return_to", "/admin/sorrel"),
+            ],
+        )
+        .await,
+        "/admin/sorrel",
+    );
+
+    let feedback_path = "/api/v1/sorrel/feedback/contact-1";
+    for path in [feedback_path, "/api/v1/sorrel/feedback/missing"] {
+        assert_eq!(get(&router, path, None).await.status(), 401);
+    }
+    assert_eq!(
+        get(&router, "/api/v1/sorrel/feedback/missing", Some(&cookie))
+            .await
+            .status(),
+        404
+    );
+    let response = get(&router, feedback_path, Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(response).await).unwrap(),
+        feedback
+    );
+    oidc.ordinary_browser.store(true, Ordering::Relaxed);
+    let ordinary = login_cookie(&router, &oidc).await;
+    assert_eq!(
+        get(&router, feedback_path, Some(&ordinary)).await.status(),
+        403
+    );
+    let mut bearers = vec![device_upload_token(&oidc).await];
+    oidc.alternate_uploader.store(true, Ordering::Relaxed);
+    bearers.push(device_upload_token(&oidc).await);
+    let first: Value =
+        serde_json::from_str(&text(whoami(&router, &bearers[0]).await).await).unwrap();
+    let second: Value =
+        serde_json::from_str(&text(whoami(&router, &bearers[1]).await).await).unwrap();
+    assert_eq!(first["auth_kind"], "oidc");
+    assert_eq!(second["auth_kind"], "oidc");
+    assert_ne!(first["principal_id"], second["principal_id"]);
+    for (allowlist, track_scope) in [("000124", "sorrel"), ("000123", "audits")] {
+        let response = form(
+            &router,
+            "/admin/tokens",
+            &cookie,
+            &[
+                ("csrf", &csrf),
+                ("allowlist", allowlist),
+                ("track_scope", track_scope),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        bearers.push(hidden(&text(response).await, "id=\"new-token\">", '<'));
+    }
+    for bearer in bearers {
+        for path in [feedback_path, "/api/v1/sorrel/feedback/missing"] {
+            let response = send(
+                &router,
+                request(Method::GET, path)
+                    .header(header::AUTHORIZATION, format!("Bearer {bearer}")),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    let all = text(get(&router, "/admin", Some(&cookie)).await).await;
+    for marker in [
+        "<h2>Reviews</h2>",
+        "<h2>Audit bundles</h2>",
+        "<h2>Disclosure queue</h2>",
+        "<h2>Live Feeds</h2>",
+        "href=\"/admin\" aria-current=\"page\">All tracks",
+    ] {
+        assert!(all.contains(marker), "{marker}");
+    }
+    let review = text(get(&router, "/admin/sorrel", Some(&cookie)).await).await;
+    for marker in [
+        "<h2>Reviews</h2>",
+        "<h2>Disclosure queue</h2>",
+        "<h2>Peer Shipping status</h2>",
+        ">peer-sorrel</th><td>Never</td>",
+        "href=\"/admin/sorrel\" aria-current=\"page\"",
+        "value=\"/admin/sorrel\"",
+        "Active disclosure hold",
+        "override_hold",
+        "<summary>Current JSON</summary>",
+        "private@example.test",
+    ] {
+        assert!(review.contains(marker), "{marker}");
+    }
+    for excluded in [
+        "<h2>Audit bundles</h2>",
+        "<h2>Live Feeds</h2>",
+        "<h2>Live Values</h2>",
+        ">peer-test<",
+        ">peer-other<",
+    ] {
+        assert!(!review.contains(excluded), "{excluded}");
+    }
+    assert!(review.find(&newer_id).unwrap() < review.find(&older_id).unwrap());
+    let pending = text(get(&router, "/admin/sorrel?state=pending", Some(&cookie)).await).await;
+    assert!(pending.contains(&newer_id));
+    assert!(!pending.contains(&format!("href=\"/sorrel/reviews/{older_id}\"")));
+    assert!(!pending.contains("name=\"override_hold\""));
+    let detail = text(
+        get(
+            &router,
+            &format!("/sorrel/reviews/{older_id}"),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert!(detail.contains("Moderation: <span class=\"tag\">accepted</span>"));
+    assert!(detail.contains("href=\"/admin/sorrel\">Back to reviewer console"));
+    assert_eq!(
+        form(
+            &router,
+            &moderate,
+            &cookie,
+            &[("csrf", &csrf), ("action", "publish")]
+        )
+        .await
+        .status(),
+        409,
+    );
+    assert_redirect(
+        &form(
+            &router,
+            &moderate,
+            &cookie,
+            &[
+                ("csrf", &csrf),
+                ("action", "publish"),
+                ("override_hold", "true"),
+                ("override_reason", "Documented exception"),
+                ("return_to", "/admin/sorrel?state=published"),
+            ],
+        )
+        .await,
+        "/admin/sorrel?state=published",
+    );
+    let audit = text(get(&router, "/admin/audits?state=published", Some(&cookie)).await).await;
+    assert!(audit.contains("<h2>Audit bundles</h2>"));
+    assert!(audit.contains(&audit_id));
+    assert!(!audit.contains("<h2>Reviews</h2>"));
+    assert!(!audit.contains("<h2>Disclosure queue</h2>"));
+    assert!(!audit.contains("<h2>Live Values</h2>"));
+
+    let live = store.live().unwrap();
+    let mut values = Vec::<LiveValue>::new();
+    let mut developments = Vec::<Development>::new();
+    for (key, title, public) in [
+        ("public-count", "Public development", true),
+        ("private-count", "Private development", false),
+    ] {
+        values.push(serde_json::from_value(json!({
+            "track":"live","source_origin":"http://127.0.0.1:8780",
+            "observed_at":"2026-10-06T00:00:00Z","hop_count":0,"key":key,"value":11,
+            "value_type":"number","as_of":"2026-10-06T00:00:00Z","revision":"1","is_public":public,
+        })).unwrap());
+        developments.push(
+            serde_json::from_value(json!({
+                "seq":0,"track":"live","source_origin":"http://127.0.0.1:8780","hop_count":0,
+                "id":key,"kind":"release","title":title,"summary":"Reviewable update",
+                "canonical_url":"https://example.test/release","occurred_at":"2026-10-06T00:00:00Z",
+                "is_public":public,
+            }))
+            .unwrap(),
+        );
+    }
+    live.write("live", actor, values, developments, false)
+        .await
+        .unwrap();
+    let mut peer = live.ship_state("peer-test").await.unwrap();
+    peer.last_acked_seq = 19;
+    peer.last_shipped_at = Some("2026-10-06T00:00:00Z".parse().unwrap());
+    peer.consecutive_failures = 3;
+    peer.last_error = Some("Remote unavailable".into());
+    live.save_ship_state(peer).await.unwrap();
+    let mut retired = live.ship_state("peer-retired").await.unwrap();
+    retired.last_acked_seq = 7;
+    live.save_ship_state(retired).await.unwrap();
+    let page = get(&router, "/admin/live", Some(&cookie)).await;
+    assert_strict_html(&page);
+    let live_page = text(page).await;
+    for marker in [
+        "<h2>Live Values</h2>",
+        "<h2>Recent Developments</h2>",
+        "<h2>Peer Shipping status</h2>",
+        "public-count",
+        "private-count",
+        "Public development",
+        "Private development",
+        "peer-test",
+        "<td>19</td><td>3</td>",
+        "Remote unavailable",
+    ] {
+        assert!(live_page.contains(marker), "{marker}");
+    }
+    for excluded in [
+        "<h2>Reviews</h2>",
+        "<h2>Audit bundles</h2>",
+        "<h2>Disclosure queue</h2>",
+        ">peer-other<",
+        ">peer-sorrel<",
+        ">peer-retired<",
+    ] {
+        assert!(!live_page.contains(excluded), "{excluded}");
+    }
+    let other = text(get(&router, "/admin/other-live", Some(&cookie)).await).await;
+    assert!(other.contains(">peer-other</th><td>Never</td>"));
+    assert!(!other.contains(">peer-test<"));
+    assert!(!other.contains(">peer-sorrel<"));
+    let all = text(get(&router, "/admin", Some(&cookie)).await).await;
+    assert!(all.contains(">peer-test<"));
+    assert!(all.contains(">peer-other</th><td>Never</td>"));
+    assert!(all.contains(">peer-sorrel</th><td>Never</td>"));
+    assert!(!all.contains(">peer-retired<"));
+    assert!(
+        !text(get(&router, "/api/public/v1/values", None).await)
+            .await
+            .contains("private-count")
+    );
+    assert!(
+        !text(get(&router, "/api/public/v1/developments", None).await)
+            .await
+            .contains("Private development")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn admin_principal_and_token_governance() {
+    admin_identity_governance(Arc::new(MemoryStore::default())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn admin_governance_postgres() {
+    let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
+    let store = Arc::new(PgStore::connect(&url).await.unwrap());
+    store.migrate().await.unwrap();
+    admin_track_governance(store.clone()).await;
+    admin_identity_governance(store).await;
+}
+
+async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
+    let (oidc, server) = mock_oidc().await;
+    let router = app(store.clone(), &oidc, false).await;
+    let (admin, csrf) = session(&router, &oidc).await;
+    let admin_id = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    oidc.alternate_reviewer.store(true, Ordering::Relaxed);
+    let reviewer = login_cookie(&router, &oidc).await;
+    let reviewer_id = store
+        .principal_by_subject(&oidc.issuer, "alternate-reviewer")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let page = text(get(&router, "/admin", Some(&admin)).await).await;
+    assert!(page.contains("<h2>Principals</h2>"));
+    assert!(page.contains(&format!("name=\"principal\" value=\"{reviewer_id}\"")));
+    assert!(!page.contains(&format!("name=\"principal\" value=\"{admin_id}\"")));
+    assert!(
+        !text(get(&router, "/admin", Some(&reviewer)).await)
+            .await
+            .contains("<h2>Principals</h2>")
+    );
+    let disable_path = "/admin/principals/disable";
+    let response = form(
+        &router,
+        disable_path,
+        &admin,
+        &[("csrf", &csrf), ("principal", &admin_id)],
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert!(
+        text(response)
+            .await
+            .contains("cannot disable your own principal")
+    );
+    assert_redirect(
+        &form(
+            &router,
+            disable_path,
+            &admin,
+            &[
+                ("csrf", &csrf),
+                ("principal", &reviewer_id),
+                ("return_to", "/admin/reviews"),
+            ],
+        )
+        .await,
+        "/admin/reviews",
+    );
+    assert!(
+        store
+            .principal(&reviewer_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .disabled_at
+            .is_some()
+    );
+    assert_redirect(
+        &get(&router, "/admin", Some(&reviewer)).await,
+        "/auth/login?next=%2Fadmin",
+    );
+    let enable_path = format!("/admin/principals/{reviewer_id}/enable");
+    let page = text(get(&router, "/admin", Some(&admin)).await).await;
+    assert!(page.contains(&enable_path));
+    assert!(page.contains(">Disabled</td>"));
+    assert_eq!(
+        form(&router, &enable_path, &admin, &[("csrf", "wrong")])
+            .await
+            .status(),
+        403
+    );
+    assert_redirect(
+        &form(
+            &router,
+            &enable_path,
+            &admin,
+            &[("csrf", &csrf), ("return_to", "/admin/reviews")],
+        )
+        .await,
+        "/admin/reviews",
+    );
+    assert!(
+        store
+            .principal(&reviewer_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .disabled_at
+            .is_none()
+    );
+    let (reviewer, reviewer_csrf) = session(&router, &oidc).await;
+    assert_eq!(
+        form(
+            &router,
+            &enable_path,
+            &reviewer,
+            &[("csrf", &reviewer_csrf)]
+        )
+        .await
+        .status(),
+        403
+    );
+
+    let mint = form(
+        &router,
+        "/admin/tokens",
+        &reviewer,
+        &[("csrf", &reviewer_csrf)],
+    )
+    .await;
+    assert_eq!(mint.status(), 200);
+    let user_token = hidden(&text(mint).await, "id=\"new-token\">", '<');
+    let user_id = user_token.split('_').nth(1).unwrap();
+    let admin_token = "a".repeat(32);
+    store
+        .create_token(
+            Credential::principal(&admin_id),
+            credential_cases(&admin_token, &admin_id, None),
+        )
+        .await
+        .unwrap();
+    let managed_id = "b".repeat(32);
+    let workload = store
+        .provision_principal(
+            &"w".repeat(43),
+            nexus_server::db::WORKLOAD_PRINCIPAL_ISSUER,
+            "workload:managed-test",
+        )
+        .await
+        .unwrap();
+    let mut managed = credential_cases(&managed_id, &workload.id, None);
+    managed.managed_name = Some("managed-test".into());
+    managed.managed_output_path = Some("/run/nexus/managed-test".into());
+    store
+        .begin_token_reconciliation()
+        .await
+        .unwrap()
+        .create_managed_token(managed)
+        .await
+        .unwrap();
+    let listing = text(get(&router, "/admin/tokens", Some(&reviewer)).await).await;
+    assert!(listing.contains(user_id));
+    assert!(!listing.contains(&managed_id));
+    assert!(!listing.contains(&admin_token));
+    let revoke = |id: &str| format!("/admin/tokens/{id}/revoke");
+    assert_eq!(
+        form(
+            &router,
+            &revoke(&admin_token),
+            &reviewer,
+            &[("csrf", &reviewer_csrf)]
+        )
+        .await
+        .status(),
+        404
+    );
+    let listing = text(get(&router, "/admin/tokens", Some(&admin)).await).await;
+    for marker in [
+        user_id,
+        &reviewer_id,
+        "alternate-reviewer",
+        &managed_id,
+        "workload:managed-test",
+        ">Managed</span>",
+        "User-minted",
+    ] {
+        assert!(listing.contains(marker), "{marker}");
+    }
+    assert!(listing.contains(&revoke(user_id)));
+    assert!(!listing.contains(&revoke(&managed_id)));
+    assert_eq!(
+        form(&router, &revoke(&managed_id), &admin, &[("csrf", &csrf)])
+            .await
+            .status(),
+        404
+    );
+    assert!(
+        store
+            .token(&managed_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    assert_redirect(
+        &form(&router, &revoke(user_id), &admin, &[("csrf", &csrf)]).await,
+        "/admin/tokens",
+    );
+    assert_eq!(whoami(&router, &user_token).await.status(), 401);
+    server.abort();
 }
 
 #[test]
@@ -1476,9 +2505,9 @@ async fn audit_routes(store: Arc<dyn NexusStore>) -> (String, String) {
     let (new_issuer, new_provider) = mock_oidc().await;
     assert_ne!(oidc.issuer, new_issuer.issuer);
     let after_rotation = app(store.clone(), &new_issuer, false).await;
-    assert_eq!(
-        get(&after_rotation, "/admin", Some(&cookie)).await.status(),
-        401
+    assert_redirect(
+        &get(&after_rotation, "/admin", Some(&cookie)).await,
+        "/auth/login?next=%2Fadmin",
     );
     let (new_cookie, _) = session(&after_rotation, &new_issuer).await;
     assert_eq!(
@@ -1794,6 +2823,109 @@ async fn compression_and_rate_limiting_exclude_probes() {
     );
     for probe in ["/healthz", "/readyz"] {
         assert_eq!(get(&nexus, probe, None).await.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test]
+async fn admin_rate_limit_precedes_login_gate() {
+    let (oidc, _server) = mock_oidc().await;
+    let login = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let (cookie, _) = session(&login, &oidc).await;
+    // This store panics if a signed cookie reaches session or principal lookup.
+    let nexus = app_with(
+        Arc::new(highlights::FailingStore::default()),
+        &oidc,
+        true,
+        Default::default(),
+        nexus_server::web::RateLimit::new(1, 1).unwrap(),
+    )
+    .await;
+
+    assert_redirect(
+        &get(&nexus, "/admin/", None).await,
+        "/auth/login?next=%2Fadmin%2F",
+    );
+    for (path, cookie) in [
+        ("/admin/", None),
+        ("/admin", Some(cookie.as_str())),
+        ("/admin/sorrel?state=a&state=b", Some(cookie.as_str())),
+    ] {
+        let response = get(&nexus, path, cookie).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+}
+
+#[tokio::test]
+async fn browser_error_session_lookup_expires_at_request_deadline() {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use std::time::Duration;
+
+    let (oidc, _server) = mock_oidc().await;
+    let login = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let (cookie, _) = session(&login, &oidc).await;
+    // Keep the PostgreSQL handshake pending past the HTTP deadline.
+    let db = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(120))
+        .connect_lazy_with(
+            PgConnectOptions::new()
+                .host("127.0.0.1")
+                .port(db.local_addr().unwrap().port()),
+        );
+    let nexus = app(Arc::new(PgStore::from_pool(pool)), &oidc, true).await;
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(91),
+        get(&nexus, "/fonts/missing.woff2", Some(&cookie)),
+    )
+    .await
+    .expect("error formatter must not wait for the session query past the request timeout");
+    assert!(start.elapsed() >= Duration::from_secs(90));
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_strict_html(&response);
+    assert!(text(response).await.contains("<h1>Not Found</h1>"));
+}
+
+#[tokio::test]
+async fn rate_limited_public_live_responses_keep_allowlisted_cors() {
+    let (oidc, _server) = mock_oidc().await;
+    let nexus = app_with(
+        Arc::new(MemoryStore::default()),
+        &oidc,
+        false,
+        Default::default(),
+        nexus_server::web::RateLimit::new(1, 1).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        get(&nexus, "/style.css", None).await.status(),
+        StatusCode::OK
+    );
+
+    let allowed = nexus_core::ALLOWED_HIGHLIGHTS_ORIGINS[0];
+    for (origin, expected) in [(allowed, Some(allowed)), ("https://denied.example", None)] {
+        let response = send(
+            &nexus,
+            request(Method::GET, "/api/public/v1/values").header(header::ORIGIN, origin),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let headers = response.headers();
+        let origin = headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        assert_eq!(origin.map(|value| value.to_str().unwrap()), expected);
+        if expected.is_some() {
+            assert!(
+                headers
+                    .get_all(header::VARY)
+                    .iter()
+                    .any(|value| value == "Origin")
+            );
+        }
     }
 }
 
@@ -2348,10 +3480,13 @@ async fn managed_workload_tokens(store: Arc<dyn NexusStore>) {
     workload_session.principal_id = principal.id;
     workload_session.reviewer = true;
     store.create_session(workload_session, now()).await.unwrap();
-    assert_eq!(get(&router, "/admin", Some(&cookie)).await.status(), 401);
-    assert_eq!(
-        get(&router, "/admin/tokens", Some(&cookie)).await.status(),
-        401
+    assert_redirect(
+        &get(&router, "/admin", Some(&cookie)).await,
+        "/auth/login?next=%2Fadmin",
+    );
+    assert_redirect(
+        &get(&router, "/admin/tokens", Some(&cookie)).await,
+        "/auth/login?next=%2Fadmin%2Ftokens",
     );
     assert_eq!(whoami(&router, &first).await.status(), 200);
     let audit = audit_fixture();
@@ -3614,6 +4749,23 @@ async fn postgres_audit(store: &Arc<PgStore>) {
             PublicationApproval::default(),
         );
         if token_id.is_none() {
+            let session_id = sha256(b"concurrent-offboarding-session");
+            let create_session = store.create_session(
+                nexus_server::db::Session {
+                    id: session_id.clone(),
+                    principal_id: principal_id.to_owned(),
+                    csrf: "test".into(),
+                    reviewer: true,
+                    expires_at: now() + 60,
+                },
+                now(),
+            );
+            tokio::pin!(create_session);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut create_session)
+                    .await
+                    .is_err()
+            );
             tokio::pin!(moderate);
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(100), &mut moderate)
@@ -3622,6 +4774,11 @@ async fn postgres_audit(store: &Arc<PgStore>) {
             );
             offboarding.commit().await.unwrap();
             assert!(matches!(moderate.await, Err(StoreError::Unauthorized)));
+            assert!(matches!(
+                create_session.await,
+                Err(StoreError::Unauthorized)
+            ));
+            assert!(store.session(&session_id).await.unwrap().is_none());
         } else {
             offboarding.commit().await.unwrap();
         }

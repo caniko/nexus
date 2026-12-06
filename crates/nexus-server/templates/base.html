@@ -33,7 +33,7 @@
     {% if page.reviewer %}<a href="/admin"{% if page.active == "admin" %} aria-current="location"{% endif %}>Reviewer console</a>{% endif %}
     <a href="/auth/logout">Sign out</a>
     {% else %}
-    <a href="/auth/login">Sign in</a>
+    <a href="{{ page.sign_in_url }}">Sign in</a>
     {% endif %}
     {% endif %}
   </nav>

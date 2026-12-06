@@ -124,15 +124,16 @@ pub(super) fn project(
 
 #[async_trait]
 impl LiveStore for MemoryStore {
-    async fn values(
+    async fn read_values(
         &self,
         tracks: &[String],
         keys: Option<&[ValueKey]>,
         prefix: Option<&str>,
+        public_only: bool,
     ) -> Result<Vec<LiveValue>> {
         let data = self.0.read().await;
         let matches = |v: &&LiveValue| {
-            v.data.is_public
+            (!public_only || v.data.is_public)
                 && tracks.contains(&v.track)
                 && prefix.is_none_or(|p| v.data.key.starts_with(p))
         };
@@ -171,14 +172,16 @@ impl LiveStore for MemoryStore {
             .collect())
     }
 
-    async fn developments(
+    async fn read_developments(
         &self,
         tracks: &[String],
         after: Option<i64>,
         limit: i64,
+        public_only: bool,
     ) -> Result<Vec<Development>> {
         let data = self.0.read().await;
-        let matches = |v: &&Development| v.data.is_public && tracks.contains(&v.track);
+        let matches =
+            |v: &&Development| (!public_only || v.data.is_public) && tracks.contains(&v.track);
         Ok(match after {
             Some(seq) => data
                 .live

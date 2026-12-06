@@ -30,7 +30,7 @@ fn allowed_origin(origin: &HeaderValue) -> bool {
         .any(|allowed| origin == *allowed)
 }
 
-fn cors(request: &HeaderMap, response: &mut Response, preflight: bool) {
+pub(super) fn cors(request: &HeaderMap, response: &mut Response, preflight: bool, post: bool) {
     let headers = response.headers_mut();
     headers.append(header::VARY, HeaderValue::from_static("Origin"));
     let mut origins = origins(request);
@@ -40,12 +40,20 @@ fn cors(request: &HeaderMap, response: &mut Response, preflight: bool) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, OPTIONS"),
+            HeaderValue::from_static(if post {
+                "POST, OPTIONS"
+            } else {
+                "GET, OPTIONS"
+            }),
         );
         if preflight {
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("If-None-Match"),
+                HeaderValue::from_static(if post {
+                    "Content-Type"
+                } else {
+                    "If-None-Match"
+                }),
             );
             headers.insert(
                 header::ACCESS_CONTROL_MAX_AGE,
@@ -61,14 +69,18 @@ fn cors(request: &HeaderMap, response: &mut Response, preflight: bool) {
 }
 
 pub(super) async fn options(headers: HeaderMap) -> Response {
-    let mut origins = origins(&headers);
+    preflight(&headers, false)
+}
+
+pub(super) fn preflight(headers: &HeaderMap, post: bool) -> Response {
+    let mut origins = origins(headers);
     let status = if origins.next().is_some_and(allowed_origin) && origins.next().is_none() {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::FORBIDDEN
     };
     let mut response = status.into_response();
-    cors(&headers, &mut response, true);
+    cors(headers, &mut response, true, post);
     response
 }
 
@@ -107,7 +119,7 @@ async fn get(app: &App, headers: HeaderMap, format: Format) -> Response {
         }
         Err(error) => error.into_response(),
     };
-    cors(&headers, &mut response, false);
+    cors(&headers, &mut response, false, false);
     response
 }
 

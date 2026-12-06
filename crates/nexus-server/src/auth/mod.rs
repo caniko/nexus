@@ -18,6 +18,31 @@ use url::Url;
 
 const SESSION_TTL: i64 = 8 * 3600;
 
+pub(crate) fn sanitize_return_to(raw: Option<&str>) -> String {
+    let auth_route = |path: &str| {
+        ["/auth/login", "/auth/callback", "/auth/logout"]
+            .iter()
+            .any(|route| {
+                path.strip_prefix(route)
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+            })
+    };
+    if let Some(path) = raw
+        && path.len() <= 2048
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.bytes().any(|b| b == b'\\' || b.is_ascii_control())
+        && !auth_route(path)
+        // Browsers resolve dot segments before making the request.
+        && Url::parse(&format!("https://nexus.invalid{path}"))
+            .is_ok_and(|url| !auth_route(url.path()))
+    {
+        path.to_owned()
+    } else {
+        "/".to_owned()
+    }
+}
+
 pub struct AuthConfig {
     pub token_prefix: String,
     pub issuer: String,
@@ -248,11 +273,28 @@ impl Auth {
         self.header_cookie(self.binding_name(), "", 0)
     }
 
-    pub async fn begin(&self) -> Result<(Url, HeaderValue), Error> {
-        let (url, binding) = self.oidc.begin(&self.config).await.map_err(|err| {
-            tracing::error!(error = ?err, "could not start OIDC login");
-            Error::Unavailable
-        })?;
+    pub(crate) fn has_session_cookie(&self, headers: &HeaderMap) -> bool {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .flat_map(|value| value.as_bytes().split(|&b| b == b';'))
+            .any(|member| {
+                member
+                    .trim_ascii_start()
+                    .strip_prefix(self.session_name().as_bytes())
+                    .is_some_and(|tail| tail.starts_with(b"="))
+            })
+    }
+
+    pub async fn begin(&self, return_to: String) -> Result<(Url, HeaderValue), Error> {
+        let (url, binding) = self
+            .oidc
+            .begin(&self.config, return_to)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = ?err, "could not start OIDC login");
+                Error::Unavailable
+            })?;
         Ok((
             url,
             self.header_cookie(
@@ -263,18 +305,43 @@ impl Auth {
         ))
     }
 
-    pub async fn callback(
+    pub(crate) async fn cancel_login(&self, headers: &HeaderMap, state: Option<&str>) -> bool {
+        let (Some(state), Some(binding)) = (state, self.binding(headers)) else {
+            return false;
+        };
+        self.oidc.take_pending(state, binding).await.is_some()
+    }
+
+    fn binding<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        cookie(headers, self.binding_name()).filter(|b| encoded_32(b))
+    }
+
+    pub(crate) async fn take_login(
         &self,
         headers: &HeaderMap,
         code: &str,
         state: &str,
-    ) -> Result<HeaderValue, Error> {
-        let binding = cookie(headers, self.binding_name())
-            .filter(|b| encoded_32(b))
-            .ok_or(Error::Unauthorized)?;
-        let claims = self
+    ) -> Result<oidc::Pending, Error> {
+        if code.is_empty() || code.len() > 4096 || state.len() != 43 {
+            return Err(Error::Unauthorized);
+        }
+        let binding = self.binding(headers).ok_or(Error::Unauthorized)?;
+        // Consume under the same mutex used for binding lookup, before any exchange.
+        self.oidc
+            .take_pending(state, binding)
+            .await
+            .ok_or(Error::Unauthorized)
+    }
+
+    pub(crate) async fn callback(
+        &self,
+        headers: &HeaderMap,
+        code: &str,
+        pending: oidc::Pending,
+    ) -> Result<(HeaderValue, String), Error> {
+        let (claims, return_to) = self
             .oidc
-            .callback(&self.config, code, state, binding)
+            .callback(&self.config, code, pending)
             .await
             .map_err(|err| {
                 tracing::debug!(error = ?err, "OIDC callback failed");
@@ -311,10 +378,13 @@ impl Auth {
         if let Some(previous) = self.session_id(headers) {
             self.store.delete_session(&previous).await?;
         }
-        Ok(self.header_cookie(
-            self.session_name(),
-            &format!("{raw}.{signature}"),
-            SESSION_TTL,
+        Ok((
+            self.header_cookie(
+                self.session_name(),
+                &format!("{raw}.{signature}"),
+                SESSION_TTL,
+            ),
+            sanitize_return_to(Some(&return_to)),
         ))
     }
 
@@ -404,15 +474,35 @@ impl Auth {
                 tracing::debug!(error = ?err, "OIDC access token validation failed");
                 Error::Unauthorized
             })?;
-            let principal = active(
-                self.store
-                    .principal_by_subject(&self.config.issuer, &claims.sub)
-                    .await?,
-            )?;
+            // OIDC access validation already requires the upload scope.
+            if self.config.issuer == WORKLOAD_PRINCIPAL_ISSUER {
+                return Err(Error::Unauthorized);
+            }
+            let expires_at = i64::try_from(claims.exp).map_err(|_| Error::Unauthorized)?;
+            // Read before writing: an established principal must not take a row lock per request.
+            let principal = match self
+                .store
+                .principal_by_subject(&self.config.issuer, &claims.sub)
+                .await?
+            {
+                Some(principal) => principal,
+                None => {
+                    self.store
+                        .provision_principal(
+                            &random().map_err(Error::internal)?,
+                            &self.config.issuer,
+                            &claims.sub,
+                        )
+                        .await?
+                }
+            };
+            if principal.disabled_at.is_some() {
+                return Err(Error::Unauthorized);
+            }
             Actor {
                 principal_id: principal.id,
                 token_id: None,
-                token_expires_at: Some(i64::try_from(claims.exp).map_err(|_| Error::Unauthorized)?),
+                token_expires_at: Some(expires_at),
                 auth_kind: "oidc",
                 scopes: claims
                     .scope

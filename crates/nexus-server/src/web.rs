@@ -7,7 +7,7 @@ mod public;
 mod svg;
 
 use crate::{
-    auth::{Auth, Browser},
+    auth::{Auth, Browser, sanitize_return_to},
     db::{HighlightsInvalidation, NexusStore, StoreError},
     highlights::{HighlightsCache, HighlightsSinkConfig},
 };
@@ -15,8 +15,9 @@ use anyhow::Context;
 use askama::Template;
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, OriginalUri, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -41,6 +42,8 @@ use tower_http::{
     timeout::TimeoutLayer,
     trace::TraceLayer,
 };
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Per-process request budget, independent of any client-supplied proxy headers.
 #[derive(Clone, Copy)]
@@ -369,6 +372,7 @@ impl App {
             active,
             static_mode: self.is_static(),
             canonical_url: format!("{}{path}", feeds::origin(self)),
+            sign_in_url: login_url(&sanitize_return_to(Some(path))),
             title: if title.is_empty() {
                 self.config.site.title.clone()
             } else {
@@ -413,6 +417,7 @@ struct Page<'a> {
     active: &'a str,
     static_mode: bool,
     canonical_url: String,
+    sign_in_url: String,
     title: String,
     description: String,
     signed_in: bool,
@@ -514,7 +519,7 @@ pub(crate) fn track_supported(kind: TrackKind) -> bool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Error {
     Bad(&'static str),
     Unauthorized,
@@ -530,6 +535,19 @@ impl Error {
     pub fn internal(err: impl std::fmt::Debug) -> Self {
         tracing::error!(error = ?err, "request failed");
         Self::Internal
+    }
+
+    fn status_and_message(self) -> (StatusCode, &'static str) {
+        match self {
+            Self::Bad(message) => (StatusCode::BAD_REQUEST, message),
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "authentication required"),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "operation not permitted"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not found"),
+            Self::Conflict => (StatusCode::CONFLICT, "content or state conflict"),
+            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds size limits"),
+            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable"),
+            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        }
     }
 }
 
@@ -560,17 +578,8 @@ impl From<StoreError> for Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let (status, text) = match self {
-            Self::Bad(message) => (StatusCode::BAD_REQUEST, message),
-            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "authentication required"),
-            Self::Forbidden => (StatusCode::FORBIDDEN, "operation not permitted"),
-            Self::NotFound => (StatusCode::NOT_FOUND, "not found"),
-            Self::Conflict => (StatusCode::CONFLICT, "content or state conflict"),
-            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds size limits"),
-            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable"),
-            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-        };
-        (status, text).into_response()
+        let (status, text) = self.status_and_message();
+        (status, axum::Extension(self), text).into_response()
     }
 }
 
@@ -578,6 +587,107 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 fn render(view: impl Template) -> Result<Html<String>> {
     Ok(Html(view.render().map_err(Error::internal)?))
+}
+
+fn login_url(path: &str) -> String {
+    if path == "/" {
+        "/auth/login".into()
+    } else {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("next", path)
+            .finish();
+        format!("/auth/login?{query}")
+    }
+}
+
+#[derive(Template)]
+#[template(path = "error.html")]
+struct ErrorPage<'a> {
+    page: Page<'a>,
+    title: &'a str,
+    message: &'a str,
+    action: &'a str,
+    action_url: String,
+}
+
+async fn browser_errors(
+    State(app): State<App>,
+    OriginalUri(uri): OriginalUri,
+    request: Request,
+    next: Next,
+) -> Response {
+    let path = uri.path();
+    if matches!(path, "/api" | "/healthz" | "/readyz") || path.starts_with("/api/") {
+        return next.run(request).await;
+    }
+    let headers = request.headers().clone();
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    let mut response = next.run(request).await;
+    let status = response.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))
+    {
+        return response;
+    }
+    let browser = if status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+        ) {
+        tokio::time::timeout_at(deadline, app.browser_session(&headers))
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .flatten()
+    } else {
+        None
+    };
+    let title = status.canonical_reason().unwrap_or("Request failed");
+    let message = if status == StatusCode::FORBIDDEN
+        && (path == "/admin" || path.starts_with("/admin/"))
+        && browser.as_ref().is_some_and(|b| !b.reviewer())
+    {
+        "Your account does not have reviewer or administrator permissions."
+    } else {
+        response
+            .extensions()
+            .get::<Error>()
+            .map_or(title, |error| error.status_and_message().1)
+    };
+    // Not Found can conceal private records; do not repeat their identifiers.
+    let page_path = if status == StatusCode::NOT_FOUND {
+        "/"
+    } else {
+        path
+    };
+    let page = app
+        .page("error", page_path, title, message)
+        .with_session(browser.as_ref())
+        .private(true);
+    let (action, action_url) = match status {
+        StatusCode::UNAUTHORIZED if !app.is_static() => ("Sign in", page.sign_in_url.clone()),
+        StatusCode::FORBIDDEN if page.signed_in => ("Sign out", "/auth/logout".into()),
+        _ => ("Home", "/".into()),
+    };
+    let html = render(ErrorPage {
+        title,
+        message,
+        action,
+        action_url,
+        page,
+    });
+    if let Ok(Html(html)) = html {
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        *response.body_mut() = axum::body::Body::from(html);
+    }
+    response
 }
 
 pub(crate) fn public_routes() -> Router<App> {
@@ -592,11 +702,30 @@ pub(crate) fn public_routes() -> Router<App> {
         .route("/robots.txt", get(feeds::robots))
         .route("/llms.txt", get(feeds::llms))
         .route("/feed.xml", get(feeds::site_atom))
-        .route("/api/public/v1/values", get(live::values))
-        .route("/api/public/v1/values/{track}/{key}", get(live::value))
-        .route("/api/public/v1/values/batch", post(live::batch))
-        .route("/api/public/v1/developments", get(live::developments))
-        .route("/api/public/v1/stream", get(live::stream))
+        .merge(
+            Router::new()
+                .route(
+                    "/api/public/v1/values",
+                    get(live::values).options(highlights::options),
+                )
+                .route(
+                    "/api/public/v1/values/{track}/{key}",
+                    get(live::value).options(highlights::options),
+                )
+                .route(
+                    "/api/public/v1/values/batch",
+                    post(live::batch).options(live::batch_options),
+                )
+                .route(
+                    "/api/public/v1/developments",
+                    get(live::developments).options(highlights::options),
+                )
+                .route(
+                    "/api/public/v1/stream",
+                    get(live::stream).options(live::stream_options),
+                )
+                .route_layer(middleware::from_fn(live::cors)),
+        )
         .route("/{track}/feed.xml", get(feeds::track_atom))
         .route("/{track}/rss.xml", get(feeds::track_rss))
         .route("/{track}", get(public::track_index))
@@ -627,6 +756,7 @@ pub(crate) use public::{FONTS, schema_names};
 pub fn router(app: App) -> Router {
     if app.is_static() {
         return public_routes()
+            .layer(middleware::from_fn_with_state(app.clone(), browser_errors))
             .layer(SetResponseHeaderLayer::if_not_present(
                 header::CONTENT_SECURITY_POLICY,
                 HeaderValue::from_static(CSP),
@@ -668,6 +798,7 @@ pub fn router(app: App) -> Router {
         )
         .route("/admin/principals/disable", post(admin::disable_form))
         .route("/admin/principals/{id}/disable", post(admin::disable))
+        .route("/admin/principals/{id}/enable", post(admin::enable))
         .route("/admin/tokens", get(admin::tokens).post(admin::mint))
         .route("/admin/tokens/{id}/revoke", post(admin::revoke))
         .route("/api/v1/whoami", get(api::whoami));
@@ -705,16 +836,24 @@ pub fn router(app: App) -> Router {
         .route("/admin/{track}/feedback", post(admin::feedback))
         .merge(
             Router::new()
-                .route("/api/v1/{track}/feedback/{id}", put(api::feedback))
+                .route(
+                    "/api/v1/{track}/feedback/{id}",
+                    put(api::feedback).get(api::feedback_get),
+                )
                 .route_layer(RequestBodyLimitLayer::new(
                     nexus_core::json::MAX_MANIFEST_BYTES,
                 )),
         );
     routes
-        .route_layer(GovernorLayer::new(governor))
+        // Include the fallback so unmatched admin GETs are gated and rate limited too.
+        .layer(middleware::from_fn_with_state(app.clone(), admin::require_login))
+        .layer(GovernorLayer::new(governor))
         .route("/healthz", get(|| async { "ok\n" }))
         .route("/readyz", get(ready))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
+        .layer(middleware::from_fn(live::cors_errors))
+        .layer(middleware::from_fn_with_state(app.clone(), browser_errors))
         // A coded response must not reuse the strong ETag of the identity bytes.
         .layer(CompressionLayer::new().compress_when(DefaultPredicate::new().and(
             |_: StatusCode, _: axum::http::Version, headers: &HeaderMap, _: &axum::http::Extensions| {
@@ -724,7 +863,6 @@ pub fn router(app: App) -> Router {
         .layer(TraceLayer::new_for_http().make_span_with(|request: &axum::extract::Request| {
             tracing::info_span!("http.request", method = %request.method(), route = request.extensions().get::<axum::extract::MatchedPath>().map(axum::extract::MatchedPath::as_str).unwrap_or(""))
         }))
-        .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(90)))
         .layer(SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer")))
         .layer(SetResponseHeaderLayer::if_not_present(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")))
@@ -739,4 +877,44 @@ async fn ready(State(app): State<App>) -> Result<&'static str> {
         Error::Unavailable
     })?;
     Ok("ok\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn browser_timeout_renders_html() {
+        let app = App::new_static(
+            Arc::new(crate::db::MemoryStore::default()),
+            NexusConfig::default(),
+        )
+        .unwrap();
+        let response = Router::new()
+            .route("/method", get(std::future::pending::<&'static str>))
+            .layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::ZERO,
+            ))
+            .layer(middleware::from_fn_with_state(app, browser_errors))
+            .oneshot(
+                Request::builder()
+                    .uri("/method")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("<h1>Request Timeout</h1>"));
+        assert!(html.contains("href=\"/style.css\""));
+    }
 }

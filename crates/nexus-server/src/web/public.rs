@@ -43,6 +43,7 @@ struct LiveFeed<'a> {
 struct Method<'a> {
     page: Page<'a>,
     methods: Vec<(&'a TrackConfig, Vec<&'static str>)>,
+    has_packages: bool,
 }
 
 #[derive(Template)]
@@ -105,12 +106,17 @@ struct Detail<'a> {
     id: String,
     dandiset_id: Option<String>,
     status: &'static str,
+    moderation_state: String,
     summary: Option<ReviewSummary>,
     report: String,
     artifacts: Vec<(String, String)>,
     findings: Vec<Finding>,
     assets: Vec<AssetRow>,
     provenance: Vec<(String, String)>,
+    contributor: Vec<(&'static str, String)>,
+    improvements: Vec<Improvement>,
+    supersedes: Option<(String, bool)>,
+    superseded_by: Option<String>,
     raw: String,
     citation: Citation,
     metrics: Vec<Metric>,
@@ -138,9 +144,19 @@ struct Finding {
     id: String,
     metric: String,
     units: String,
+    details: Vec<(&'static str, String)>,
     verified: bool,
     statement: String,
     evidence: Vec<(String, String, String)>,
+}
+
+struct Improvement {
+    id: String,
+    kind: String,
+    description: String,
+    addresses: Vec<String>,
+    deliverable: Option<(String, String)>,
+    details: Vec<(&'static str, String)>,
 }
 
 pub(super) struct ReviewSummary {
@@ -224,6 +240,8 @@ struct Audit<'a> {
     bundles: Vec<(String, String, String, usize)>,
     query: TrackerQuery,
     statuses: Vec<String>,
+    previous: Option<String>,
+    next: Option<String>,
     counts: [(&'static str, u64); 2],
     plot: String,
 }
@@ -338,14 +356,19 @@ async fn method_page(
     let page = app
         .page(active, &path, &title, &description)
         .with_session(browser.as_ref());
-    let methods = page
+    let methods: Vec<_> = page
         .navigation
         .iter()
         .copied()
         .filter(|t| track.is_none_or(|track| track.id == t.id))
         .map(|t| (t, schema_names(t)))
         .collect();
-    render(Method { page, methods })
+    let has_packages = methods.iter().any(|(t, _)| t.kind != TrackKind::LiveFeed);
+    render(Method {
+        page,
+        methods,
+        has_packages,
+    })
 }
 
 fn items(value: &Value) -> &[Value] {
@@ -378,6 +401,8 @@ pub(super) struct TrackerQuery {
     sort: String,
 }
 
+const PAGE_SIZE: u32 = 100;
+
 impl TrackerQuery {
     fn matches(&self, status: &str, fields: &[&str], term: &str) -> bool {
         (self.status.is_empty() || self.status.eq_ignore_ascii_case(status))
@@ -388,13 +413,42 @@ impl TrackerQuery {
     }
 
     fn page_url(&self, track: &TrackConfig, page: u32) -> String {
+        let filters = [
+            ("q", &self.q),
+            ("status", &self.status),
+            ("sort", &self.sort),
+        ];
         let params = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("q", &self.q)
-            .append_pair("status", &self.status)
-            .append_pair("sort", &self.sort)
+            .extend_pairs(filters.into_iter().filter(|(_, value)| !value.is_empty()))
             .append_pair("page", &page.to_string())
             .finish();
         format!("/{}?{params}", track.id)
+    }
+
+    fn offset(&self) -> i64 {
+        i64::from(self.page) * i64::from(PAGE_SIZE)
+    }
+
+    fn paginate<T>(
+        &self,
+        track: &TrackConfig,
+        rows: &mut Vec<T>,
+        apply_offset: bool,
+    ) -> (Option<String>, Option<String>) {
+        if apply_offset {
+            let start = usize::try_from(self.offset())
+                .unwrap_or(usize::MAX)
+                .min(rows.len());
+            rows.drain(..start);
+        }
+        let previous = self.page.checked_sub(1).map(|p| self.page_url(track, p));
+        let next = if rows.len() > PAGE_SIZE as usize {
+            self.page.checked_add(1).map(|p| self.page_url(track, p))
+        } else {
+            None
+        };
+        rows.truncate(PAGE_SIZE as usize);
+        (previous, next)
     }
 }
 
@@ -453,8 +507,6 @@ pub async fn track_index(
             developments,
         });
     }
-    const PAGE_SIZE: u32 = 100;
-    let offset = i64::from(query.page) * i64::from(PAGE_SIZE);
     // ponytail: scan the public projection for filtered/sorted requests until
     // ledger size warrants pushing predicates and ordering into the store.
     let scan = app.is_static()
@@ -466,7 +518,9 @@ pub async fn track_index(
             if scan {
                 app.store.public_results(track, None, 0).await
             } else {
-                app.store.public_tracker(track, PAGE_SIZE + 1, offset).await
+                app.store
+                    .public_tracker(track, PAGE_SIZE + 1, query.offset())
+                    .await
             }
         },
         app.store.public_impact(track),
@@ -529,30 +583,12 @@ pub async fn track_index(
             "status" => rows.sort_by(|a, b| a.open.cmp(&b.open)),
             _ => {}
         }
-        let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(rows.len());
-        rows.drain(..start);
     }
-    let next = (!app.is_static() && rows.len() > PAGE_SIZE as usize)
-        .then(|| {
-            query
-                .page
-                .checked_add(1)
-                .map(|page| query.page_url(track, page))
-        })
-        .flatten();
-    let previous = (!app.is_static())
-        .then(|| {
-            query
-                .page
-                .checked_sub(1)
-                .map(|page| query.page_url(track, page))
-        })
-        .flatten();
-    if !app.is_static() {
-        rows.truncate(PAGE_SIZE as usize);
-    }
+    let (previous, next) = if app.is_static() {
+        (None, None)
+    } else {
+        query.paginate(track, &mut rows, scan)
+    };
     let score = impact
         .as_object()
         .ok_or_else(|| Error::internal("impact score is not an object"))?
@@ -824,6 +860,18 @@ fn review_findings(doc: &Value) -> Vec<Finding> {
             id: display(&f["id"]),
             metric: display(&f["metric"]),
             units: display(&f["n_units"]),
+            details: detail_fields(
+                f,
+                [
+                    ("Severity", "severity"),
+                    ("Scope", "scope"),
+                    ("Asset ID", "asset_id"),
+                    ("Unit IDs", "unit_ids"),
+                    ("Unit ID namespace", "unit_id_namespace"),
+                    ("Value", "value"),
+                    ("Threshold", "threshold"),
+                ],
+            ),
             verified: f["human_verified"] == true,
             statement: f["statement_md"].as_str().map(markdown).unwrap_or_default(),
             evidence: items(&f["evidence"])
@@ -836,6 +884,19 @@ fn review_findings(doc: &Value) -> Vec<Finding> {
                     (hash, path, display(&e["pointer"]))
                 })
                 .collect(),
+        })
+        .collect()
+}
+
+fn detail_fields(
+    doc: &Value,
+    fields: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> Vec<(&'static str, String)> {
+    fields
+        .into_iter()
+        .filter_map(|(label, name)| {
+            let value = &doc[name];
+            (!value.is_null()).then(|| (label, display(value)))
         })
         .collect()
 }
@@ -869,7 +930,7 @@ async fn detail(
         .await?
         .ok_or(Error::NotFound)?;
     let report = markdown(std::str::from_utf8(&blob.data).map_err(Error::internal)?);
-    let artifacts = files
+    let artifacts: Vec<_> = files
         .iter()
         .map(|f| (display(&f["path"]), display(&f["sha256"])))
         .collect();
@@ -886,7 +947,6 @@ async fn detail(
         ("Created at", &doc["created_at"]),
         ("Reviewed version", &doc["dandiset"]["version"]),
         ("Asset selection policy", &doc["asset_selection"]["policy"]),
-        ("Supersedes", &doc["supersedes"]),
     ] {
         if !value.is_null() {
             provenance.push((label.into(), display(value)));
@@ -929,6 +989,55 @@ async fn detail(
         None
     };
     let citation = entry_citation(app, track, &entry, metadata.as_ref());
+    let supersedes = if let Some(previous) = doc["supersedes"].as_str().filter(|id| valid_sha(id)) {
+        let visible = app
+            .store
+            .entry(track, previous, public_only)
+            .await?
+            .is_some();
+        Some((previous.to_owned(), visible))
+    } else {
+        None
+    };
+    let superseded_by = if let Some(subject) = &entry.dandiset_id {
+        app.store
+            .entries(track, true, Some(subject))
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.document["supersedes"].as_str() == Some(id.as_str()))
+            .max_by(|a, b| a.published_at.cmp(&b.published_at).then(a.id.cmp(&b.id)))
+            .map(|candidate| candidate.id)
+    } else {
+        None
+    };
+    let improvements = items(&doc["improvements"])
+        .iter()
+        .map(|improvement| Improvement {
+            id: display(&improvement["id"]),
+            kind: display(&improvement["kind"]),
+            description: improvement["description_md"]
+                .as_str()
+                .map(markdown)
+                .unwrap_or_default(),
+            addresses: items(&improvement["addresses"])
+                .iter()
+                .map(display)
+                .collect(),
+            deliverable: improvement["deliverable_sha256"]
+                .as_str()
+                .and_then(|sha| artifacts.iter().find(|(_, hash)| hash == sha).cloned()),
+            details: detail_fields(
+                improvement,
+                [
+                    ("Asset", "asset_id"),
+                    ("Units affected", "n_units"),
+                    ("Metric", "metric"),
+                    ("Before", "before"),
+                    ("After", "after"),
+                ],
+            ),
+        })
+        .collect();
     #[cfg(feature = "brick-audit")]
     let metrics = audit_metrics(app, track, files, public_only).await?;
     #[cfg(not(feature = "brick-audit"))]
@@ -955,11 +1064,28 @@ async fn detail(
         } else {
             "Private preview"
         },
+        moderation_state: if entry.published_at.is_some() {
+            "published".into()
+        } else {
+            entry.state
+        },
         report,
         artifacts,
         findings,
         assets,
         provenance,
+        contributor: detail_fields(
+            &doc["contributor"],
+            [
+                ("Name", "name"),
+                ("Affiliation", "affiliation"),
+                ("ORCID", "orcid"),
+                ("Handle", "handle"),
+            ],
+        ),
+        improvements,
+        supersedes,
+        superseded_by,
         raw: canonical(doc)?,
         citation,
         metrics,
@@ -1042,11 +1168,18 @@ async fn audit_index(
                 .then_with(|| a.id.cmp(&b.id))
         }),
     }
+    let (previous, next) = if app.is_static() {
+        (None, None)
+    } else {
+        query.paginate(track, &mut entries, true)
+    };
     render(Audit {
         page,
         track,
         query,
         statuses: vec!["published".into()],
+        previous,
+        next,
         plot: svg::bars(
             "Published audit bundles and configured metric tables",
             &counts,

@@ -980,7 +980,8 @@ async fn postgres_publication_lifecycle() {
     }
 }
 
-struct FailingStore {
+#[derive(Default)]
+pub(super) struct FailingStore {
     inner: MemoryStore,
     invalidations: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<HighlightsInvalidation>>>,
     failing: std::sync::atomic::AtomicBool,
@@ -1056,7 +1057,10 @@ highlights_only_store! {
     create_token(_actor: Credential<'_>, _token: Token) -> ();
     token(_id: &str) -> Option<Token>;
     tokens(_principal: &str) -> Vec<Token>;
-    revoke(_actor: Credential<'_>, _id: &str, _now: i64) -> ();
+    all_tokens() -> Vec<Token>;
+    list_principals() -> Vec<nexus_server::db::Principal>;
+    enable_principal(_actor: Credential<'_>, _id: &str) -> ();
+    revoke_token(_actor: Credential<'_>, _id: &str, _now: i64, _admin: bool) -> ();
     begin_token_reconciliation() -> Box<dyn nexus_server::db::TokenReconcileSession + '_>;
     put(_credential: Credential<'_>, _track: &nexus_core::TrackConfig, _value: Package) -> bool;
     entries(_track: &nexus_core::TrackConfig, _public: bool, _dandiset: Option<&str>) -> Vec<nexus_server::db::Entry>;
@@ -1067,6 +1071,7 @@ highlights_only_store! {
     artifact(_track: &nexus_core::TrackConfig, _sha: &str, _public: bool) -> Option<nexus_server::db::Blob>;
     put_feedback(_credential: Credential<'_>, _track: &nexus_core::TrackConfig, _record: FeedbackRecord, _timers: nexus_core::feedback::Timers, _doc: Value) -> bool;
     feedback(_track: &nexus_core::TrackConfig, _dandiset: Option<&str>, _public: bool) -> Vec<Value>;
+    feedback_record(_track: &nexus_core::TrackConfig, _id: &str) -> Option<(String, Value)>;
     public_results(_track: &nexus_core::TrackConfig, _limit: Option<i64>, _offset: i64) -> Vec<nexus_server::db::ResultRow>;
     public_impact(_track: &nexus_core::TrackConfig) -> Value;
 }

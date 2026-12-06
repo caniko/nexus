@@ -3,7 +3,7 @@
 <p class="crumb"><a href="/">Overview</a> / Live feed</p>
 <h1>{{ track.title }}</h1>
 <p class="lede">{{ track.description }}</p>
-<p class="links">{% if !page.static_mode %}<a href="/api/public/v1/values?track={{ track.id }}">Values JSON</a> · {% endif %}<a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+<p class="links"><a href="/{{ track.id }}/method">Method</a> · {% if !page.static_mode %}<a href="/api/public/v1/values?track={{ track.id }}">Values JSON</a> · <a href="/api/public/v1/developments?track={{ track.id }}">Developments JSON</a> · <a href="/api/public/v1/stream?tracks={{ track.id }}">Event stream</a> · {% endif %}<a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
 <h2>Live values</h2>
 <div class="scroll" tabindex="0" role="region" aria-label="Public live values">
   <table class="ledger">

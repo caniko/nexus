@@ -138,6 +138,38 @@ pub async fn llms(State(app): State<App>) -> Result<Response> {
         let slug = &track.id;
         writeln!(out, "\n## {}\n\n{}\n\n- [Ledger]({origin}/{slug})\n- [Atom]({origin}/{slug}/feed.xml) · [RSS]({origin}/{slug}/rss.xml)",
             markdown_text(&track.title), markdown_text(&track.description)).unwrap();
+        if track.kind == TrackKind::LiveFeed {
+            if !app.is_static() {
+                for (label, endpoint) in [
+                    ("Values JSON", format!("values?track={slug}")),
+                    ("Developments JSON", format!("developments?track={slug}")),
+                    ("Event stream", format!("stream?tracks={slug}")),
+                ] {
+                    writeln!(out, "- [{label}]({origin}/api/public/v1/{endpoint})").unwrap();
+                }
+            }
+            let developments = app
+                .live()?
+                .developments(std::slice::from_ref(slug), None, 50)
+                .await?;
+            if !developments.is_empty() {
+                writeln!(out, "\n### Recent developments\n").unwrap();
+            }
+            for item in developments {
+                let url = nexus_core::endpoint(&item.data.canonical_url, true)
+                    .map_err(Error::internal)?
+                    .as_str()
+                    .replace('\\', "%5C");
+                writeln!(
+                    out,
+                    "- [{}](<{url}>) · {}",
+                    markdown_text(&item.data.title),
+                    markdown_text(&item.data.summary),
+                )
+                .unwrap();
+            }
+            continue;
+        }
         if matches!(track.kind, TrackKind::Dandi | TrackKind::SubjectReview) {
             for file in ["results.tsv", "results.spreadsheet.tsv", "impact.json"] {
                 writeln!(out, "- [{file}]({origin}/{slug}/data/{file})").unwrap();
@@ -262,7 +294,12 @@ async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Respo
     } in entries
     {
         if rss {
-            write!(out, "<item><title>{title}</title><link>{url}</link><guid>{id}</guid><pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
+            let guid_attr = if attribution.is_some() {
+                " isPermaLink=\"false\""
+            } else {
+                ""
+            };
+            write!(out, "<item><title>{title}</title><link>{url}</link><guid{guid_attr}>{id}</guid><pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
             if let Some((source, summary)) = attribution {
                 write!(
                     out,

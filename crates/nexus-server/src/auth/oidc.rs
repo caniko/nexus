@@ -1,5 +1,5 @@
 use super::{AuthConfig, random};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode,
@@ -31,11 +31,12 @@ struct Discovery {
     code_challenge_methods_supported: Vec<String>,
 }
 
-struct Pending {
+pub(crate) struct Pending {
     nonce: String,
     verifier: String,
     binding: String,
     expires: Instant,
+    return_to: String,
 }
 
 struct KeyCache {
@@ -342,7 +343,7 @@ impl Oidc {
         Ok(claims)
     }
 
-    pub async fn begin(&self, config: &AuthConfig) -> Result<(Url, String)> {
+    pub async fn begin(&self, config: &AuthConfig, return_to: String) -> Result<(Url, String)> {
         let state = random()?;
         let nonce = random()?;
         let verifier = random()?;
@@ -370,32 +371,31 @@ impl Oidc {
                 verifier,
                 binding: binding.clone(),
                 expires: now + STATE_TTL,
+                return_to,
             },
         );
         Ok((url, binding))
+    }
+
+    pub(super) async fn take_pending(&self, state: &str, binding: &str) -> Option<Pending> {
+        let mut pending = self.pending.lock().await;
+        if pending
+            .get(state)
+            .is_some_and(|p| bool::from(p.binding.as_bytes().ct_eq(binding.as_bytes())))
+        {
+            pending.remove(state)
+        } else {
+            None
+        }
     }
 
     pub async fn callback(
         &self,
         config: &AuthConfig,
         code: &str,
-        state: &str,
-        binding: &str,
-    ) -> Result<Claims> {
-        ensure!(
-            !code.is_empty() && code.len() <= 4096 && state.len() == 43,
-            "invalid callback"
-        );
-        // Remove under the same mutex used for lookup, before any I/O, including
-        // failed exchanges. Browser binding prevents login CSRF/session swapping.
-        let Some(pending) = self.pending.lock().await.remove(state) else {
-            bail!("unknown OAuth state");
-        };
-        ensure!(
-            Instant::now() < pending.expires
-                && bool::from(pending.binding.as_bytes().ct_eq(binding.as_bytes())),
-            "expired or unbound OAuth state"
-        );
+        pending: Pending,
+    ) -> Result<(Claims, String)> {
+        ensure!(Instant::now() < pending.expires, "expired OAuth state");
         let mut params = vec![
             ("grant_type", "authorization_code"),
             ("client_id", config.web_client_id.as_str()),
@@ -433,6 +433,6 @@ impl Oidc {
                 && claims.nonce.as_deref() == Some(pending.nonce.as_str()),
             "ID token audience, class or nonce mismatch"
         );
-        Ok(claims)
+        Ok((claims, pending.return_to))
     }
 }

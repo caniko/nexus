@@ -16,6 +16,16 @@ pub trait LiveStore: Send + Sync {
         tracks: &[String],
         keys: Option<&[ValueKey]>,
         prefix: Option<&str>,
+    ) -> Result<Vec<LiveValue>> {
+        self.read_values(tracks, keys, prefix, true).await
+    }
+
+    async fn read_values(
+        &self,
+        tracks: &[String],
+        keys: Option<&[ValueKey]>,
+        prefix: Option<&str>,
+        public_only: bool,
     ) -> Result<Vec<LiveValue>>;
 
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>>;
@@ -26,6 +36,16 @@ pub trait LiveStore: Send + Sync {
         tracks: &[String],
         after: Option<i64>,
         limit: i64,
+    ) -> Result<Vec<Development>> {
+        self.read_developments(tracks, after, limit, true).await
+    }
+
+    async fn read_developments(
+        &self,
+        tracks: &[String],
+        after: Option<i64>,
+        limit: i64,
+        public_only: bool,
     ) -> Result<Vec<Development>>;
 
     async fn write(

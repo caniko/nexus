@@ -7,6 +7,7 @@ use sqlx::{postgres::PgListener, types::Json};
 use tokio::sync::broadcast;
 
 const CHANNEL: &str = "nexus_live_events";
+const PROBE: Duration = Duration::from_secs(5);
 
 pub(super) struct Listener {
     events: broadcast::Sender<LiveEvent>,
@@ -22,7 +23,9 @@ impl Drop for Listener {
 async fn listen(pool: &PgPool) -> Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.eager_reconnect(false);
-    listener.listen(CHANNEL).await?;
+    tokio::time::timeout(PROBE, listener.listen(CHANNEL))
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))??;
     Ok(listener)
 }
 
@@ -291,11 +294,12 @@ pub(super) async fn project(
 
 #[async_trait]
 impl LiveStore for PgStore {
-    async fn values(
+    async fn read_values(
         &self,
         tracks: &[String],
         keys: Option<&[ValueKey]>,
         prefix: Option<&str>,
+        public_only: bool,
     ) -> Result<Vec<LiveValue>> {
         if let Some(keys) = keys {
             let (key_tracks, names): (Vec<_>, Vec<_>) = keys
@@ -305,14 +309,14 @@ impl LiveStore for PgStore {
             return Ok(sqlx::query_as(
                 "SELECT v.* FROM unnest($3::text[],$4::text[]) WITH ORDINALITY AS k(track_id,key,ord)
                  JOIN live_values v USING (track_id,key)
-                 WHERE v.is_public AND v.track_id=ANY($1)
+                 WHERE (NOT $5 OR v.is_public) AND v.track_id=ANY($1)
                  AND ($2::text IS NULL OR starts_with(v.key,$2)) ORDER BY k.ord",
-            ).bind(tracks).bind(prefix).bind(key_tracks).bind(names).fetch_all(&self.pool).await?);
+            ).bind(tracks).bind(prefix).bind(key_tracks).bind(names).bind(public_only).fetch_all(&self.pool).await?);
         }
         Ok(sqlx::query_as(
-            "SELECT * FROM live_values WHERE is_public AND track_id=ANY($1)
+            "SELECT * FROM live_values WHERE (NOT $3 OR is_public) AND track_id=ANY($1)
              AND ($2::text IS NULL OR starts_with(key,$2)) ORDER BY track_id COLLATE \"C\", key COLLATE \"C\"",
-        ).bind(tracks).bind(prefix).fetch_all(&self.pool).await?)
+        ).bind(tracks).bind(prefix).bind(public_only).fetch_all(&self.pool).await?)
     }
 
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>> {
@@ -328,19 +332,20 @@ impl LiveStore for PgStore {
         .await?)
     }
 
-    async fn developments(
+    async fn read_developments(
         &self,
         tracks: &[String],
         after: Option<i64>,
         limit: i64,
+        public_only: bool,
     ) -> Result<Vec<Development>> {
         Ok(match after {
             Some(seq) => sqlx::query_as(
-                "SELECT * FROM developments WHERE is_public AND track_id=ANY($1) AND seq>$2 ORDER BY seq LIMIT $3",
-            ).bind(tracks).bind(seq).bind(limit).fetch_all(&self.pool).await?,
+                "SELECT * FROM developments WHERE (NOT $4 OR is_public) AND track_id=ANY($1) AND seq>$2 ORDER BY seq LIMIT $3",
+            ).bind(tracks).bind(seq).bind(limit).bind(public_only).fetch_all(&self.pool).await?,
             None => sqlx::query_as(
-                "SELECT * FROM developments WHERE is_public AND track_id=ANY($1) ORDER BY seq DESC LIMIT $2",
-            ).bind(tracks).bind(limit).fetch_all(&self.pool).await?,
+                "SELECT * FROM developments WHERE (NOT $3 OR is_public) AND track_id=ANY($1) ORDER BY seq DESC LIMIT $2",
+            ).bind(tracks).bind(limit).bind(public_only).fetch_all(&self.pool).await?,
         })
     }
 
@@ -392,17 +397,34 @@ impl LiveStore for PgStore {
                 let events = broadcast::channel(1024).0;
                 let tx = events.clone();
                 let task = tokio::spawn(async move {
+                    use tokio::time::timeout;
+
+                    const IDLE: Duration = Duration::from_secs(30);
                     loop {
-                        match connection.try_recv().await {
-                            Ok(Some(n)) => {
+                        match timeout(IDLE, connection.try_recv()).await {
+                            Ok(Ok(Some(n))) => {
                                 if let Ok(event) = serde_json::from_str::<LiveEvent>(n.payload()) {
                                     let _ = tx.send(event);
                                 }
                                 continue;
                             }
-                            Ok(None) => {}
-                            Err(error) => {
+                            Ok(Ok(None)) => {}
+                            Ok(Err(error)) => {
                                 tracing::warn!(%error, "live event listener disconnected")
+                            }
+                            Err(_) => {
+                                match timeout(
+                                    PROBE,
+                                    sqlx::query("SELECT 1").execute(&mut connection),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => continue,
+                                    Ok(Err(error)) => {
+                                        tracing::warn!(%error, "live event listener probe failed")
+                                    }
+                                    Err(_) => tracing::warn!("live event listener probe timed out"),
+                                }
                             }
                         }
                         drop(connection);

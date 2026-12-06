@@ -641,25 +641,56 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
+    async fn enable_principal(&self, actor: Credential<'_>, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        // Use the same lock order as disable.
+        sqlx::query("SELECT id FROM principals WHERE id IN ($1,$2) ORDER BY id FOR NO KEY UPDATE")
+            .bind(actor.principal_id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+        check_credential(&mut tx, actor).await?;
+        found(
+            sqlx::query("UPDATE principals SET disabled_at=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?,
+        )?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_principals(&self) -> Result<Vec<Principal>> {
+        Ok(
+            sqlx::query_as("SELECT id,issuer,subject,disabled_at FROM principals ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
     async fn create_session(&self, v: Session, now: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // Serialize with disable before touching session rows.
+        sqlx::query("SELECT 1 FROM principals WHERE id=$1 AND disabled_at IS NULL FOR SHARE")
+            .bind(&v.principal_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::Unauthorized)?;
         sqlx::query("DELETE FROM web_sessions WHERE expires_at<=$1")
             .bind(now)
             .execute(&mut *tx)
             .await?;
-        found(
-            sqlx::query(
-                "INSERT INTO web_sessions (id,principal_id,csrf,reviewer,expires_at)
-            SELECT $1,id,$3,$4,$5 FROM principals WHERE id=$2 AND disabled_at IS NULL",
-            )
-            .bind(v.id)
-            .bind(v.principal_id)
-            .bind(v.csrf)
-            .bind(v.reviewer)
-            .bind(v.expires_at)
-            .execute(&mut *tx)
-            .await?,
-        )?;
+        sqlx::query(
+            "INSERT INTO web_sessions (id,principal_id,csrf,reviewer,expires_at)
+             VALUES ($1,$2,$3,$4,$5)",
+        )
+        .bind(v.id)
+        .bind(v.principal_id)
+        .bind(v.csrf)
+        .bind(v.reviewer)
+        .bind(v.expires_at)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -705,16 +736,32 @@ impl NexusStore for PgStore {
         .await?)
     }
 
-    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+    async fn all_tokens(&self) -> Result<Vec<Token>> {
+        Ok(
+            sqlx::query_as(&format!("SELECT {TOKEN_COLS} FROM api_tokens ORDER BY id"))
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn revoke_token(
+        &self,
+        actor: Credential<'_>,
+        id: &str,
+        now: i64,
+        admin: bool,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         check_credential(&mut tx, actor).await?;
         found(
             sqlx::query(
-                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3) WHERE id=$1 AND principal_id=$2",
+                "UPDATE api_tokens SET revoked_at=COALESCE(revoked_at,$3)
+                 WHERE id=$1 AND (principal_id=$2 OR $4) AND managed_name IS NULL",
             )
             .bind(id)
             .bind(actor.principal_id)
             .bind(now)
+            .bind(admin)
             .execute(&mut *tx)
             .await?,
         )?;
@@ -1296,6 +1343,21 @@ impl NexusStore for PgStore {
         public_only: bool,
     ) -> Result<Vec<Value>> {
         feedback_docs(&self.pool, track, dandiset, public_only).await
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    async fn feedback_record(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+    ) -> Result<Option<(String, Value)>> {
+        Ok(
+            sqlx::query_as("SELECT dandiset_id,document FROM feedback WHERE track_id=$1 AND id=$2")
+                .bind(&track.id)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
     }
 
     async fn public_results(

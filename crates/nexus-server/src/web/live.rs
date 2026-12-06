@@ -1,4 +1,4 @@
-use super::{App, Error, Result};
+use super::{App, Error, Result, highlights};
 use crate::{
     auth::Actor,
     live::{
@@ -9,8 +9,9 @@ use crate::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{MatchedPath, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::Next,
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -48,6 +49,64 @@ fn select_tracks(app: &App, track: Option<String>) -> Result<Vec<String>> {
         }
         None => Ok(enabled_tracks(app)),
     }
+}
+
+pub(super) async fn cors(request: Request, next: Next) -> Response {
+    let post = request.method() == Method::POST;
+    if request.method() == Method::OPTIONS {
+        return next.run(request).await;
+    }
+    let headers = request.headers().clone();
+    let mut response = next.run(request).await;
+    highlights::cors(&headers, &mut response, false, post);
+    response
+}
+
+pub(super) async fn cors_errors(request: Request, next: Next) -> Response {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    if !matches!(
+        path,
+        Some(
+            "/api/public/v1/values"
+                | "/api/public/v1/values/{track}/{key}"
+                | "/api/public/v1/values/batch"
+                | "/api/public/v1/developments"
+                | "/api/public/v1/stream"
+        )
+    ) {
+        return next.run(request).await;
+    }
+    let post = path == Some("/api/public/v1/values/batch");
+    let headers = request.headers().clone();
+    let mut response = next.run(request).await;
+    if matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+    ) && !response
+        .headers()
+        .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    {
+        highlights::cors(&headers, &mut response, false, post);
+    }
+    response
+}
+
+pub(super) async fn batch_options(headers: HeaderMap) -> Response {
+    highlights::preflight(&headers, true)
+}
+
+pub(super) async fn stream_options(headers: HeaderMap) -> Response {
+    let mut response = highlights::preflight(&headers, false);
+    if let Some(allowed) = response
+        .headers_mut()
+        .get_mut(header::ACCESS_CONTROL_ALLOW_HEADERS)
+    {
+        *allowed = HeaderValue::from_static("If-None-Match, Last-Event-ID");
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -120,10 +179,18 @@ pub(super) struct Batch {
     keys: Vec<ValueKey>,
 }
 
-pub(super) async fn batch(State(app): State<App>, Json(batch): Json<Batch>) -> Result<Json<Value>> {
+pub(super) async fn batch(
+    State(app): State<App>,
+    Json(mut batch): Json<Batch>,
+) -> Result<Json<Value>> {
     if batch.keys.len() > BATCH_LIMIT || batch.keys.iter().any(|k| !valid_key(&k.key)) {
         return Err(Error::Bad("invalid keys or more than 256 keys"));
     }
+    for pair in &batch.keys {
+        app.track(&pair.track)?;
+    }
+    let mut seen = HashSet::new();
+    batch.keys.retain(|pair| seen.insert(pair.clone()));
     let values = app
         .live()?
         .values(&enabled_tracks(&app), Some(&batch.keys), None)
@@ -273,7 +340,7 @@ pub(super) async fn stream(
     let permit = Arc::clone(&app.live_streams)
         .try_acquire_owned()
         .map_err(|_| Error::Unavailable)?;
-    let tracks = match query.tracks {
+    let tracks = match query.tracks.filter(|tracks| !tracks.is_empty()) {
         Some(tracks) => {
             let tracks: Vec<_> = tracks.split(',').map(str::to_owned).collect();
             if tracks.len() > BATCH_LIMIT {

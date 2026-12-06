@@ -468,6 +468,22 @@ impl NexusStore for MemoryStore {
         Ok(())
     }
 
+    async fn enable_principal(&self, actor: Credential<'_>, id: &str) -> Result<()> {
+        let mut d = self.0.write().await;
+        d.check_credential(actor)?;
+        d.principals
+            .get_mut(id)
+            .ok_or(StoreError::NotFound)?
+            .disabled_at = None;
+        Ok(())
+    }
+
+    async fn list_principals(&self) -> Result<Vec<Principal>> {
+        let mut principals: Vec<_> = self.0.read().await.principals.values().cloned().collect();
+        principals.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(principals)
+    }
+
     async fn create_session(&self, value: Session, now: i64) -> Result<()> {
         let mut d = self.0.write().await;
         d.sessions.retain(|_, s| s.expires_at > now);
@@ -478,7 +494,7 @@ impl NexusStore for MemoryStore {
             .get(&value.principal_id)
             .is_none_or(|p| p.disabled_at.is_some())
         {
-            return Err(StoreError::NotFound);
+            return Err(StoreError::Unauthorized);
         }
         d.sessions.insert(value.id.clone(), value);
         Ok(())
@@ -522,12 +538,22 @@ impl NexusStore for MemoryStore {
             .collect())
     }
 
-    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+    async fn all_tokens(&self) -> Result<Vec<Token>> {
+        Ok(self.0.read().await.tokens.values().cloned().collect())
+    }
+
+    async fn revoke_token(
+        &self,
+        actor: Credential<'_>,
+        id: &str,
+        now: i64,
+        admin: bool,
+    ) -> Result<()> {
         let mut d = self.0.write().await;
         d.check_credential(actor)?;
         d.tokens
             .get_mut(id)
-            .filter(|t| t.principal_id == actor.principal_id)
+            .filter(|t| !t.is_managed() && (admin || t.principal_id == actor.principal_id))
             .ok_or(StoreError::NotFound)?
             .revoked_at
             .get_or_insert(now);
@@ -858,6 +884,22 @@ impl NexusStore for MemoryStore {
                 .map(|(_, _, doc)| doc.clone())
                 .collect())
         }
+    }
+
+    #[cfg(feature = "brick-disclosure")]
+    async fn feedback_record(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+    ) -> Result<Option<(String, Value)>> {
+        Ok(self
+            .0
+            .read()
+            .await
+            .tracks
+            .get(&track.id)
+            .and_then(|d| d.feedback.get(id))
+            .map(|(record, _, doc)| (record.subject_id.clone(), doc.clone())))
     }
 
     async fn public_results(

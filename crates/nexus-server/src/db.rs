@@ -218,7 +218,7 @@ pub struct Token {
 }
 
 impl Token {
-    fn is_managed(&self) -> bool {
+    pub(crate) fn is_managed(&self) -> bool {
         self.managed_name.is_some() && self.managed_output_path.is_some()
     }
 }
@@ -347,7 +347,7 @@ fn approve_snapshot(metadata: Option<String>, expected: Option<&str>) -> Result<
 }
 
 #[cfg(feature = "brick-disclosure")]
-fn active_hold(status: Option<&str>, timers: Timers, now: i64) -> bool {
+pub(crate) fn active_hold(status: Option<&str>, timers: Timers, now: i64) -> bool {
     status == Some("drafted")
         || (matches!(
             status,
@@ -434,13 +434,25 @@ pub trait NexusStore: Send + Sync {
     async fn provision_principal(&self, id: &str, issuer: &str, subject: &str)
     -> Result<Principal>;
     async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
+    async fn enable_principal(&self, actor: Credential<'_>, id: &str) -> Result<()>;
+    async fn list_principals(&self) -> Result<Vec<Principal>>;
     async fn create_session(&self, value: Session, now: i64) -> Result<()>;
     async fn session(&self, id: &str) -> Result<Option<Session>>;
     async fn delete_session(&self, id: &str) -> Result<()>;
     async fn create_token(&self, actor: Credential<'_>, token: Token) -> Result<()>;
     async fn token(&self, id: &str) -> Result<Option<Token>>;
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>>;
-    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
+    async fn all_tokens(&self) -> Result<Vec<Token>>;
+    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        self.revoke_token(actor, id, now, false).await
+    }
+    async fn revoke_token(
+        &self,
+        actor: Credential<'_>,
+        id: &str,
+        now: i64,
+        admin: bool,
+    ) -> Result<()>;
     async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>>;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
@@ -506,6 +518,12 @@ pub trait NexusStore: Send + Sync {
         dandiset: Option<&str>,
         public_only: bool,
     ) -> Result<Vec<Value>>;
+    #[cfg(feature = "brick-disclosure")]
+    async fn feedback_record(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+    ) -> Result<Option<(String, Value)>>;
     async fn public_results(
         &self,
         track: &TrackConfig,

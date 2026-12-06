@@ -31,10 +31,5 @@
 {% else %}<tr><td colspan="7">No published results match this view.</td></tr>{% endfor %}</tbody>
 </table>
 </div>
-{% if previous.is_some() || next.is_some() %}
-<nav aria-label="Result pages">
-  {% if let Some(url) = previous %}<a href="{{ url }}">Previous results</a>{% endif %}
-  {% if let Some(url) = next %}<a href="{{ url }}">Next results</a>{% endif %}
-</nav>
-{% endif %}
+{% include "pagination.html" %}
 {% endblock %}

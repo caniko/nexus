@@ -127,6 +127,8 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
         .unwrap();
     assert_eq!(principal.subject, "test-person");
     let bearer = token(&*store, "writer", "syndb").await;
+    let mut disabled = track("disabled", TrackKind::LiveFeed, false);
+    disabled.enabled = false;
     let nexus = app_with(
         store,
         &oidc,
@@ -136,6 +138,7 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
             vec![
                 track("syndb", TrackKind::LiveFeed, false),
                 track("other", TrackKind::LiveFeed, false),
+                disabled,
             ],
         ),
         RateLimit::default(),
@@ -245,21 +248,72 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
     );
 
     let pair = |key| json!({"track": "syndb", "key": key});
-    let batched = json_body(
-        write(
-            &nexus,
-            Method::POST,
-            &format!("{VALUES}/batch"),
-            None,
-            json!({"keys": [pair("index.rows"), pair("index.secret"), pair("not-found")]}),
-        )
-        .await,
+    let cors_origin = nexus_core::ALLOWED_HIGHLIGHTS_ORIGINS[0];
+    let batch_path = format!("{VALUES}/batch");
+    let batched = send(
+        &nexus,
+        request(Method::POST, &batch_path)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::CONTENT_TYPE, "application/json"),
+        json!({"keys": [
+            pair("other.rows"), pair("index.secret"), pair("index.rows"), pair("not-found"),
+            pair("other.rows"), pair("index.secret"),
+        ]})
+        .to_string(),
     )
     .await;
-    assert_eq!(batched["values"][0]["key"], "index.rows");
+    assert_eq!(
+        batched.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    let batched = json_body(batched).await;
+    let keys: Vec<_> = batched["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["other.rows", "index.rows"]);
     assert_eq!(
         batched["missing"],
         json!([pair("index.secret"), pair("not-found")])
+    );
+    for track in ["disabled", "unknown"] {
+        let response = send(
+            &nexus,
+            request(Method::POST, &batch_path)
+                .header(header::ORIGIN, cors_origin)
+                .header(header::CONTENT_TYPE, "application/json"),
+            json!({"keys": [{"track": track, "key": "index.rows"}]}).to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            cors_origin
+        );
+    }
+    let preflight = send(
+        &nexus,
+        request(Method::OPTIONS, &batch_path)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+        "POST, OPTIONS"
+    );
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "Content-Type"
     );
     assert_eq!(
         write(
@@ -340,32 +394,153 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
     let next = json_body(get(&nexus, &format!("{route}&since_seq={first_seq}"), None).await).await;
     assert_eq!(next["next_seq"], second_seq);
     assert_eq!(next["developments"][0]["tags"], json!(["release", "data"]));
-    assert_eq!(
-        send(
-            &nexus,
-            request(Method::GET, &route).header(header::IF_NONE_MATCH, etag),
-            Body::empty()
-        )
-        .await
-        .status(),
-        StatusCode::NOT_MODIFIED
-    );
-
-    let sse = send(
+    let not_modified = send(
         &nexus,
-        request(
-            Method::GET,
-            &format!("{STREAM}?tracks=syndb&keys=index.rows"),
-        )
-        .header("Last-Event-ID", first_seq),
+        request(Method::GET, &route)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::IF_NONE_MATCH, etag),
         Body::empty(),
     )
     .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_modified.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    assert_eq!(
+        not_modified.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+        "ETag"
+    );
+    for (origin, status) in [
+        (cors_origin, StatusCode::NO_CONTENT),
+        ("https://not-allowlisted.example", StatusCode::FORBIDDEN),
+    ] {
+        let response = send(
+            &nexus,
+            request(Method::OPTIONS, STREAM)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "last-event-id"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .map(|value| value.to_str().unwrap()),
+            (status == StatusCode::NO_CONTENT).then_some("If-None-Match, Last-Event-ID"),
+        );
+    }
+
+    for path in [
+        VALUES,
+        &format!("{VALUES}/syndb/index.rows"),
+        DEVELOPMENTS,
+        STREAM,
+    ] {
+        for origin in [cors_origin, "https://not-allowlisted.example"] {
+            let response = send(
+                &nexus,
+                request(Method::GET, path).header(header::ORIGIN, origin),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|value| value.to_str().unwrap()),
+                (origin == cors_origin).then_some(cors_origin),
+            );
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .any(|value| value == "Origin")
+            );
+        }
+    }
+
+    let sse = send(
+        &nexus,
+        request(Method::GET, &format!("{STREAM}?tracks=&keys=index.rows"))
+            .header(header::ORIGIN, cors_origin)
+            .header("Last-Event-ID", first_seq),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert_eq!(
+        sse.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
     assert_eq!(sse.headers()[header::CONTENT_TYPE], "text/event-stream");
     let (wire, data) = event(&mut sse.into_body()).await;
     assert!(wire.contains("event: development"));
     assert!(wire.contains(&format!("id: {second_seq}")));
     assert_eq!(data["id"], "release-1");
+}
+
+#[tokio::test]
+async fn live_feed_web_method_machine_index_and_rss_use_public_developments() {
+    let (oidc, _) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let bearer = token(&*store, "writer", "syndb").await;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(ORIGIN, vec![track("syndb", TrackKind::LiveFeed, false)]),
+        RateLimit::default(),
+    )
+    .await;
+    let mut private = development("private-release");
+    private["is_public"] = json!(false);
+    private["title"] = json!("Private release");
+    for item in [development("release-1"), private] {
+        assert_eq!(
+            write(
+                &nexus,
+                Method::POST,
+                "/api/v1/syndb/developments",
+                Some(&bearer),
+                item
+            )
+            .await
+            .status(),
+            StatusCode::OK,
+        );
+    }
+    for path in ["/syndb/method", "/method"] {
+        let method = text(get(&nexus, path, None).await).await;
+        assert!(method.contains("Live Feed contract"));
+        assert!(!method.contains("Audit packages"));
+        assert!(!method.contains("Verify a record"));
+    }
+    let home = text(get(&nexus, "/syndb", None).await).await;
+    assert!(home.contains("href=\"/syndb/method\""));
+    let index = text(get(&nexus, "/llms.txt", None).await).await;
+    for endpoint in [
+        "/api/public/v1/values?track=syndb",
+        "/api/public/v1/developments?track=syndb",
+        "/api/public/v1/stream?tracks=syndb",
+    ] {
+        assert!(home.contains(&format!("href=\"{endpoint}\"")));
+        assert!(index.contains(&format!("({ORIGIN}{endpoint})")));
+    }
+    assert!(index.contains("## Recent developments"));
+    assert!(index.contains(r"[New \<release\>](<https://canonical.example/releases/1>)"));
+    assert!(index.contains("Public release notes"));
+    assert!(!index.contains("Private release"));
+    let rss = text(get(&nexus, "/syndb/rss.xml", None).await).await;
+    assert!(rss.contains(&format!(
+        "<guid isPermaLink=\"false\">{ORIGIN}/api/public/v1/developments?since_seq=0&amp;limit=1</guid>"
+    )));
+    assert!(!rss.contains("Private release"));
 }
 
 #[tokio::test]
@@ -679,9 +854,15 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         data["as_of"].as_str().unwrap(),
         refreshed_as_of.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
     );
-    let refreshed_remote =
-        json_body(get(&recv, &format!("{VALUES}/beloda/syndb.index.rows?history=5"), None).await)
-            .await;
+    let refreshed_remote = json_body(
+        get(
+            &recv,
+            &format!("{VALUES}/beloda/syndb.index.rows?history=5"),
+            None,
+        )
+        .await,
+    )
+    .await;
     assert_eq!(
         refreshed_remote["as_of"].as_str().unwrap(),
         refreshed_as_of.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
@@ -689,7 +870,10 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
     assert_eq!(refreshed_remote["history"].as_array().unwrap().len(), 1);
     let devs_after_refresh =
         json_body(get(&recv, &format!("{DEVELOPMENTS}?track=beloda"), None).await).await;
-    assert_eq!(devs_after_refresh["developments"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        devs_after_refresh["developments"].as_array().unwrap().len(),
+        1
+    );
 
     let records = receiver.live().unwrap();
     let beloda = ["beloda".into()];
