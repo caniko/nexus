@@ -4,7 +4,7 @@ use super::{
     render,
 };
 use crate::{
-    auth::{Browser, sanitize_return_to},
+    auth::{Browser, TakenPending, sanitize_return_to},
     db::{Action, Entry, Principal, PublicationApproval, Token},
     live::{Development, LiveValue, ShipState},
 };
@@ -65,51 +65,81 @@ pub async fn login(
     Ok(([(header::SET_COOKIE, binding)], Redirect::to(url.as_str())).into_response())
 }
 
+fn callback_error(
+    app: &App,
+    status: StatusCode,
+    message: &'static str,
+    return_to: Option<&str>,
+) -> Result<Response> {
+    let retry_url = login_url(&sanitize_return_to(return_to));
+    let title = "Sign-in failed";
+    let mut page = app
+        .page("error", "/auth/callback", title, message)
+        .private(true);
+    page.sign_in_url = retry_url.clone();
+    let html = render(ErrorPage {
+        page,
+        title,
+        message,
+        action: "Try signing in again",
+        action_url: retry_url,
+    })?;
+    Ok((status, html).into_response())
+}
+
 pub async fn callback(
     State(app): State<App>,
     headers: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Result<Response> {
     let auth = app.auth()?;
-    let (Some(code), Some(state), None) =
-        (q.code.as_deref(), q.state.as_deref(), q.error.as_deref())
-    else {
-        let cancelled = auth.cancel_login(&headers, q.state.as_deref()).await;
-        let (status, message) = if q.error.as_deref() == Some("access_denied") {
-            (StatusCode::FORBIDDEN, "Sign-in was denied.")
-        } else {
-            (StatusCode::UNAUTHORIZED, "Sign-in could not be completed.")
-        };
-        let title = "Sign-in failed";
-        let html = render(ErrorPage {
-            page: app
-                .page("error", "/auth/callback", title, message)
-                .private(true),
-            title,
-            message,
-            action: "Try signing in again",
-            action_url: "/auth/login".into(),
-        })?;
-        let mut response = (status, html).into_response();
-        if cancelled {
-            response
-                .headers_mut()
-                .insert(header::SET_COOKIE, auth.clear_binding());
+    let taken = auth.take_login(&headers, q.state.as_deref()).await;
+    let code = q
+        .code
+        .as_deref()
+        .filter(|code| !code.is_empty() && code.len() <= 4096);
+    let (clear_binding, mut response) = match (q.error.as_deref(), code, taken) {
+        (None, Some(code), TakenPending::Live(pending)) => {
+            let response = match auth.callback(&headers, code, &pending).await {
+                Ok(session_cookie) => (
+                    [(header::SET_COOKIE, session_cookie)],
+                    Redirect::to(&sanitize_return_to(Some(pending.return_to()))),
+                )
+                    .into_response(),
+                Err(error) => {
+                    let (status, message) = match error {
+                        Error::Unauthorized => {
+                            (StatusCode::UNAUTHORIZED, "Sign-in could not be completed.")
+                        }
+                        _ => error.status_and_message(),
+                    };
+                    callback_error(&app, status, message, Some(pending.return_to()))?
+                }
+            };
+            (true, response)
         }
-        return Ok(response);
+        (error, _, taken) => {
+            let (status, message) = if error == Some("access_denied") {
+                (StatusCode::FORBIDDEN, "Sign-in was denied.")
+            } else {
+                (StatusCode::UNAUTHORIZED, "Sign-in could not be completed.")
+            };
+            let (clear_binding, return_to) = match &taken {
+                TakenPending::Live(pending) => (true, Some(pending.return_to())),
+                TakenPending::Expired => (true, None),
+                TakenPending::Missing => (false, None),
+            };
+            (
+                clear_binding,
+                callback_error(&app, status, message, return_to)?,
+            )
+        }
     };
-    let pending = auth.take_login(&headers, code, state).await?;
-    let mut response = match auth.callback(&headers, code, pending).await {
-        Ok((session_cookie, return_to)) => (
-            [(header::SET_COOKIE, session_cookie)],
-            Redirect::to(&return_to),
-        )
-            .into_response(),
-        Err(error) => error.into_response(),
-    };
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, auth.clear_binding());
+    if clear_binding {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, auth.clear_binding());
+    }
     Ok(response)
 }
 

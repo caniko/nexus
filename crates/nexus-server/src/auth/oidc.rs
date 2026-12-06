@@ -39,6 +39,18 @@ pub(crate) struct Pending {
     return_to: String,
 }
 
+impl Pending {
+    pub(crate) fn return_to(&self) -> &str {
+        &self.return_to
+    }
+}
+
+pub(crate) enum TakenPending {
+    Missing,
+    Expired,
+    Live(Pending),
+}
+
 struct KeyCache {
     keys: HashMap<String, (Algorithm, DecodingKey)>,
     fetched: Instant,
@@ -377,15 +389,18 @@ impl Oidc {
         Ok((url, binding))
     }
 
-    pub(super) async fn take_pending(&self, state: &str, binding: &str) -> Option<Pending> {
+    pub(super) async fn take_pending(&self, state: &str, binding: &str) -> TakenPending {
         let mut pending = self.pending.lock().await;
-        if pending
+        if !pending
             .get(state)
             .is_some_and(|p| bool::from(p.binding.as_bytes().ct_eq(binding.as_bytes())))
         {
-            pending.remove(state)
-        } else {
-            None
+            return TakenPending::Missing;
+        }
+        match pending.remove(state) {
+            Some(entry) if Instant::now() < entry.expires => TakenPending::Live(entry),
+            Some(_) => TakenPending::Expired,
+            None => unreachable!("pending state was checked under the same lock"),
         }
     }
 
@@ -393,9 +408,8 @@ impl Oidc {
         &self,
         config: &AuthConfig,
         code: &str,
-        pending: Pending,
-    ) -> Result<(Claims, String)> {
-        ensure!(Instant::now() < pending.expires, "expired OAuth state");
+        pending: &Pending,
+    ) -> Result<Claims> {
         let mut params = vec![
             ("grant_type", "authorization_code"),
             ("client_id", config.web_client_id.as_str()),
@@ -433,6 +447,60 @@ impl Oidc {
                 && claims.nonce.as_deref() == Some(pending.nonce.as_str()),
             "ID token audience, class or nonce mismatch"
         );
-        Ok((claims, pending.return_to))
+        Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn take_pending_consumes_only_matching_bindings_and_distinguishes_expiry() {
+        let now = Instant::now();
+        let entry = |expires| Pending {
+            nonce: "nonce".into(),
+            verifier: "verifier".into(),
+            binding: "bound".into(),
+            expires,
+            return_to: "/admin/sorrel?state=pending".into(),
+        };
+        let endpoint = Url::parse("https://oidc.example").unwrap();
+        let oidc = Oidc {
+            client: reqwest::Client::new(),
+            authorize: endpoint.clone(),
+            token: endpoint.clone(),
+            jwks: endpoint,
+            keys: Mutex::new(KeyCache {
+                keys: HashMap::new(),
+                fetched: now,
+                attempted: None,
+            }),
+            pending: Mutex::new(HashMap::from([
+                ("expired".into(), entry(now - Duration::from_secs(1))),
+                ("live".into(), entry(now + STATE_TTL)),
+            ])),
+        };
+
+        for state in ["expired", "live"] {
+            assert!(matches!(
+                oidc.take_pending(state, "wrong").await,
+                TakenPending::Missing
+            ));
+        }
+        assert!(matches!(
+            oidc.take_pending("expired", "bound").await,
+            TakenPending::Expired
+        ));
+        let TakenPending::Live(pending) = oidc.take_pending("live", "bound").await else {
+            panic!("expected matching live state");
+        };
+        assert_eq!(pending.return_to(), "/admin/sorrel?state=pending");
+        for state in ["expired", "live"] {
+            assert!(matches!(
+                oidc.take_pending(state, "bound").await,
+                TakenPending::Missing
+            ));
+        }
     }
 }

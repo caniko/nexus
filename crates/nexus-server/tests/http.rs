@@ -391,6 +391,25 @@ fn assert_strict_html(response: &axum::response::Response) {
     );
 }
 
+async fn sign_in_error_html(response: axum::response::Response, login: &str) -> String {
+    assert_strict_html(&response);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    assert!(!response.headers().contains_key(header::LOCATION));
+    let page = text(response).await;
+    let mut links = page
+        .split("href=\"")
+        .skip(1)
+        .map(|attribute| attribute.split_once('"').unwrap().0)
+        .filter(|href| href.starts_with("/auth/login"));
+    assert_eq!(links.next(), Some(login));
+    assert_eq!(links.next(), Some(login));
+    assert_eq!(links.next(), None);
+    page
+}
+
 async fn begin(router: &Router, oidc: &Mock) -> (String, String) {
     begin_at(router, oidc, "/auth/login").await
 }
@@ -519,6 +538,33 @@ async fn admin_gets_redirect_before_route_and_query_validation() {
 }
 
 #[tokio::test]
+async fn signed_out_post_signs_in_at_home_instead_of_returning_to_the_post_route() {
+    let (oidc, server) = mock_oidc().await;
+    let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
+    let post = form(
+        &router,
+        "/admin/principals/00000000-0000-0000-0000-000000000000/disable",
+        "",
+        &[],
+    )
+    .await;
+    assert_eq!(post.status(), StatusCode::UNAUTHORIZED);
+    let page = sign_in_error_html(post, "/auth/login").await;
+    assert!(!page.contains("/admin/principals/"));
+
+    let (callback, binding) = begin_at(&router, &oidc, "/auth/login").await;
+    let response = get(&router, &callback, Some(&binding)).await;
+    assert_redirect(&response, "/");
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    assert_eq!(
+        get(&router, "/", Some(cookie)).await.status(),
+        StatusCode::OK
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn login_rejects_unsafe_returns_and_skips_oidc_when_signed_in() {
     let (oidc, server) = mock_oidc().await;
     let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
@@ -560,70 +606,85 @@ async fn login_rejects_unsafe_returns_and_skips_oidc_when_signed_in() {
     server.abort();
 }
 
+const FILTERED_ADMIN_LOGIN: &str = "/auth/login?next=%2Fadmin%2Fsorrel%3Fstate%3Dpending";
+const CLEAR_OIDC_BINDING: &str =
+    "__Host-nexus_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+
 #[tokio::test]
-async fn oidc_code_callback_clears_binding_after_failed_exchange() {
-    let (oidc, _provider) = mock_oidc().await;
+async fn oidc_code_callback_preserves_retry_only_after_consuming_bound_state() {
+    let (oidc, server) = mock_oidc().await;
     let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
-    let (callback, binding) = begin(&router, &oidc).await;
+    let (callback, binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
     let callback = callback.replace("mock-web-code", "exchange-failure");
     let unbound = get(&router, &callback, None).await;
     assert_eq!(unbound.status(), StatusCode::UNAUTHORIZED);
     assert!(!unbound.headers().contains_key(header::SET_COOKIE));
+    sign_in_error_html(unbound, "/auth/login").await;
     let failed = get(&router, &callback, Some(&binding)).await;
     assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        failed.headers()[header::SET_COOKIE],
-        "__Host-nexus_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
-    );
+    assert_eq!(failed.headers()[header::SET_COOKIE], CLEAR_OIDC_BINDING);
+    let page = sign_in_error_html(failed, FILTERED_ADMIN_LOGIN).await;
+    assert!(page.contains("Sign-in could not be completed."));
+    assert!(page.contains("Try signing in again"));
     let replay = get(&router, &callback, Some(&binding)).await;
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    sign_in_error_html(replay, "/auth/login").await;
     assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 1);
+    server.abort();
 }
 
 #[tokio::test]
 async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state() {
     let (oidc, server) = mock_oidc().await;
     let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
-    let (older_callback, _) = begin(&router, &oidc).await;
-    for matches_binding in [false, true] {
-        let (callback, binding) = begin(&router, &oidc).await;
-        let denied = if matches_binding {
-            &callback
-        } else {
-            &older_callback
-        };
-        let state = denied.split_once("&state=").unwrap().1;
-        let response = get(
-            &router,
-            &format!(
-                "/auth/callback?error=access_denied&state={state}&error_description=do-not-echo"
-            ),
-            Some(&binding),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_strict_html(&response);
-        if matches_binding {
-            assert_eq!(
-                response.headers()[header::SET_COOKIE],
-                "__Host-nexus_oidc=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"
-            );
-        } else {
-            assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let (_, other_binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
+    for (provider_query, status, message) in [
+        (
+            "&error=access_denied&error_description=do-not-echo",
+            StatusCode::FORBIDDEN,
+            "Sign-in was denied.",
+        ),
+        (
+            "",
+            StatusCode::UNAUTHORIZED,
+            "Sign-in could not be completed.",
+        ),
+        (
+            "&code=",
+            StatusCode::UNAUTHORIZED,
+            "Sign-in could not be completed.",
+        ),
+    ] {
+        let (callback, binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
+        let state = callback.split_once("&state=").unwrap().1;
+        let bound_query = format!("/auth/callback?state={state}&next=%2Fevil{provider_query}");
+        let no_state = format!("/auth/callback?next=%2Fevil{provider_query}");
+        for (path, cookie, consumes) in [
+            (bound_query.as_str(), other_binding.as_str(), false),
+            (no_state.as_str(), binding.as_str(), false),
+            (bound_query.as_str(), binding.as_str(), true),
+        ] {
+            let response = get(&router, path, Some(cookie)).await;
+            assert_eq!(response.status(), status);
+            let login = if consumes {
+                assert_eq!(response.headers()[header::SET_COOKIE], CLEAR_OIDC_BINDING);
+                FILTERED_ADMIN_LOGIN
+            } else {
+                assert!(!response.headers().contains_key(header::SET_COOKIE));
+                "/auth/login"
+            };
+            let page = sign_in_error_html(response, login).await;
+            assert!(page.contains(message));
+            assert!(page.contains("Try signing in again"));
+            assert!(!page.contains("do-not-echo"));
         }
-        let page = text(response).await;
-        assert!(page.contains("Sign-in was denied."));
-        assert!(page.contains("Try signing in again"));
-        assert!(!page.contains("do-not-echo"));
-        let response = get(&router, &callback, Some(&binding)).await;
-        if matches_binding {
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        } else {
-            assert_redirect(&response, "/");
-        }
+        let replay = get(&router, &callback, Some(&binding)).await;
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+        assert!(!replay.headers().contains_key(header::SET_COOKIE));
+        sign_in_error_html(replay, "/auth/login").await;
     }
-    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 1);
+    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 0);
     for query in ["", "?error=server_error", "?code=mock-web-code"] {
         let response = get(&router, &format!("/auth/callback{query}"), None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);

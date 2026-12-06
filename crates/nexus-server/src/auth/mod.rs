@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use nexus_core::{now, sha256};
+pub(crate) use oidc::TakenPending;
 use serde::Serialize;
 use sha2::Sha256;
 use std::{collections::BTreeSet, sync::Arc};
@@ -305,13 +306,6 @@ impl Auth {
         ))
     }
 
-    pub(crate) async fn cancel_login(&self, headers: &HeaderMap, state: Option<&str>) -> bool {
-        let (Some(state), Some(binding)) = (state, self.binding(headers)) else {
-            return false;
-        };
-        self.oidc.take_pending(state, binding).await.is_some()
-    }
-
     fn binding<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
         cookie(headers, self.binding_name()).filter(|b| encoded_32(b))
     }
@@ -319,27 +313,25 @@ impl Auth {
     pub(crate) async fn take_login(
         &self,
         headers: &HeaderMap,
-        code: &str,
-        state: &str,
-    ) -> Result<oidc::Pending, Error> {
-        if code.is_empty() || code.len() > 4096 || state.len() != 43 {
-            return Err(Error::Unauthorized);
-        }
-        let binding = self.binding(headers).ok_or(Error::Unauthorized)?;
+        state: Option<&str>,
+    ) -> TakenPending {
+        let (Some(state), Some(binding)) = (
+            state.filter(|state| state.len() == 43),
+            self.binding(headers),
+        ) else {
+            return TakenPending::Missing;
+        };
         // Consume under the same mutex used for binding lookup, before any exchange.
-        self.oidc
-            .take_pending(state, binding)
-            .await
-            .ok_or(Error::Unauthorized)
+        self.oidc.take_pending(state, binding).await
     }
 
     pub(crate) async fn callback(
         &self,
         headers: &HeaderMap,
         code: &str,
-        pending: oidc::Pending,
-    ) -> Result<(HeaderValue, String), Error> {
-        let (claims, return_to) = self
+        pending: &oidc::Pending,
+    ) -> Result<HeaderValue, Error> {
+        let claims = self
             .oidc
             .callback(&self.config, code, pending)
             .await
@@ -378,13 +370,10 @@ impl Auth {
         if let Some(previous) = self.session_id(headers) {
             self.store.delete_session(&previous).await?;
         }
-        Ok((
-            self.header_cookie(
-                self.session_name(),
-                &format!("{raw}.{signature}"),
-                SESSION_TTL,
-            ),
-            sanitize_return_to(Some(&return_to)),
+        Ok(self.header_cookie(
+            self.session_name(),
+            &format!("{raw}.{signature}"),
+            SESSION_TTL,
         ))
     }
 

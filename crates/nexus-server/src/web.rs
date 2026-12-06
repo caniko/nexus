@@ -16,7 +16,7 @@ use askama::Template;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
@@ -620,6 +620,7 @@ async fn browser_errors(
     if matches!(path, "/api" | "/healthz" | "/readyz") || path.starts_with("/api/") {
         return next.run(request).await;
     }
+    let is_get = request.method() == Method::GET;
     let headers = request.headers().clone();
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     let mut response = next.run(request).await;
@@ -657,8 +658,8 @@ async fn browser_errors(
             .get::<Error>()
             .map_or(title, |error| error.status_and_message().1)
     };
-    // Not Found can conceal private records; do not repeat their identifiers.
-    let page_path = if status == StatusCode::NOT_FOUND {
+    // Not Found can conceal private records, and sign-in can only return by GET.
+    let page_path = if status == StatusCode::NOT_FOUND || !is_get {
         "/"
     } else {
         path
