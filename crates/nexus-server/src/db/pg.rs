@@ -579,7 +579,20 @@ impl NexusStore for PgStore {
         let migrated: bool = sqlx::query_scalar(
             "SELECT to_regclass('public.audit_bundles') IS NOT NULL
                 AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL
-                AND to_regclass('public.live_values') IS NOT NULL",
+                AND to_regclass('public.live_values') IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM (VALUES
+                        ('public.ship_state', 'routing_fingerprint'),
+                        ('public.live_values', 'payload_within_budget'),
+                        ('public.live_value_history', 'payload_within_budget'),
+                        ('public.developments', 'payload_within_budget')
+                    ) AS required(relation, column_name)
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM pg_attribute
+                        WHERE attrelid = to_regclass(required.relation)
+                            AND attname = required.column_name AND NOT attisdropped
+                    )
+                )",
         )
         .fetch_one(&self.pool)
         .await?;

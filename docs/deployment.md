@@ -101,21 +101,41 @@ HTTPS, login works, and a restricted upload succeeds and remains private.
 
 Set `kind = "live-feed"` on a track for a public values and developments page.
 Writers use `PUT /api/v1/{track}/values` with a `values` array and
-`POST /api/v1/{track}/developments` for news or releases. Values are public by
-default; set `is_public = false` for private records. Use a new `revision` when
+`POST /api/v1/{track}/developments` for news or releases. These write routes are
+available only on live-feed tracks. They reject unknown fields and default to
+public only if `is_public` is omitted. Set
+`is_public = false` for private records. Use a new `revision` when
 a measurement changes or when re-observing it should renew its expiry.
 Audit metric tables appear as `audit.<table-path>` keys, and published review
 counts appear under `impact.`.
 
-Read current data at `/api/public/v1/values` and developments at
-`/api/public/v1/developments`. The SSE endpoint `/api/public/v1/stream` accepts
-comma-separated `tracks` and `keys`. Reconnect with `Last-Event-ID` to replay
-developments. Value notifications carry the then-current value, not a replay;
-refresh the values endpoint after reconnecting.
+Read current data at `/api/public/v1/values`. It returns up to three values,
+ordered by track and key. Set `limit` to request fewer, and pass the
+`after_track` and `after_key` from `next` with the same filters to read the
+next page. `next: null` marks the final page.
+
+Batch lookups accept up to three distinct keys, and value history returns up
+to three revisions. Read developments at `/api/public/v1/developments` in
+pages of up to three, passing `next_seq` back as `since_seq`. The SSE endpoint
+`/api/public/v1/stream` accepts comma-separated `tracks` and `keys`. Save
+the initial `checkpoint` event ID and subsequent development IDs. Send
+the last ID as `Last-Event-ID` when reconnecting to replay developments.
+Value notifications carry the then-current value, not a replay. Nexus closes
+the stream if value notifications may have been lost or a matching value
+stops being public. Refresh your values snapshot after reconnecting.
+
+Live writes are limited to 2 MiB after JSON normalization, including decimal
+expansion in PostgreSQL. Older oversized records stay in the database but
+are omitted from public reads and shipping. The migration computes this
+size guard for existing rows; allow time for PostgreSQL to rewrite the
+live values, value history, and developments tables.
 
 On the receiver, provision a managed workload token named `syndb` scoped to
 `beloda`, without a subject restriction. The token name must match the peer
-ID. Register the sender's public origin on the receiver:
+ID. Registered peer tokens can ingest federated records but cannot write
+local values or developments. Each federated record must declare `is_public`.
+Revoke the token before removing its peer registration.
+Register the sender's public origin on the receiver:
 
 ```toml
 [[accepted_peers]]
@@ -143,6 +163,14 @@ original track ID, such as `syndb.index.rows`. The server polls in the
 background; use `nexus-server ship --target beloda` to try immediately using
 the same database and config. Shipping does not retract data already delivered
 to another instance.
+
+Use a new ship target ID when changing its endpoint, track mapping, or
+enabled record types. Stop old ship workers before upgrading: the first
+run under the new version replays previously shipped data to bind its
+cursor to the configured destination.
+Remapping previously delivered developments to another track on the same
+receiver is unsupported: the receiver keeps each development ID on its
+original track. Changing the ship target ID does not move those records.
 
 ## Managed workload tokens
 

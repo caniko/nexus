@@ -4,7 +4,7 @@ use crate::live::{
     Development, LiveEvent, LiveValue, ShipState, ValueAction, ValueHistory, ValueKey,
 };
 use sqlx::{postgres::PgListener, types::Json};
-use tokio::sync::broadcast;
+use tokio::{sync::broadcast, time::timeout};
 
 const CHANNEL: &str = "nexus_live_events";
 const PROBE: Duration = Duration::from_secs(5);
@@ -23,7 +23,7 @@ impl Drop for Listener {
 async fn listen(pool: &PgPool) -> Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.eager_reconnect(false);
-    tokio::time::timeout(PROBE, listener.listen(CHANNEL))
+    timeout(PROBE, listener.listen(CHANNEL))
         .await
         .map_err(|error| StoreError::Backend(error.into()))??;
     Ok(listener)
@@ -46,7 +46,7 @@ async fn write_lock(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     Ok(())
 }
 
-async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<bool> {
+async fn upsert(tx: &mut Transaction<'_, Postgres>, mut value: LiveValue) -> Result<bool> {
     #[derive(sqlx::FromRow)]
     struct Existing {
         #[sqlx(flatten)]
@@ -67,11 +67,12 @@ async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<
         if value.source_origin != old.value.source_origin {
             return Err(StoreError::Conflict);
         }
+        value.advance_local_observation(old.value.observed_at);
         match value.classify_update_with_json(&old.value, old.same_json) {
             ValueAction::Skip => return Ok(false),
             ValueAction::RefreshObservation => {
                 sqlx::query(
-                    "UPDATE live_values SET as_of=$3, observed_at=$4 WHERE track_id=$1 AND key=$2",
+                    "UPDATE live_values SET as_of=greatest(as_of,$3), observed_at=$4 WHERE track_id=$1 AND key=$2",
                 )
                 .bind(&value.track)
                 .bind(&value.data.key)
@@ -192,13 +193,40 @@ pub(super) async fn clear_projection(
     if let Some(prefix) = projection::prefix(track.kind) {
         write_lock(tx).await?;
         clear_projection_history(tx, track, prefix).await?;
-        sqlx::query("DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2)")
-            .bind(&track.id)
-            .bind(prefix)
-            .execute(&mut **tx)
-            .await?;
+        remove_projection_values(tx, track, prefix, &[]).await?;
     }
     Ok(())
+}
+
+async fn remove_projection_values(
+    tx: &mut Transaction<'_, Postgres>,
+    track: &TrackConfig,
+    prefix: &str,
+    retained: &[&str],
+) -> Result<bool> {
+    let removed: Vec<(String, bool)> = sqlx::query_as(
+        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2)
+         AND NOT (key=ANY($3)) RETURNING key, is_public",
+    )
+    .bind(&track.id)
+    .bind(prefix)
+    .bind(retained)
+    .fetch_all(&mut **tx)
+    .await?;
+    let changed = !removed.is_empty();
+    for (key, public) in removed {
+        if public {
+            notify(
+                tx,
+                LiveEvent::Value {
+                    track: track.id.clone(),
+                    key,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(changed)
 }
 
 async fn clear_projection_history(
@@ -261,14 +289,7 @@ pub(super) async fn project(
         clear_projection_history(tx, track, prefix).await?;
     }
     let keys: Vec<_> = plan.values.iter().map(|v| v.data.key.as_str()).collect();
-    let removed: Vec<String> = sqlx::query_scalar(
-        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2) AND NOT (key=ANY($3)) RETURNING key",
-    )
-    .bind(&track.id)
-    .bind(prefix)
-    .bind(keys)
-    .fetch_all(&mut **tx)
-    .await?;
+    let mut changed = remove_projection_values(tx, track, prefix, &keys).await?;
     #[derive(sqlx::FromRow)]
     struct Existing {
         #[sqlx(flatten)]
@@ -276,18 +297,6 @@ pub(super) async fn project(
         same_json: bool,
     }
     let development = plan.development();
-    let mut changed = !removed.is_empty();
-    // A removed projection value must wake its subscribers, or they keep serving it.
-    for key in removed {
-        notify(
-            tx,
-            LiveEvent::Value {
-                track: track.id.clone(),
-                key,
-            },
-        )
-        .await?;
-    }
     for mut value in plan.values {
         let old: Option<Existing> = sqlx::query_as(
             "SELECT *, value_json=$3 AND provenance_json=$4 AS same_json
@@ -331,20 +340,43 @@ impl LiveStore for PgStore {
             return Ok(sqlx::query_as(
                 "SELECT v.* FROM unnest($3::text[],$4::text[]) WITH ORDINALITY AS k(track_id,key,ord)
                  JOIN live_values v USING (track_id,key)
-                 WHERE (NOT $5 OR v.is_public) AND v.track_id=ANY($1)
+                 WHERE (NOT $5 OR v.is_public) AND v.payload_within_budget AND v.track_id=ANY($1)
                  AND ($2::text IS NULL OR starts_with(v.key,$2)) ORDER BY k.ord",
             ).bind(tracks).bind(prefix).bind(key_tracks).bind(names).bind(public_only).fetch_all(&self.pool).await?);
         }
         Ok(sqlx::query_as(
-            "SELECT * FROM live_values WHERE (NOT $3 OR is_public) AND track_id=ANY($1)
+            "SELECT * FROM live_values WHERE (NOT $3 OR is_public) AND payload_within_budget AND track_id=ANY($1)
              AND ($2::text IS NULL OR starts_with(key,$2)) ORDER BY track_id COLLATE \"C\", key COLLATE \"C\"",
         ).bind(tracks).bind(prefix).bind(public_only).fetch_all(&self.pool).await?)
+    }
+
+    async fn values_page(
+        &self,
+        tracks: &[String],
+        prefix: Option<&str>,
+        after: Option<&ValueKey>,
+        limit: u16,
+    ) -> Result<Vec<LiveValue>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM live_values WHERE is_public AND payload_within_budget AND track_id=ANY($1)
+             AND ($2::text IS NULL OR starts_with(key,$2))
+             AND ($3::text IS NULL OR (track_id COLLATE \"C\", key COLLATE \"C\") > ($3,$4))
+             ORDER BY track_id COLLATE \"C\", key COLLATE \"C\" LIMIT $5",
+        )
+        .bind(tracks)
+        .bind(prefix)
+        .bind(after.map(|k| k.track.as_str()))
+        .bind(after.map(|k| k.key.as_str()))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>> {
         Ok(sqlx::query_as(
             "SELECT h.* FROM live_value_history h JOIN live_values v USING (track_id,key)
              WHERE h.track_id=$1 AND h.key=$2 AND h.is_public AND v.is_public
+             AND h.payload_within_budget AND v.payload_within_budget
              ORDER BY h.id DESC LIMIT $3",
         )
         .bind(&key.track)
@@ -363,11 +395,24 @@ impl LiveStore for PgStore {
     ) -> Result<Vec<Development>> {
         Ok(match after {
             Some(seq) => sqlx::query_as(
-                "SELECT * FROM developments WHERE (NOT $4 OR is_public) AND track_id=ANY($1) AND seq>$2 ORDER BY seq LIMIT $3",
-            ).bind(tracks).bind(seq).bind(limit).bind(public_only).fetch_all(&self.pool).await?,
+                "SELECT * FROM developments WHERE (NOT $4 OR is_public) AND payload_within_budget
+                 AND track_id=ANY($1) AND seq>$2 ORDER BY seq LIMIT $3",
+            )
+            .bind(tracks)
+            .bind(seq)
+            .bind(limit)
+            .bind(public_only)
+            .fetch_all(&self.pool)
+            .await?,
             None => sqlx::query_as(
-                "SELECT * FROM developments WHERE (NOT $3 OR is_public) AND track_id=ANY($1) ORDER BY seq DESC LIMIT $2",
-            ).bind(tracks).bind(limit).bind(public_only).fetch_all(&self.pool).await?,
+                "SELECT * FROM developments WHERE (NOT $3 OR is_public) AND payload_within_budget
+                 AND track_id=ANY($1) ORDER BY seq DESC LIMIT $2",
+            )
+            .bind(tracks)
+            .bind(limit)
+            .bind(public_only)
+            .fetch_all(&self.pool)
+            .await?,
         })
     }
 
@@ -416,7 +461,7 @@ impl LiveStore for PgStore {
             .get_or_try_init(|| async {
                 let mut connection = listen(&self.pool).await?;
                 let pool = self.pool.clone();
-                let events = broadcast::channel(1024).0;
+                let events = broadcast::channel(crate::live::LIVE_EVENT_CAPACITY).0;
                 let tx = events.clone();
                 let task = tokio::spawn(async move {
                     use tokio::time::timeout;
@@ -450,6 +495,7 @@ impl LiveStore for PgStore {
                             }
                         }
                         drop(connection);
+                        let _ = tx.send(LiveEvent::Reset);
                         let mut delay = Duration::from_millis(250);
                         connection = loop {
                             tokio::time::sleep(delay).await;
@@ -489,6 +535,23 @@ impl LiveStore for PgStore {
                     ..Default::default()
                 }),
         )
+    }
+
+    async fn claim_ship_route(&self, id: &str, fingerprint: &str) -> Result<bool> {
+        let claimed = sqlx::query(
+            "INSERT INTO ship_state (target_id, routing_fingerprint, state_version) VALUES ($1, $2, 1)
+             ON CONFLICT (target_id) DO UPDATE SET
+               last_acked_seq = CASE WHEN ship_state.routing_fingerprint IS NULL THEN 0 ELSE ship_state.last_acked_seq END,
+               last_values_digest = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_values_digest END,
+               last_shipped_at = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_shipped_at END,
+               consecutive_failures = CASE WHEN ship_state.routing_fingerprint IS NULL THEN 0 ELSE ship_state.consecutive_failures END,
+               next_attempt_at = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.next_attempt_at END,
+               last_error = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_error END,
+               state_version = ship_state.state_version + CASE WHEN ship_state.routing_fingerprint IS NULL THEN 1 ELSE 0 END,
+               routing_fingerprint = EXCLUDED.routing_fingerprint
+             WHERE ship_state.routing_fingerprint IS NULL OR ship_state.routing_fingerprint = EXCLUDED.routing_fingerprint",
+        ).bind(id).bind(fingerprint).execute(&self.pool).await?;
+        Ok(claimed.rows_affected() == 1)
     }
 
     async fn save_ship_state(&self, s: ShipState) -> Result<()> {

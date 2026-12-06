@@ -21,12 +21,10 @@ use chrono::{Datelike, Utc};
 use nexus_core::{TrackKind, config::valid_key, sha256};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
+
+pub(super) const VALUES_PAGE_SIZE: u16 = 3;
 
 fn local_origin(app: &App) -> String {
     origin(&app.config().site.public_origin).expect("validated origin")
@@ -113,6 +111,9 @@ pub(super) async fn stream_options(headers: HeaderMap) -> Response {
 pub(super) struct ValuesQuery {
     track: Option<String>,
     prefix: Option<String>,
+    after_track: Option<String>,
+    after_key: Option<String>,
+    limit: Option<u16>,
 }
 
 pub(super) async fn values(
@@ -127,14 +128,34 @@ pub(super) async fn values(
     {
         return Err(Error::Bad("invalid key prefix"));
     }
-    let values = app
+    let after = match (query.after_track, query.after_key) {
+        (None, None) => None,
+        (Some(track), Some(key)) if valid_key(&track) && valid_key(&key) => {
+            Some(ValueKey { track, key })
+        }
+        _ => return Err(Error::Bad("invalid values cursor")),
+    };
+    let limit = query
+        .limit
+        .unwrap_or(VALUES_PAGE_SIZE)
+        .clamp(1, VALUES_PAGE_SIZE);
+    let mut values = app
         .live()?
-        .values(&tracks, None, query.prefix.as_deref())
+        .values_page(&tracks, query.prefix.as_deref(), after.as_ref(), limit + 1)
         .await?;
+    let next = if values.len() > usize::from(limit) {
+        values.pop();
+        values
+            .last()
+            .map(|value| json!({"after_track": value.track, "after_key": value.data.key}))
+    } else {
+        None
+    };
     let now = Utc::now();
     Ok(Json(json!({
         "schema_version": 1, "origin": local_origin(&app), "generated_at": now,
         "values": values.iter().map(|v| v.dto(now)).collect::<Vec<_>>(),
+        "next": next,
     })))
 }
 
@@ -166,7 +187,7 @@ pub(super) async fn value(
     if let Some(limit) = query.history {
         dto["history"] = json!(
             store
-                .history(&pair, i64::from(limit.min(BATCH_LIMIT as u16)))
+                .history(&pair, i64::from(limit.min(VALUES_PAGE_SIZE)))
                 .await?
         );
     }
@@ -179,18 +200,19 @@ pub(super) struct Batch {
     keys: Vec<ValueKey>,
 }
 
-pub(super) async fn batch(
-    State(app): State<App>,
-    Json(mut batch): Json<Batch>,
-) -> Result<Json<Value>> {
-    if batch.keys.len() > BATCH_LIMIT || batch.keys.iter().any(|k| !valid_key(&k.key)) {
-        return Err(Error::Bad("invalid keys or more than 256 keys"));
+pub(super) async fn batch(State(app): State<App>, Json(batch): Json<Batch>) -> Result<Json<Value>> {
+    let mut keys = HashSet::new();
+    if batch.keys.len() > usize::from(VALUES_PAGE_SIZE)
+        || batch
+            .keys
+            .iter()
+            .any(|k| !valid_key(&k.track) || !valid_key(&k.key) || !keys.insert((&k.track, &k.key)))
+    {
+        return Err(Error::Bad("expected at most three distinct valid keys"));
     }
     for pair in &batch.keys {
         app.track(&pair.track)?;
     }
-    let mut seen = HashSet::new();
-    batch.keys.retain(|pair| seen.insert(pair.clone()));
     let values = app
         .live()?
         .values(&enabled_tracks(&app), Some(&batch.keys), None)
@@ -230,7 +252,12 @@ pub(super) async fn developments(
         .developments(
             &tracks,
             Some(query.since_seq),
-            i64::from(query.limit.unwrap_or(50).min(BATCH_LIMIT as u16)),
+            i64::from(
+                query
+                    .limit
+                    .unwrap_or(VALUES_PAGE_SIZE)
+                    .min(VALUES_PAGE_SIZE),
+            ),
         )
         .await?;
     let body = serde_json::to_vec(&json!({
@@ -267,34 +294,41 @@ struct Subscription {
     events: broadcast::Receiver<LiveEvent>,
     shutdown: watch::Receiver<bool>,
     replay: bool,
-    pending: VecDeque<Development>,
+    checkpoint: bool,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Subscription {
     async fn next(mut self) -> Result<Option<(Event, Self)>> {
         loop {
-            if *self.shutdown.borrow() {
+            if *self.shutdown.borrow() || self.events.len() > crate::live::LIVE_EVENT_CAPACITY {
                 return Ok(None);
             }
-            if let Some(development) = self.pending.pop_front() {
-                self.cursor = development.seq;
+            if std::mem::take(&mut self.checkpoint) {
                 let event = Event::default()
-                    .event("development")
+                    .event("checkpoint")
                     .id(self.cursor.to_string())
-                    .json_data(development.dto())
-                    .map_err(Error::internal)?;
+                    .data("{}");
                 return Ok(Some((event, self)));
             }
             if self.replay {
-                self.pending = self
+                // Buffer at most one record: each accepted payload can approach the body limit.
+                if let Some(development) = self
                     .app
                     .live()?
-                    .developments(&self.tracks, Some(self.cursor), 100)
+                    .developments(&self.tracks, Some(self.cursor), 1)
                     .await?
-                    .into();
-                self.replay = self.pending.len() == 100;
-                continue;
+                    .pop()
+                {
+                    self.cursor = development.seq;
+                    let event = Event::default()
+                        .event("development")
+                        .id(self.cursor.to_string())
+                        .json_data(development.dto())
+                        .map_err(Error::internal)?;
+                    return Ok(Some((event, self)));
+                }
+                self.replay = false;
             }
             let signal = tokio::select! {
                 _ = self.shutdown.changed() => return Ok(None),
@@ -302,12 +336,8 @@ impl Subscription {
             };
             match signal {
                 Ok(LiveEvent::Development) => self.replay = true,
-                // A reconnect or lagged subscriber can miss value signals. Close so the
-                // client reloads the current values instead of keeping stale ones.
-                Ok(LiveEvent::Reset) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    return Ok(None);
-                }
-                Err(broadcast::error::RecvError::Closed) => return Ok(None),
+                // There is no value replay. Reconnecting clients refresh their snapshot.
+                Ok(LiveEvent::Reset) | Err(_) => return Ok(None),
                 Ok(LiveEvent::Value { track, key }) => {
                     if !self.tracks.contains(&track)
                         || !self.keys.as_ref().is_none_or(|keys| keys.contains(&key))
@@ -395,7 +425,7 @@ pub(super) async fn stream(
         cursor,
         events,
         replay: after.is_some(),
-        pending: VecDeque::new(),
+        checkpoint: after.is_none(),
         _permit: permit,
     };
     let response = Sse::new(futures_util::stream::try_unfold(
@@ -424,7 +454,33 @@ async fn scoped_actor(app: &App, track: &str, headers: &HeaderMap) -> Result<Act
     Ok(actor)
 }
 
+async fn local_writer(app: &App, track: &str, headers: &HeaderMap) -> Result<Actor> {
+    let actor = scoped_actor(app, track, headers).await?;
+    if app.track(track)?.kind != TrackKind::LiveFeed {
+        return Err(Error::Forbidden);
+    }
+    if actor.auth_kind == "workload" && !app.config().accepted_peers.is_empty() {
+        let principal = app
+            .store
+            .principal(&actor.principal_id)
+            .await?
+            .ok_or(Error::Forbidden)?;
+        if principal.issuer == crate::db::WORKLOAD_PRINCIPAL_ISSUER
+            && let Some(id) = principal.subject.strip_prefix("workload:")
+            && app.config().accepted_peers.iter().any(|peer| peer.id == id)
+        {
+            return Err(Error::Forbidden);
+        }
+    }
+    Ok(actor)
+}
+
 fn json_input<T: DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<T> {
+    serde_json::from_value(parsed_input(headers, bytes)?)
+        .map_err(|_| Error::Bad("malformed JSON or invalid field type"))
+}
+
+fn parsed_input(headers: &HeaderMap, bytes: &[u8]) -> Result<Value> {
     let json_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -435,9 +491,11 @@ fn json_input<T: DeserializeOwned>(headers: &HeaderMap, bytes: &[u8]) -> Result<
     }
     let value = nexus_core::parse_json(bytes)?;
     if !safe_json(&value) {
-        return Err(Error::Bad("unsupported JSON string, key or number"));
+        return Err(Error::Bad(
+            "unsupported JSON or normalized JSON exceeds 2 MiB",
+        ));
     }
-    serde_json::from_value(value).map_err(|_| Error::Bad("malformed JSON or invalid field type"))
+    Ok(value)
 }
 
 fn check_values<'a>(kind: TrackKind, values: impl Iterator<Item = &'a ValueInput>) -> Result<()> {
@@ -493,9 +551,9 @@ pub(super) async fn put_values(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
-    let actor = scoped_actor(&app, &track, &headers).await?;
+    let actor = local_writer(&app, &track, &headers).await?;
     let body: PutValues = json_input(&headers, &bytes)?;
-    let kind = app.track(&track)?.kind;
+    let kind = TrackKind::LiveFeed;
     if body.values.is_empty() || body.values.len() > BATCH_LIMIT {
         return Err(Error::Bad("expected 1–256 values"));
     }
@@ -503,11 +561,10 @@ pub(super) async fn put_values(
     let source_origin = local_origin(&app);
     let now = Utc::now();
     let development = if body.emit_development {
-        let mut ordered: Vec<_> = body.values.iter().collect();
-        ordered.sort_unstable_by_key(|v| &v.key);
-        let bytes = serde_json::to_vec(&(track.as_str(), ordered)).map_err(Error::internal)?;
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(Error::internal)?;
         let data = DevelopmentInput {
-            id: format!("values:{}", sha256(&bytes)),
+            id: format!("values:{}", hex::encode(id)),
             kind: "values_updated".into(),
             title: body
                 .development_title
@@ -552,7 +609,7 @@ pub(super) async fn post_development(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<Value>> {
-    let actor = scoped_actor(&app, &track, &headers).await?;
+    let actor = local_writer(&app, &track, &headers).await?;
     let data: DevelopmentInput = json_input(&headers, &bytes)?;
     check_development(&data)?;
     let dev = local_development(&track, local_origin(&app), data);
@@ -569,31 +626,50 @@ pub(super) async fn ingest(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<IngestReceipt>> {
-    let mut body: Ingest = json_input(&headers, &bytes)?;
-    let track = &body.target_track;
-    let actor = scoped_actor(&app, track, &headers).await?;
-    if actor.auth_kind != "workload" || actor.track_scope.is_none() {
+    let actor = app.auth()?.actor(&headers).await?;
+    if actor.auth_kind != "workload" || actor.track_scope.is_none() || !actor.permits_subject(None)
+    {
         return Err(Error::Forbidden);
     }
-    let sender = origin(&body.source_origin).ok_or(Error::Forbidden)?;
-    let peer = app
-        .config()
-        .accepted_peers
-        .iter()
-        .find(|peer| {
-            origin(&peer.origin).as_ref() == Some(&sender) && peer.allowed_tracks.contains(track)
-        })
-        .ok_or(Error::Forbidden)?;
     let principal = app
         .store
         .principal(&actor.principal_id)
         .await?
         .ok_or(Error::Forbidden)?;
-    if principal.issuer != crate::db::WORKLOAD_PRINCIPAL_ISSUER
-        || principal.subject.strip_prefix("workload:") != Some(peer.id.as_str())
+    if principal.issuer != crate::db::WORKLOAD_PRINCIPAL_ISSUER {
+        return Err(Error::Forbidden);
+    }
+    let id = principal
+        .subject
+        .strip_prefix("workload:")
+        .ok_or(Error::Forbidden)?;
+    let peer = app
+        .config()
+        .accepted_peers
+        .iter()
+        .find(|peer| peer.id == id)
+        .ok_or(Error::Forbidden)?;
+    let value = parsed_input(&headers, &bytes)?;
+    for collection in ["values", "developments"] {
+        if value[collection].as_array().is_some_and(|records| {
+            records
+                .iter()
+                .any(|record| !record["is_public"].is_boolean())
+        }) {
+            return Err(Error::Bad("federation records require explicit visibility"));
+        }
+    }
+    let mut body: Ingest = serde_json::from_value(value)
+        .map_err(|_| Error::Bad("malformed JSON or invalid field type"))?;
+    let track = &body.target_track;
+    let sender = origin(&body.source_origin).ok_or(Error::Forbidden)?;
+    if !actor.permits_track(track)
+        || !peer.allowed_tracks.contains(track)
+        || origin(&peer.origin).as_ref() != Some(&sender)
     {
         return Err(Error::Forbidden);
     }
+    app.track(track)?;
     if body.values.len() > BATCH_LIMIT || body.developments.len() > BATCH_LIMIT {
         return Err(Error::Bad("federation batch exceeds 256 records per type"));
     }

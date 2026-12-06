@@ -1,13 +1,11 @@
 use crate::{
     db::LiveStore,
-    live::{Ingest, IngestReceipt, ShipState},
+    live::{Ingest, IngestReceipt, LiveValue, ShipState, ValueKey, valid_value},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
-use nexus_core::{
-    config::{ShipTarget, valid_key},
-    sha256,
-};
+use nexus_core::{config::ShipTarget, sha256};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::io::AsyncReadExt;
 
@@ -26,6 +24,31 @@ pub async fn ship_once(
     target: &ShipTarget,
     force: bool,
 ) -> Result<()> {
+    let remote = nexus_core::endpoint(&target.remote_url, true)?;
+    ensure!(
+        remote.origin().ascii_serialization() != local_origin,
+        "ship target points to this instance"
+    );
+    let mut tracks = target.tracks.clone();
+    tracks.sort();
+    tracks.dedup();
+    let mapping: Vec<_> = tracks
+        .iter()
+        .map(|track| (track, target.remote_track(track)))
+        .collect();
+    let fingerprint = sha256(&serde_json::to_vec(&(
+        "ship-route-v1",
+        local_origin,
+        remote.as_str().trim_end_matches('/'),
+        mapping,
+        target.include_live_values,
+        target.include_developments,
+        target.target_track.is_some() && target.tracks.len() > 1,
+    ))?);
+    ensure!(
+        store.claim_ship_route(&target.id, &fingerprint).await?,
+        "ship target routing changed; use a new target ID"
+    );
     let mut state = store.ship_state(&target.id).await?;
     if !force && state.next_attempt_at.is_some_and(|at| at > Utc::now()) {
         return Ok(());
@@ -75,42 +98,39 @@ async fn ship(
         developments: vec![],
     };
 
-    if target.include_live_values {
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        let mut values = store.values(&target.tracks, None, None).await?;
-        // Ship only locally originated records by default so imported hop-1 records
-        // do not stall default max_hops=1 peers with 403 rejections.
-        values.retain(|v| {
-            v.hop_count == 0 && v.source_origin == local_origin && v.source_origin != remote_origin
-        });
-        for mut value in values {
-            if target.target_track.is_some() && target.tracks.len() > 1 {
-                value.data.key = format!("{}.{}", value.track, value.data.key);
-            }
-            value.track = target.remote_track(&value.track);
-            value.hop_count = value
-                .hop_count
-                .checked_add(1)
-                .context("value hop count overflow")?;
-            groups.entry(value.track.clone()).or_default().push(value);
+    let values_result: Result<()> = async {
+        if !target.include_live_values {
+            return Ok(());
         }
-        let digest = sha256(&serde_json::to_vec(&groups)?);
-        if state.last_values_digest.as_deref() != Some(&digest) {
+        for send_values in [false, true] {
+            let mut digest = Sha256::new();
+            let mut cursor = None;
+            loop {
+                let Some(values) = read_values_page(store, local_origin, target, &mut cursor, &mut digest).await? else {
+                    break;
+                };
+                if !send_values {
+                    continue;
+                }
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for value in values {
+                groups.entry(value.track.clone()).or_default().push(value);
+            }
             for (track, values) in groups {
                 let mut batch = request(track);
+                let bytes_budget = batch_bytes_budget(&batch)?;
                 let mut size = 0;
                 let mut nodes = 0;
                 for value in values {
-                    if !valid_key(&value.data.key) {
+                    if !valid_value(&value.data) {
                         tracing::warn!(
-                            target = %target.id,
-                            track = %value.track,
-                            "skipping live value with an invalid federation key"
+                            target = %target.id, track = %batch.target_track, key = %value.data.key,
+                            "skipping ship value that fails ingest validation"
                         );
                         continue;
                     }
                     let (bytes, item_nodes, item_depth) = record_cost(&value)?;
-                    if bytes > RECORD_BYTES
+                    if bytes > bytes_budget
                         || item_nodes > RECORD_NODES
                         || item_depth > RECORD_DEPTH
                     {
@@ -127,7 +147,7 @@ async fn ship(
                     }
                     if !batch.values.is_empty()
                         && (batch.values.len() >= target.max_batch_size
-                            || size + bytes > RECORD_BYTES
+                            || size + 2 + bytes > bytes_budget
                             || nodes + item_nodes > RECORD_NODES)
                     {
                         send(client, &url, target, &mut token, &batch).await?;
@@ -136,7 +156,7 @@ async fn ship(
                         size = 0;
                         nodes = 0;
                     }
-                    size += bytes;
+                    size += bytes + if batch.values.is_empty() { 0 } else { 2 };
                     nodes += item_nodes;
                     batch.values.push(value);
                 }
@@ -145,9 +165,16 @@ async fn ship(
                     state.last_shipped_at = Some(Utc::now());
                 }
             }
-            state.last_values_digest = Some(digest);
+            }
+            let digest = hex::encode(digest.finalize());
+            if send_values {
+                state.last_values_digest = Some(digest);
+            } else if state.last_values_digest.as_deref() == Some(&digest) {
+                break;
+            }
         }
-    }
+        Ok(())
+    }.await;
 
     if target.include_developments {
         let high_water = store
@@ -157,7 +184,11 @@ async fn ship(
             .map_or(state.last_acked_seq, |d| d.seq);
         while state.last_acked_seq < high_water {
             let rows = store
-                .developments(&target.tracks, Some(state.last_acked_seq), limit)
+                .developments(
+                    &target.tracks,
+                    Some(state.last_acked_seq),
+                    limit.min(i64::from(SHIP_SCAN_PAGE)),
+                )
                 .await?;
             let mut rows = rows
                 .into_iter()
@@ -174,7 +205,14 @@ async fn ship(
                     state.last_acked_seq = item.seq;
                     continue;
                 }
+                if !crate::live::rss_date_supported(item.data.occurred_at) {
+                    tracing::warn!(target = %target.id, seq = item.seq, id = %item.data.id,
+                        "skipping development with an unsupported date");
+                    state.last_acked_seq = item.seq;
+                    continue;
+                }
                 let mut batch = request(target.remote_track(&item.track));
+                let bytes_budget = batch_bytes_budget(&batch)?;
                 let mut size = 0;
                 let mut nodes = 0;
                 loop {
@@ -184,7 +222,7 @@ async fn ship(
                         .checked_add(1)
                         .context("development hop count overflow")?;
                     let (bytes, item_nodes, item_depth) = record_cost(&item)?;
-                    if bytes > RECORD_BYTES
+                    if bytes > bytes_budget
                         || item_nodes > RECORD_NODES
                         || item_depth > RECORD_DEPTH
                     {
@@ -202,7 +240,7 @@ async fn ship(
                         }
                         break;
                     }
-                    size += bytes;
+                    size += bytes + if batch.developments.is_empty() { 0 } else { 2 };
                     nodes += item_nodes;
                     batch.developments.push(item);
                     let Some(next) = rows.peek() else { break };
@@ -210,13 +248,17 @@ async fn ship(
                         || next.hop_count != 0
                         || next.source_origin != local_origin
                         || next.source_origin == remote_origin
+                        || !crate::live::rss_date_supported(next.data.occurred_at)
                         || batch.developments.len() >= target.max_batch_size
                     {
                         break;
                     }
                     let (next_bytes, next_nodes, next_depth) = record_cost(next)?;
+                    // Track IDs are ASCII keys, and rewriting hop 0 to 1 costs no extra bytes.
+                    let mapped_bytes = next_bytes - next.track.len() + batch.target_track.len();
                     if next_depth > RECORD_DEPTH
-                        || size + next_bytes + 128 > RECORD_BYTES
+                        || next_bytes > crate::live::LIVE_JSON_BYTES
+                        || size + 2 + mapped_bytes > bytes_budget
                         || nodes + next_nodes > RECORD_NODES
                     {
                         break;
@@ -231,12 +273,43 @@ async fn ship(
             }
         }
     }
-    Ok(())
+    values_result
 }
 
-// Leave space for the federation envelope ({ "values"|"developments": [ ... ] })
-// under the server's 2 MiB, MAX_JSON_NODES, and MAX_JSON_DEPTH limits.
-const RECORD_BYTES: usize = 2 * 1024 * 1024 - 4096;
+const SHIP_SCAN_PAGE: u16 = 3;
+
+async fn read_values_page(
+    store: &dyn LiveStore,
+    local_origin: &str,
+    target: &ShipTarget,
+    cursor: &mut Option<ValueKey>,
+    digest: &mut Sha256,
+) -> Result<Option<Vec<LiveValue>>> {
+    let mut values = store
+        .values_page(&target.tracks, None, cursor.as_ref(), SHIP_SCAN_PAGE)
+        .await?;
+    let Some(last) = values.last() else {
+        return Ok(None);
+    };
+    *cursor = Some(ValueKey {
+        track: last.track.clone(),
+        key: last.data.key.clone(),
+    });
+    // Do not re-export imported records to peers with max_hops=1.
+    values.retain(|v| v.hop_count == 0 && v.source_origin == local_origin);
+    for value in &mut values {
+        if target.target_track.is_some() && target.tracks.len() > 1 {
+            value.data.key = format!("{}.{}", value.track, value.data.key);
+        }
+        value.track = target.remote_track(&value.track);
+        value.hop_count = 1;
+        serde_json::to_writer(&mut *digest, &value)?;
+        digest.update(b"\n");
+    }
+    Ok(Some(values))
+}
+
+// Reserve nodes for the fixed envelope, and depth for the object and record array.
 const RECORD_NODES: usize = nexus_core::json::MAX_JSON_NODES - 64;
 const RECORD_DEPTH: usize = nexus_core::json::MAX_JSON_DEPTH - 2;
 
@@ -266,9 +339,17 @@ fn json_shape(value: &serde_json::Value) -> (usize, usize) {
     }
 }
 
+fn batch_bytes_budget(batch: &Ingest) -> Result<usize> {
+    let envelope = serde_json::to_value(batch)?;
+    crate::live::normalized_json_bytes(&envelope)
+        .map(|bytes| crate::live::LIVE_JSON_BYTES - bytes)
+        .context("invalid shipping envelope")
+}
+
 fn record_cost<T: serde::Serialize>(record: &T) -> Result<(usize, usize, usize)> {
-    let bytes = serde_json::to_vec(record)?.len() + 1;
     let value = serde_json::to_value(record)?;
+    let bytes =
+        crate::live::normalized_json_bytes(&value).unwrap_or(crate::live::LIVE_JSON_BYTES + 1);
     let (nodes, depth) = json_shape(&value);
     Ok((bytes, nodes, depth))
 }
@@ -282,7 +363,7 @@ async fn send(
 ) -> Result<IngestReceipt> {
     let body = serde_json::to_vec(request)?;
     ensure!(
-        body.len() <= 2 * 1024 * 1024,
+        body.len() <= crate::live::LIVE_JSON_BYTES,
         "shipping record exceeds the receiver body limit"
     );
     if token.is_none() {
@@ -353,7 +434,53 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::MemoryStore;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn route_claim_resets_legacy_state_and_rejects_changes() {
+        let store = MemoryStore::default();
+        let mut legacy = store.ship_state("peer").await.unwrap();
+        legacy.last_acked_seq = 42;
+        legacy.last_values_digest = Some("old".into());
+        store.save_ship_state(legacy.clone()).await.unwrap();
+        let client = client().unwrap();
+        let mut target: ShipTarget = serde_json::from_value(json!({
+            "id": "peer", "remote_url": "https://example.com", "token_file": "/unused",
+            "tracks": ["b", "a"], "include_live_values": false, "include_developments": false
+        }))
+        .unwrap();
+        ship_once(&store, &client, "https://local.example", &target, true)
+            .await
+            .unwrap();
+        let state = store.ship_state("peer").await.unwrap();
+        assert_eq!(state.last_acked_seq, 0);
+        assert_eq!(state.last_values_digest, None);
+        store.save_ship_state(legacy).await.unwrap();
+        assert_eq!(store.ship_state("peer").await.unwrap().last_acked_seq, 0);
+        target.tracks.reverse();
+        ship_once(&store, &client, "https://local.example", &target, true)
+            .await
+            .unwrap();
+        target.remote_url = "https://other.example".into();
+        assert!(
+            ship_once(&store, &client, "https://local.example", &target, true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("new target ID")
+        );
+    }
+
+    #[tokio::test]
+    async fn competing_routes_cannot_both_claim_an_id() {
+        let store = MemoryStore::default();
+        let (a, b) = tokio::join!(
+            store.claim_ship_route("peer", "a"),
+            store.claim_ship_route("peer", "b")
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+    }
 
     #[test]
     fn record_depth_matches_ingest_parser_limit() {

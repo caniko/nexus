@@ -20,7 +20,7 @@ impl Default for MemoryStore {
             Default::default(),
             Mutex::new(()),
             tokio::sync::broadcast::channel(1).0,
-            tokio::sync::broadcast::channel(1024).0,
+            tokio::sync::broadcast::channel(crate::live::LIVE_EVENT_CAPACITY).0,
         )
     }
 }
@@ -724,7 +724,7 @@ impl NexusStore for MemoryStore {
             if let Some(origin) = approval.live_origin {
                 live::project(&mut data, &self.3, track, origin, withdrawn);
             } else if withdrawn {
-                live::clear_projection(&mut data.live, track);
+                live::clear_projection(&mut data.live, &self.3, track);
             }
         }
         if override_by.is_some() {
