@@ -105,7 +105,7 @@ impl<'a> Projection<'a> {
             value,
             value_type: "table".into(),
             unit: None,
-            label: Some(name.into()),
+            label: Some(name[..name.floor_char_boundary(crate::live::VALUE_LABEL_BYTES)].into()),
             as_of,
             revision: sha.into(),
             source_url: Some(format!("{}/{}/artifacts/{sha}", self.origin, self.track.id)),

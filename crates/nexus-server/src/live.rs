@@ -72,6 +72,12 @@ impl LiveValue {
         self.observed_at = truncate_micros(self.observed_at);
     }
 
+    pub(crate) fn advance_local_observation(&mut self, previous: DateTime<Utc>) {
+        if self.hop_count == 0 && self.observed_at <= previous {
+            self.observed_at = previous + chrono::TimeDelta::microseconds(1);
+        }
+    }
+
     pub fn dto(&self, now: DateTime<Utc>) -> Value {
         let mut dto = serde_json::json!(self);
         let fields = dto
@@ -232,12 +238,17 @@ pub struct ShipState {
     pub(crate) state_version: i64,
 }
 
+pub(crate) const VALUE_LABEL_BYTES: usize = 256;
+
 pub(crate) fn valid_value(value: &ValueInput) -> bool {
     nexus_core::config::valid_key(&value.key)
         && text(&value.revision, 256)
         && text(&value.value_type, 64)
         && value.unit.as_deref().is_none_or(|s| text(s, 128))
-        && value.label.as_deref().is_none_or(|s| text(s, 256))
+        && value
+            .label
+            .as_deref()
+            .is_none_or(|s| text(s, VALUE_LABEL_BYTES))
         && value.ttl_secs.is_none_or(|ttl| ttl >= 0)
         && value.as_of.year() >= 1
         && value.source_url.as_deref().is_none_or(valid_url)

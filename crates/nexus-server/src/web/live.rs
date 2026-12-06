@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
-pub(super) const VALUES_PAGE_SIZE: u16 = 16;
+pub(super) const VALUES_PAGE_SIZE: u16 = 3;
 
 fn local_origin(app: &App) -> String {
     origin(&app.config().site.public_origin).expect("validated origin")
@@ -128,7 +128,7 @@ pub(super) async fn value(
     if let Some(limit) = query.history {
         dto["history"] = json!(
             store
-                .history(&pair, i64::from(limit.min(BATCH_LIMIT as u16)))
+                .history(&pair, i64::from(limit.min(VALUES_PAGE_SIZE)))
                 .await?
         );
     }
@@ -142,8 +142,14 @@ pub(super) struct Batch {
 }
 
 pub(super) async fn batch(State(app): State<App>, Json(batch): Json<Batch>) -> Result<Json<Value>> {
-    if batch.keys.len() > BATCH_LIMIT || batch.keys.iter().any(|k| !valid_key(&k.key)) {
-        return Err(Error::Bad("invalid keys or more than 256 keys"));
+    let mut keys = HashSet::new();
+    if batch.keys.len() > usize::from(VALUES_PAGE_SIZE)
+        || batch
+            .keys
+            .iter()
+            .any(|k| !valid_key(&k.track) || !valid_key(&k.key) || !keys.insert((&k.track, &k.key)))
+    {
+        return Err(Error::Bad("expected at most three distinct valid keys"));
     }
     let values = app
         .live()?
@@ -184,7 +190,12 @@ pub(super) async fn developments(
         .developments(
             &tracks,
             Some(query.since_seq),
-            i64::from(query.limit.unwrap_or(50).min(BATCH_LIMIT as u16)),
+            i64::from(
+                query
+                    .limit
+                    .unwrap_or(VALUES_PAGE_SIZE)
+                    .min(VALUES_PAGE_SIZE),
+            ),
         )
         .await?;
     let body = serde_json::to_vec(&json!({
@@ -383,6 +394,9 @@ async fn scoped_actor(app: &App, track: &str, headers: &HeaderMap) -> Result<Act
 
 async fn local_writer(app: &App, track: &str, headers: &HeaderMap) -> Result<Actor> {
     let actor = scoped_actor(app, track, headers).await?;
+    if app.track(track)?.kind != TrackKind::LiveFeed {
+        return Err(Error::Forbidden);
+    }
     if actor.auth_kind == "workload" && !app.config().accepted_peers.is_empty() {
         let principal = app
             .store
@@ -477,7 +491,7 @@ pub(super) async fn put_values(
 ) -> Result<Json<Value>> {
     let actor = local_writer(&app, &track, &headers).await?;
     let body: PutValues = json_input(&headers, &bytes)?;
-    let kind = app.track(&track)?.kind;
+    let kind = TrackKind::LiveFeed;
     if body.values.is_empty() || body.values.len() > BATCH_LIMIT {
         return Err(Error::Bad("expected 1–256 values"));
     }
@@ -485,11 +499,10 @@ pub(super) async fn put_values(
     let source_origin = local_origin(&app);
     let now = Utc::now();
     let development = if body.emit_development {
-        let mut ordered: Vec<_> = body.values.iter().collect();
-        ordered.sort_unstable_by_key(|v| &v.key);
-        let bytes = serde_json::to_vec(&(track.as_str(), ordered)).map_err(Error::internal)?;
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(Error::internal)?;
         let data = DevelopmentInput {
-            id: format!("values:{}", sha256(&bytes)),
+            id: format!("values:{}", hex::encode(id)),
             kind: "values_updated".into(),
             title: body
                 .development_title
@@ -551,6 +564,29 @@ pub(super) async fn ingest(
     headers: HeaderMap,
     bytes: Bytes,
 ) -> Result<Json<IngestReceipt>> {
+    let actor = app.auth()?.actor(&headers).await?;
+    if actor.auth_kind != "workload" || actor.track_scope.is_none() || !actor.permits_subject(None)
+    {
+        return Err(Error::Forbidden);
+    }
+    let principal = app
+        .store
+        .principal(&actor.principal_id)
+        .await?
+        .ok_or(Error::Forbidden)?;
+    if principal.issuer != crate::db::WORKLOAD_PRINCIPAL_ISSUER {
+        return Err(Error::Forbidden);
+    }
+    let id = principal
+        .subject
+        .strip_prefix("workload:")
+        .ok_or(Error::Forbidden)?;
+    let peer = app
+        .config()
+        .accepted_peers
+        .iter()
+        .find(|peer| peer.id == id)
+        .ok_or(Error::Forbidden)?;
     let value = parsed_input(&headers, &bytes)?;
     for collection in ["values", "developments"] {
         if value[collection].as_array().is_some_and(|records| {
@@ -564,29 +600,14 @@ pub(super) async fn ingest(
     let mut body: Ingest = serde_json::from_value(value)
         .map_err(|_| Error::Bad("malformed JSON or invalid field type"))?;
     let track = &body.target_track;
-    let actor = scoped_actor(&app, track, &headers).await?;
-    if actor.auth_kind != "workload" || actor.track_scope.is_none() {
-        return Err(Error::Forbidden);
-    }
     let sender = origin(&body.source_origin).ok_or(Error::Forbidden)?;
-    let peer = app
-        .config()
-        .accepted_peers
-        .iter()
-        .find(|peer| {
-            origin(&peer.origin).as_ref() == Some(&sender) && peer.allowed_tracks.contains(track)
-        })
-        .ok_or(Error::Forbidden)?;
-    let principal = app
-        .store
-        .principal(&actor.principal_id)
-        .await?
-        .ok_or(Error::Forbidden)?;
-    if principal.issuer != crate::db::WORKLOAD_PRINCIPAL_ISSUER
-        || principal.subject.strip_prefix("workload:") != Some(peer.id.as_str())
+    if !actor.permits_track(track)
+        || !peer.allowed_tracks.contains(track)
+        || origin(&peer.origin).as_ref() != Some(&sender)
     {
         return Err(Error::Forbidden);
     }
+    app.track(track)?;
     if body.values.len() > BATCH_LIMIT || body.developments.len() > BATCH_LIMIT {
         return Err(Error::Bad("federation batch exceeds 256 records per type"));
     }

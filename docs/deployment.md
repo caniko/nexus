@@ -101,19 +101,22 @@ HTTPS, login works, and a restricted upload succeeds and remains private.
 
 Set `kind = "live-feed"` on a track for a public values and developments page.
 Writers use `PUT /api/v1/{track}/values` with a `values` array and
-`POST /api/v1/{track}/developments` for news or releases. Local writes reject
-unknown fields and default to public only if `is_public` is omitted. Set
+`POST /api/v1/{track}/developments` for news or releases. These write routes are
+available only on live-feed tracks. They reject unknown fields and default to
+public only if `is_public` is omitted. Set
 `is_public = false` for private records. Use a new `revision` when
 a measurement changes or when re-observing it should renew its expiry.
 Audit metric tables appear as `audit.<table-path>` keys, and published review
 counts appear under `impact.`.
 
-Read current data at `/api/public/v1/values`. It returns up to 16 values,
+Read current data at `/api/public/v1/values`. It returns up to three values,
 ordered by track and key. Set `limit` to request fewer, and pass the
 `after_track` and `after_key` from `next` with the same filters to read the
 next page. `next: null` marks the final page.
 
-Read developments at `/api/public/v1/developments`. The SSE endpoint
+Batch lookups accept up to three distinct keys, and value history returns up
+to three revisions. Read developments at `/api/public/v1/developments` in
+pages of up to three, passing `next_seq` back as `since_seq`. The SSE endpoint
 `/api/public/v1/stream` accepts comma-separated `tracks` and `keys`. Save
 the initial `checkpoint` event ID and subsequent development IDs. Send
 the last ID as `Last-Event-ID` when reconnecting to replay developments.

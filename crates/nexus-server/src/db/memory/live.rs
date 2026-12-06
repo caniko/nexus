@@ -290,6 +290,7 @@ impl LiveStore for MemoryStore {
             value.normalize_timestamps();
             let key = (value.track.clone(), value.data.key.clone());
             if let Some(old) = db.values.get_mut(&key) {
+                value.advance_local_observation(old.observed_at);
                 match value.classify_update(old) {
                     ValueAction::Skip => continue,
                     ValueAction::RefreshObservation => {

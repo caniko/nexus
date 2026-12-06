@@ -336,6 +336,24 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
         batched["missing"],
         json!([pair("index.secret"), pair("not-found")])
     );
+    for keys in [
+        json!([pair("index.rows"), pair("index.rows")]),
+        json!([{"track":"bad/track","key":"index.rows"}]),
+        json!([pair("a"), pair("b"), pair("c"), pair("d")]),
+    ] {
+        assert_eq!(
+            write(
+                &nexus,
+                Method::POST,
+                &format!("{VALUES}/batch"),
+                None,
+                json!({"keys":keys})
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert_eq!(
         write(
             &nexus,
@@ -490,6 +508,82 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
         .unwrap();
     assert!(!legacy.contains("<pubDate>"));
     assert!(rss.contains("<pubDate>"));
+    let reverted =
+        json!({"values": [value("index.rows", "r1", 10, true)], "emit_development": true});
+    let receipt =
+        json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), reverted).await).await;
+    assert!(receipt["development_seq"].as_i64().unwrap() > first_seq);
+    let bounded = json_body(
+        get(
+            &nexus,
+            &format!("{DEVELOPMENTS}?track=syndb&limit=256"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bounded["developments"].as_array().unwrap().len(), 3);
+
+    let remote = MemoryStore::default();
+    let remote_actor = remote
+        .provision_principal(
+            "observation-peer",
+            WORKLOAD_PRINCIPAL_ISSUER,
+            "workload:obs",
+        )
+        .await
+        .unwrap();
+    let local_live = store.live().unwrap();
+    let remote_live = remote.live().unwrap();
+    let tracks = ["syndb".into()];
+    let key = nexus_server::live::ValueKey {
+        track: "syndb".into(),
+        key: "commit-order".into(),
+    };
+    let mut previous = None;
+    for (time, amount) in [(200, 1), (100, 2)] {
+        let row = nexus_server::live::LiveValue {
+            track: "syndb".into(),
+            source_origin: ORIGIN.into(),
+            hop_count: 0,
+            observed_at: chrono::DateTime::from_timestamp(time, 0).unwrap(),
+            data: serde_json::from_value(value("commit-order", "revision", amount, true)).unwrap(),
+        };
+        local_live
+            .write(
+                "syndb",
+                Credential::principal(&principal.id),
+                vec![row],
+                vec![],
+                false,
+            )
+            .await
+            .unwrap();
+        let mut current = local_live
+            .values(&tracks, Some(std::slice::from_ref(&key)), None)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(previous.is_none_or(|before| current.observed_at > before));
+        previous = Some(current.observed_at);
+        current.hop_count = 1;
+        remote_live
+            .write(
+                "syndb",
+                Credential::principal(&remote_actor.id),
+                vec![current],
+                vec![],
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let received = remote_live
+        .values(&tracks, Some(&[key]), None)
+        .await
+        .unwrap();
+    assert_eq!(received[0].data.value, json!(2));
 }
 
 #[tokio::test]
@@ -609,6 +703,9 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
     let (oidc, _) = mock_oidc().await;
     let mut audit = track("phemus", TrackKind::Audit, false);
     audit.metric_tables.push("moat_metrics.csv".into());
+    let long_path = format!("{}abcdefgé/table.csv", "segment/".repeat(31));
+    assert!(long_path.len() > 256);
+    audit.metric_tables.push(long_path.clone());
     let reviews = [
         track("dandi", TrackKind::Dandi, false),
         track("subjects", TrackKind::SubjectReview, false),
@@ -625,14 +722,16 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
     let mut audit_ids = Vec::new();
     for (count, time) in [(7, 100), (12, 200)] {
         let mut upload = audit_fixture();
-        let name = "moat_metrics.csv";
-        let bytes = format!("metric,value\nrules,{count}\n").into_bytes();
-        let artifact = json!({"path": name, "kind": "metrics_csv", "sha256": sha256(&bytes), "size_bytes": bytes.len()});
-        upload.files.insert(name.into(), bytes);
+        for name in [long_path.as_str(), "moat_metrics.csv"] {
+            let bytes = format!("metric,value\nrules,{count}\n").into_bytes();
+            let artifact = json!({"path": name, "kind": "metrics_csv", "sha256": sha256(&bytes), "size_bytes": bytes.len()});
+            upload.files.insert(name.into(), bytes);
+            upload.doc["files"].as_array_mut().unwrap().push(artifact);
+        }
         upload.doc["files"]
             .as_array_mut()
             .unwrap()
-            .insert(0, artifact);
+            .sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
         let id = id(&upload.doc);
         let bundle =
             AuditBundle::validate_for_track(&audit.audit_spec().unwrap(), &id, upload).unwrap();
@@ -672,6 +771,37 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
     app.initialize_live().await.unwrap();
     app.initialize_live().await.unwrap();
     let nexus = router(app);
+    let audited_writer = token(&*store, "ordinary-uploader", "phemus").await;
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/api/v1/phemus/values",
+            json!({"values":[value("arbitrary", "r1", 1, true)]}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/phemus/developments",
+            development("direct-audit-publication"),
+        ),
+    ] {
+        assert_eq!(
+            write(&nexus, method, path, Some(&audited_writer), body)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let published = json_body(get(&nexus, &format!("{VALUES}?track=phemus"), None).await).await;
+    let long = published["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["provenance"]["path"] == long_path)
+        .unwrap();
+    assert_eq!(
+        long["label"],
+        &long_path[..long_path.floor_char_boundary(256)]
+    );
     let audit_path = format!("{VALUES}/phemus/audit.moat_metrics.csv?history=5");
     let first = json_body(get(&nexus, &audit_path, None).await).await;
     assert_eq!(first["value"]["rows"][0], json!(["rules", "12"]));
@@ -831,6 +961,12 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         RateLimit::default(),
     )
     .await;
+    assert_eq!(
+        send(&recv, request(Method::POST, INGEST), "not json")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     for (method, path, body) in [
         (
             Method::PUT,
@@ -1179,6 +1315,53 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         rows.iter().map(|d| d.data.id.as_str()).collect::<Vec<_>>(),
         ["shipped-1", "before-gap", "after-gap", "next-large"]
     );
+    let local_writer = token(&*receiver, "local-beloda", "beloda").await;
+    assert_eq!(
+        write(
+            &recv,
+            Method::PUT,
+            "/api/v1/beloda/values",
+            Some(&local_writer),
+            json!({"values":[value("syndb.conflict", "local", 1, true)]})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert!(
+        client
+            .put(format!("{a}/api/v1/syndb/values"))
+            .bearer_auth(&writer)
+            .json(&json!({"values":[value("conflict", "remote", 2, true)]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let mut dev = development("delivered-after-conflict");
+    dev["is_public"] = json!(true);
+    let last = client
+        .post(format!("{a}/api/v1/syndb/developments"))
+        .bearer_auth(&writer)
+        .json(&dev)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert!(ship_once(live, &client, &a, &failing, true).await.is_err());
+    let state = live.ship_state(&failing.id).await.unwrap();
+    assert_eq!(state.last_acked_seq, last);
+    assert!(state.last_error.unwrap().contains("409"));
+    let delivered = records.developments(&beloda, Some(0), 10).await.unwrap();
+    assert_eq!(
+        delivered.last().unwrap().data.id,
+        "delivered-after-conflict"
+    );
     a_task.abort();
     b_task.abort();
 }
@@ -1189,6 +1372,26 @@ async fn postgres_live_values_projection_and_pg_notify() {
     let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
     let store = Arc::new(PgStore::connect(&url).await.unwrap());
     store.migrate().await.unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    for (table, column) in [
+        ("ship_state", "routing_fingerprint"),
+        ("developments", "payload_within_budget"),
+    ] {
+        sqlx::query(&format!(
+            "ALTER TABLE {table} RENAME COLUMN {column} TO pending_migration"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(store.ready().await.is_err());
+        sqlx::query(&format!(
+            "ALTER TABLE {table} RENAME COLUMN pending_migration TO {column}"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        store.ready().await.unwrap();
+    }
     let peer = PgStore::connect(&url).await.unwrap();
     let mut events = peer.live().unwrap().subscribe().await.unwrap();
     values_contract(store.clone()).await;
@@ -1295,4 +1498,27 @@ async fn postgres_live_values_projection_and_pg_notify() {
     let history = live.history(&key, 10).await.unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].revision, "r2");
+
+    let mut resets = peer.live().unwrap().subscribe().await.unwrap();
+    let disconnected: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE pid <> pg_backend_pid() AND query LIKE 'LISTEN %nexus_live_events%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(!disconnected.is_empty() && disconnected.into_iter().all(|ok| ok));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut count = 0;
+        while count < 2 {
+            if matches!(
+                resets.recv().await.unwrap(),
+                nexus_server::live::LiveEvent::Reset
+            ) {
+                count += 1;
+            }
+        }
+    })
+    .await
+    .expect("listener must reset streams on disconnect and on reconnect");
 }

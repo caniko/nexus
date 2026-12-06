@@ -140,7 +140,7 @@ impl App {
             highlights_owner,
             highlights_watcher: Arc::default(),
             highlights_ws: Arc::new(Semaphore::new(256)),
-            live_streams: Arc::new(Semaphore::new(256)),
+            live_streams: Arc::new(Semaphore::new(16)),
             stop_live_streams: tokio::sync::watch::channel(false).0,
             rate_limit,
             #[cfg(any(

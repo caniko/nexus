@@ -4,7 +4,7 @@ use crate::live::{
     Development, LiveEvent, LiveValue, ShipState, ValueAction, ValueHistory, ValueKey,
 };
 use sqlx::{postgres::PgListener, types::Json};
-use tokio::sync::broadcast;
+use tokio::{sync::broadcast, time::timeout};
 
 const CHANNEL: &str = "nexus_live_events";
 
@@ -22,7 +22,9 @@ impl Drop for Listener {
 async fn listen(pool: &PgPool) -> Result<PgListener> {
     let mut listener = PgListener::connect_with(pool).await?;
     listener.eager_reconnect(false);
-    listener.listen(CHANNEL).await?;
+    timeout(Duration::from_secs(5), listener.listen(CHANNEL))
+        .await
+        .map_err(|error| StoreError::Backend(error.into()))??;
     Ok(listener)
 }
 
@@ -43,7 +45,7 @@ async fn write_lock(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     Ok(())
 }
 
-async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<bool> {
+async fn upsert(tx: &mut Transaction<'_, Postgres>, mut value: LiveValue) -> Result<bool> {
     #[derive(sqlx::FromRow)]
     struct Existing {
         #[sqlx(flatten)]
@@ -64,6 +66,7 @@ async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<
         if value.source_origin != old.value.source_origin {
             return Err(StoreError::Conflict);
         }
+        value.advance_local_observation(old.value.observed_at);
         match value.classify_update_with_json(&old.value, old.same_json) {
             ValueAction::Skip => return Ok(false),
             ValueAction::RefreshObservation => {
@@ -445,19 +448,34 @@ impl LiveStore for PgStore {
                 let tx = events.clone();
                 let task = tokio::spawn(async move {
                     loop {
-                        match connection.try_recv().await {
-                            Ok(Some(n)) => {
+                        match timeout(Duration::from_secs(30), connection.try_recv()).await {
+                            Ok(Ok(Some(n))) => {
                                 if let Ok(event) = serde_json::from_str::<LiveEvent>(n.payload()) {
                                     let _ = tx.send(event);
                                 }
                                 continue;
                             }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::warn!(%error, "live event listener disconnected")
+                            Ok(Ok(None)) => {}
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error, "live event listener disconnected");
+                            }
+                            Err(_) => {
+                                match timeout(
+                                    Duration::from_secs(5),
+                                    sqlx::query("SELECT 1").execute(&mut connection),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => continue,
+                                    Ok(Err(error)) => {
+                                        tracing::warn!(%error, "live event listener probe failed")
+                                    }
+                                    Err(_) => tracing::warn!("live event listener probe timed out"),
+                                }
                             }
                         }
                         drop(connection);
+                        let _ = tx.send(LiveEvent::Reset);
                         let mut delay = Duration::from_millis(250);
                         connection = loop {
                             tokio::time::sleep(delay).await;

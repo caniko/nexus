@@ -1,13 +1,11 @@
 use crate::{
     db::LiveStore,
-    live::{Ingest, IngestReceipt, ShipState},
+    live::{Ingest, IngestReceipt, LiveValue, ShipState, ValueKey, valid_value},
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
-use nexus_core::{
-    config::{ShipTarget, valid_key},
-    sha256,
-};
+use nexus_core::{config::ShipTarget, sha256};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::io::AsyncReadExt;
 
@@ -100,37 +98,34 @@ async fn ship(
         developments: vec![],
     };
 
-    if target.include_live_values {
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        let mut values = store.values(&target.tracks, None, None).await?;
-        // Ship only locally originated records by default so imported hop-1 records
-        // do not stall default max_hops=1 peers with 403 rejections.
-        values.retain(|v| {
-            v.hop_count == 0 && v.source_origin == local_origin && v.source_origin != remote_origin
-        });
-        for mut value in values {
-            if target.target_track.is_some() && target.tracks.len() > 1 {
-                value.data.key = format!("{}.{}", value.track, value.data.key);
-            }
-            value.track = target.remote_track(&value.track);
-            value.hop_count = value
-                .hop_count
-                .checked_add(1)
-                .context("value hop count overflow")?;
-            groups.entry(value.track.clone()).or_default().push(value);
+    let values_result: Result<()> = async {
+        if !target.include_live_values {
+            return Ok(());
         }
-        let digest = sha256(&serde_json::to_vec(&groups)?);
-        if state.last_values_digest.as_deref() != Some(&digest) {
+        for send_values in [false, true] {
+            let mut digest = Sha256::new();
+            let mut cursor = None;
+            loop {
+                let Some(values) = read_values_page(store, local_origin, target, &mut cursor, &mut digest).await? else {
+                    break;
+                };
+                if !send_values {
+                    continue;
+                }
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for value in values {
+                groups.entry(value.track.clone()).or_default().push(value);
+            }
             for (track, values) in groups {
                 let mut batch = request(track);
                 let bytes_budget = batch_bytes_budget(&batch)?;
                 let mut size = 0;
                 let mut nodes = 0;
                 for value in values {
-                    if !valid_key(&value.data.key) {
+                    if !valid_value(&value.data) {
                         tracing::warn!(
-                            target = %target.id, track = %value.track, key = %value.data.key,
-                            "skipping live value with an invalid prefixed shipping key"
+                            target = %target.id, track = %batch.target_track, key = %value.data.key,
+                            "skipping ship value that fails ingest validation"
                         );
                         continue;
                     }
@@ -170,9 +165,16 @@ async fn ship(
                     state.last_shipped_at = Some(Utc::now());
                 }
             }
-            state.last_values_digest = Some(digest);
+            }
+            let digest = hex::encode(digest.finalize());
+            if send_values {
+                state.last_values_digest = Some(digest);
+            } else if state.last_values_digest.as_deref() == Some(&digest) {
+                break;
+            }
         }
-    }
+        Ok(())
+    }.await;
 
     if target.include_developments {
         let high_water = store
@@ -182,7 +184,11 @@ async fn ship(
             .map_or(state.last_acked_seq, |d| d.seq);
         while state.last_acked_seq < high_water {
             let rows = store
-                .developments(&target.tracks, Some(state.last_acked_seq), limit)
+                .developments(
+                    &target.tracks,
+                    Some(state.last_acked_seq),
+                    limit.min(i64::from(SHIP_SCAN_PAGE)),
+                )
                 .await?;
             let mut rows = rows
                 .into_iter()
@@ -267,7 +273,40 @@ async fn ship(
             }
         }
     }
-    Ok(())
+    values_result
+}
+
+const SHIP_SCAN_PAGE: u16 = 3;
+
+async fn read_values_page(
+    store: &dyn LiveStore,
+    local_origin: &str,
+    target: &ShipTarget,
+    cursor: &mut Option<ValueKey>,
+    digest: &mut Sha256,
+) -> Result<Option<Vec<LiveValue>>> {
+    let mut values = store
+        .values_page(&target.tracks, None, cursor.as_ref(), SHIP_SCAN_PAGE)
+        .await?;
+    let Some(last) = values.last() else {
+        return Ok(None);
+    };
+    *cursor = Some(ValueKey {
+        track: last.track.clone(),
+        key: last.data.key.clone(),
+    });
+    // Do not re-export imported records to peers with max_hops=1.
+    values.retain(|v| v.hop_count == 0 && v.source_origin == local_origin);
+    for value in &mut values {
+        if target.target_track.is_some() && target.tracks.len() > 1 {
+            value.data.key = format!("{}.{}", value.track, value.data.key);
+        }
+        value.track = target.remote_track(&value.track);
+        value.hop_count = 1;
+        serde_json::to_writer(&mut *digest, &value)?;
+        digest.update(b"\n");
+    }
+    Ok(Some(values))
 }
 
 // Reserve nodes for the fixed envelope, and depth for the object and record array.
