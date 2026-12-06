@@ -121,6 +121,7 @@ fn read_token(path: Option<PathBuf>) -> Result<String> {
                 .map_err(|_| anyhow::anyhow!("invalid NEXUS_TOKEN"))?,
         );
     }
+    let explicit = path.is_some();
     let path = token_path(path)?;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -128,13 +129,27 @@ fn read_token(path: Option<PathBuf>) -> Result<String> {
         .open(&path)
         .with_context(|| format!("read {} (run nexus login first)", path.display()))?;
     let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o777 == 0o600,
-        "token file must be a regular file with mode 0600"
-    );
+    ensure!(metadata.is_file(), "token file must be a regular file");
+    let mode = metadata.permissions().mode() & 0o777;
+    if explicit {
+        ensure!(
+            mode & 0o027 == 0,
+            "explicit token file must not allow world access or group writes"
+        );
+    } else {
+        ensure!(mode == 0o600, "default token file must have mode 0600");
+    }
     let mut raw = Vec::new();
     file.take(32 * 1024 + 1).read_to_end(&mut raw)?;
     ensure!(raw.len() <= 32 * 1024, "token file is too large");
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return token_string(
+            std::str::from_utf8(&raw)
+                .context("invalid bearer token")?
+                .trim_end_matches(['\r', '\n'])
+                .to_owned(),
+        );
+    }
     let token: SavedToken = serde_json::from_value(parse_json(&raw)?)?;
     ensure!(
         token.expires_at.is_none_or(|t| t > nexus_core::now()),
@@ -170,6 +185,29 @@ struct Client {
     token: String,
 }
 
+async fn response_error(route: &str, mut response: reqwest::Response) -> anyhow::Error {
+    const LIMIT: usize = 4 * 1024;
+    let status = response.status();
+    let mut raw = Vec::new();
+    while raw.len() < LIMIT {
+        let Ok(Some(chunk)) = response.chunk().await else {
+            break;
+        };
+        raw.extend_from_slice(&chunk[..chunk.len().min(LIMIT - raw.len())]);
+    }
+    let detail = String::from_utf8_lossy(&raw)
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let detail = detail[..detail.floor_char_boundary(LIMIT)].trim_end();
+    if detail.is_empty() {
+        anyhow::anyhow!("{route}: Nexus returned {status}")
+    } else {
+        anyhow::anyhow!("{route}: Nexus returned {status}: {detail}")
+    }
+}
+
 impl Client {
     fn new(remote: Remote, config: Option<&NexusConfig>) -> Result<Self> {
         let url = remote
@@ -198,22 +236,24 @@ impl Client {
             .send()
             .await?;
         let status = res.status();
-        ensure!(
-            matches!(status.as_u16(), 200 | 201),
-            "{route}: Nexus returned {status}"
-        );
+        if !matches!(status.as_u16(), 200 | 201) {
+            return Err(response_error(route, res).await);
+        }
         println!("{status} {route}");
         Ok(())
     }
 
     async fn whoami(&self) -> Result<()> {
+        let route = "/api/v1/whoami";
         let res = self
             .http
-            .get(self.origin.join("/api/v1/whoami")?)
+            .get(self.origin.join(route)?)
             .bearer_auth(&self.token)
             .send()
-            .await?
-            .error_for_status()?;
+            .await?;
+        if !res.status().is_success() {
+            return Err(response_error(route, res).await);
+        }
         let raw = device::bounded(res).await?;
         println!("{}", serde_json::to_string_pretty(&parse_json(&raw)?)?);
         Ok(())
@@ -236,18 +276,36 @@ fn wire(key: &str, upload: Upload) -> Value {
     serde_json::json!({key: upload.doc, "files": files})
 }
 
+fn reject_live_feed(config: &NexusConfig, id: &str) -> Result<()> {
+    ensure!(
+        !config
+            .tracks
+            .iter()
+            .any(|track| track.id == id && track.kind == TrackKind::LiveFeed),
+        "track {id} is a live-feed track and does not support review, audit, or feedback bundles"
+    );
+    Ok(())
+}
+
 fn select_track<'a>(
     config: Option<&'a NexusConfig>,
     requested: Option<&'a str>,
     audit: bool,
 ) -> Result<(&'a str, Option<&'a TrackConfig>)> {
     if let Some(config) = config.filter(|cfg| !cfg.tracks.is_empty()) {
+        if let Some(id) = requested {
+            reject_live_feed(config, id)?;
+        }
         let track = config
             .tracks
             .iter()
             .find(|track| {
                 track.enabled
-                    && (track.kind == TrackKind::Audit) == audit
+                    && match track.kind {
+                        TrackKind::Audit => audit,
+                        TrackKind::Dandi | TrackKind::SubjectReview => !audit,
+                        TrackKind::LiveFeed => false,
+                    }
                     && requested.is_none_or(|id| id == track.id)
             })
             .with_context(|| {
@@ -351,6 +409,7 @@ pub async fn run() -> Result<()> {
         Command::Whoami(remote) => Client::new(remote, config.as_ref())?.whoami().await?,
         Command::Verify { track, path } => {
             let config = config.context("verify requires --config or NEXUS_CONFIG")?;
+            reject_live_feed(&config, &track)?;
             let track = config
                 .tracks
                 .iter()

@@ -22,7 +22,12 @@ pub(crate) async fn build(config: NexusConfig, input: &Path, out: &Path) -> Resu
         .await
         .map_err(store_error)?;
     let now = nexus_core::now();
-    for track in app.config().tracks.iter().filter(|track| track.enabled) {
+    for track in app
+        .config()
+        .tracks
+        .iter()
+        .filter(|track| track.enabled && track.kind != TrackKind::LiveFeed)
+    {
         let dir = input.join(&track.id);
         if !store::exists(&dir)? {
             continue;
