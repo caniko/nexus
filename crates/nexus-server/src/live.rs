@@ -241,8 +241,7 @@ pub(crate) fn valid_value(value: &ValueInput) -> bool {
         && value.ttl_secs.is_none_or(|ttl| ttl >= 0)
         && value.as_of.year() >= 1
         && value.source_url.as_deref().is_none_or(valid_url)
-        && safe_json(&value.value)
-        && safe_json(&value.provenance)
+        && value_json_within_budget(&value.value, &value.provenance)
 }
 
 pub(crate) fn valid_development(development: &DevelopmentInput) -> bool {
@@ -276,6 +275,16 @@ fn text(value: &str, max: usize) -> bool {
 }
 
 pub(crate) fn safe_json(value: &Value) -> bool {
+    normalized_json_bytes(value).is_some()
+}
+
+pub(crate) fn value_json_within_budget(value: &Value, provenance: &Value) -> bool {
+    normalized_json_bytes(value)
+        .zip(normalized_json_bytes(provenance))
+        .is_some_and(|(value, provenance)| value + provenance <= LIVE_JSON_BYTES)
+}
+
+pub(crate) fn normalized_json_bytes(value: &Value) -> Option<usize> {
     fn spend(remaining: &mut usize, bytes: usize) -> bool {
         let Some(left) = remaining.checked_sub(bytes) else {
             return false;
@@ -326,7 +335,7 @@ pub(crate) fn safe_json(value: &Value) -> bool {
         }
     }
     let mut remaining = LIVE_JSON_BYTES;
-    fits(value, &mut remaining)
+    fits(value, &mut remaining).then_some(LIVE_JSON_BYTES - remaining)
 }
 
 #[cfg(test)]
@@ -334,6 +343,16 @@ mod tests {
     use super::*;
     use chrono::TimeDelta;
     use serde_json::json;
+
+    #[test]
+    fn value_budget_includes_provenance() {
+        let value = Value::String("x".repeat(LIVE_JSON_BYTES - 4));
+        assert!(value_json_within_budget(&value, &json!({})));
+        assert!(!value_json_within_budget(
+            &value,
+            &json!({"origin": "catalog"})
+        ));
+    }
 
     #[test]
     fn ttl_is_measured_from_as_of_and_exact_retries_preserve_observation() {

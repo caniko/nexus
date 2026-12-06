@@ -71,7 +71,9 @@ impl<'a> Projection<'a> {
             MetricTable::Csv { headers, rows } => json!({"headers": headers, "rows": rows}),
             MetricTable::Json(value) => value,
         };
-        if !crate::live::safe_json(&value) {
+        let provenance =
+            json!({"projection": "published_audit_metric", "bundle_id": entry.id, "path": name});
+        if !crate::live::value_json_within_budget(&value, &provenance) {
             return Err(nexus_core::Error::Invalid(
                 "metric table contains unsupported JSON or exceeds the normalized JSON limit",
             )
@@ -99,11 +101,16 @@ impl<'a> Projection<'a> {
             .and_then(|ts| DateTime::from_timestamp(ts, 0))
             .unwrap_or(self.now);
         self.value(ValueInput {
-            key, value, value_type: "table".into(), unit: None,
-            label: Some(name.into()), as_of, revision: sha.into(),
+            key,
+            value,
+            value_type: "table".into(),
+            unit: None,
+            label: Some(name.into()),
+            as_of,
+            revision: sha.into(),
             source_url: Some(format!("{}/{}/artifacts/{sha}", self.origin, self.track.id)),
             ttl_secs: None,
-            provenance: json!({"projection": "published_audit_metric", "bundle_id": entry.id, "path": name}),
+            provenance,
             is_public: true,
         });
         Ok(())

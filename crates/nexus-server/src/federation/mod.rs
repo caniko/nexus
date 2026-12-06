@@ -123,6 +123,7 @@ async fn ship(
         if state.last_values_digest.as_deref() != Some(&digest) {
             for (track, values) in groups {
                 let mut batch = request(track);
+                let bytes_budget = batch_bytes_budget(&batch)?;
                 let mut size = 0;
                 let mut nodes = 0;
                 for value in values {
@@ -134,7 +135,7 @@ async fn ship(
                         continue;
                     }
                     let (bytes, item_nodes, item_depth) = record_cost(&value)?;
-                    if bytes > RECORD_BYTES
+                    if bytes > bytes_budget
                         || item_nodes > RECORD_NODES
                         || item_depth > RECORD_DEPTH
                     {
@@ -151,7 +152,7 @@ async fn ship(
                     }
                     if !batch.values.is_empty()
                         && (batch.values.len() >= target.max_batch_size
-                            || size + bytes > RECORD_BYTES
+                            || size + 2 + bytes > bytes_budget
                             || nodes + item_nodes > RECORD_NODES)
                     {
                         send(client, &url, target, &mut token, &batch).await?;
@@ -160,7 +161,7 @@ async fn ship(
                         size = 0;
                         nodes = 0;
                     }
-                    size += bytes;
+                    size += bytes + if batch.values.is_empty() { 0 } else { 2 };
                     nodes += item_nodes;
                     batch.values.push(value);
                 }
@@ -205,6 +206,7 @@ async fn ship(
                     continue;
                 }
                 let mut batch = request(target.remote_track(&item.track));
+                let bytes_budget = batch_bytes_budget(&batch)?;
                 let mut size = 0;
                 let mut nodes = 0;
                 loop {
@@ -214,7 +216,7 @@ async fn ship(
                         .checked_add(1)
                         .context("development hop count overflow")?;
                     let (bytes, item_nodes, item_depth) = record_cost(&item)?;
-                    if bytes > RECORD_BYTES
+                    if bytes > bytes_budget
                         || item_nodes > RECORD_NODES
                         || item_depth > RECORD_DEPTH
                     {
@@ -232,7 +234,7 @@ async fn ship(
                         }
                         break;
                     }
-                    size += bytes;
+                    size += bytes + if batch.developments.is_empty() { 0 } else { 2 };
                     nodes += item_nodes;
                     batch.developments.push(item);
                     let Some(next) = rows.peek() else { break };
@@ -246,8 +248,11 @@ async fn ship(
                         break;
                     }
                     let (next_bytes, next_nodes, next_depth) = record_cost(next)?;
+                    // Track IDs are ASCII keys, and rewriting hop 0 to 1 costs no extra bytes.
+                    let mapped_bytes = next_bytes - next.track.len() + batch.target_track.len();
                     if next_depth > RECORD_DEPTH
-                        || size + next_bytes + 128 > RECORD_BYTES
+                        || next_bytes > crate::live::LIVE_JSON_BYTES
+                        || size + 2 + mapped_bytes > bytes_budget
                         || nodes + next_nodes > RECORD_NODES
                     {
                         break;
@@ -265,9 +270,7 @@ async fn ship(
     Ok(())
 }
 
-// Leave space for the federation envelope ({ "values"|"developments": [ ... ] })
-// under the server's 2 MiB, MAX_JSON_NODES, and MAX_JSON_DEPTH limits.
-const RECORD_BYTES: usize = 2 * 1024 * 1024 - 4096;
+// Reserve nodes for the fixed envelope, and depth for the object and record array.
 const RECORD_NODES: usize = nexus_core::json::MAX_JSON_NODES - 64;
 const RECORD_DEPTH: usize = nexus_core::json::MAX_JSON_DEPTH - 2;
 
@@ -297,9 +300,17 @@ fn json_shape(value: &serde_json::Value) -> (usize, usize) {
     }
 }
 
+fn batch_bytes_budget(batch: &Ingest) -> Result<usize> {
+    let envelope = serde_json::to_value(batch)?;
+    crate::live::normalized_json_bytes(&envelope)
+        .map(|bytes| crate::live::LIVE_JSON_BYTES - bytes)
+        .context("invalid shipping envelope")
+}
+
 fn record_cost<T: serde::Serialize>(record: &T) -> Result<(usize, usize, usize)> {
-    let bytes = serde_json::to_vec(record)?.len() + 1;
     let value = serde_json::to_value(record)?;
+    let bytes =
+        crate::live::normalized_json_bytes(&value).unwrap_or(crate::live::LIVE_JSON_BYTES + 1);
     let (nodes, depth) = json_shape(&value);
     Ok((bytes, nodes, depth))
 }
@@ -313,7 +324,7 @@ async fn send(
 ) -> Result<IngestReceipt> {
     let body = serde_json::to_vec(request)?;
     ensure!(
-        body.len() <= 2 * 1024 * 1024,
+        body.len() <= crate::live::LIVE_JSON_BYTES,
         "shipping record exceeds the receiver body limit"
     );
     if token.is_none() {

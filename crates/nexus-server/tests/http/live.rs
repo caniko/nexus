@@ -1129,8 +1129,12 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         .unwrap();
     let mut legacy = development("legacy-date");
     legacy["occurred_at"] = json!("+10000-01-01T00:00:00Z");
-    let mut first_after_gap = development("shipped-2");
-    first_after_gap["occurred_at"] = json!("2026-07-02T00:00:00Z");
+    let large = |id| {
+        let mut dev = development(id);
+        let number: Value = serde_json::from_str("1e1000").unwrap();
+        dev["payload"] = json!({"numbers": vec![number; 100], "text": "x".repeat(970_000)});
+        dev
+    };
     let item = |data| nexus_server::live::Development {
         seq: 0,
         track: "syndb".into(),
@@ -1143,11 +1147,21 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
             "syndb",
             Credential::principal(&principal.id),
             vec![],
-            vec![item(legacy), item(first_after_gap)],
+            vec![
+                item(development("before-gap")),
+                item(legacy),
+                item(large("after-gap")),
+                item(large("next-large")),
+            ],
             false,
         )
         .await
         .unwrap();
+    // Let adjacent large records share a batch unless the normalized budget splits them.
+    let failing = ShipTarget {
+        max_batch_size: 10,
+        ..failing
+    };
     ship_once(live, &client, &a, &failing, true).await.unwrap();
     assert_eq!(
         live.ship_state(&failing.id)
@@ -1158,12 +1172,12 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
     );
     assert_eq!(
         live.ship_state(&failing.id).await.unwrap().last_acked_seq,
-        seeded.developments[1].0
+        seeded.developments[3].0
     );
     let rows = records.developments(&beloda, Some(0), 10).await.unwrap();
     assert_eq!(
         rows.iter().map(|d| d.data.id.as_str()).collect::<Vec<_>>(),
-        ["shipped-1", "shipped-2"]
+        ["shipped-1", "before-gap", "after-gap", "next-large"]
     );
     a_task.abort();
     b_task.abort();
