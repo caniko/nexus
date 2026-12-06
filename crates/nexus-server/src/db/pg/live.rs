@@ -261,15 +261,14 @@ pub(super) async fn project(
         clear_projection_history(tx, track, prefix).await?;
     }
     let keys: Vec<_> = plan.values.iter().map(|v| v.data.key.as_str()).collect();
-    let removed = sqlx::query(
-        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2) AND NOT (key=ANY($3))",
+    let removed: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2) AND NOT (key=ANY($3)) RETURNING key",
     )
     .bind(&track.id)
     .bind(prefix)
     .bind(keys)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut **tx)
+    .await?;
     #[derive(sqlx::FromRow)]
     struct Existing {
         #[sqlx(flatten)]
@@ -277,7 +276,18 @@ pub(super) async fn project(
         same_json: bool,
     }
     let development = plan.development();
-    let mut changed = removed > 0;
+    let mut changed = !removed.is_empty();
+    // A removed projection value must wake its subscribers, or they keep serving it.
+    for key in removed {
+        notify(
+            tx,
+            LiveEvent::Value {
+                track: track.id.clone(),
+                key,
+            },
+        )
+        .await?;
+    }
     for mut value in plan.values {
         let old: Option<Existing> = sqlx::query_as(
             "SELECT *, value_json=$3 AND provenance_json=$4 AS same_json

@@ -102,11 +102,19 @@ pub(super) fn project(
     if withdrawn {
         db.history.retain(|(id, key), _| !withdrawn_key(id, key));
     }
+    let mut removed = Vec::new();
     db.values.retain(|(id, key), _| {
         let keep = !withdrawn_key(id, key) || plan.values.iter().any(|v| v.data.key == *key);
         changed |= !keep;
+        if !keep {
+            removed.push((id.clone(), key.clone()));
+        }
         keep
     });
+    // A removed projection value must wake its subscribers, or they keep serving it.
+    for (track, key) in removed {
+        let _ = events.send(LiveEvent::Value { track, key });
+    }
     for mut value in plan.values {
         if let Some(old) = db
             .values

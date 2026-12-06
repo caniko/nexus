@@ -741,6 +741,13 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
         1,
         "withdrawn value must not appear in history"
     );
+    let mut stream = get(
+        &nexus,
+        &format!("{STREAM}?tracks=phemus&keys=audit.moat_metrics.csv"),
+        None,
+    )
+    .await
+    .into_body();
     store
         .moderate(
             actor,
@@ -755,6 +762,13 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
     assert_eq!(
         get(&nexus, &audit_path, None).await.status(),
         StatusCode::NOT_FOUND
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame())
+        .await
+        .expect("timed out waiting for the deleted projection value to close the stream");
+    assert!(
+        frame.is_none(),
+        "stream should close instead of keeping a deleted projection value"
     );
 }
 
