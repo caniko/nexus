@@ -299,7 +299,14 @@ async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Respo
             } else {
                 ""
             };
-            write!(out, "<item><title>{title}</title><link>{url}</link><guid{guid_attr}>{id}</guid><pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
+            write!(
+                out,
+                "<item><title>{title}</title><link>{url}</link><guid{guid_attr}>{id}</guid>"
+            )
+            .unwrap();
+            if crate::live::rss_date_supported(date) {
+                write!(out, "<pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
+            }
             if let Some((source, summary)) = attribution {
                 write!(
                     out,

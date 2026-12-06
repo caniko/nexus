@@ -12,7 +12,7 @@ use axum::{
 use nexus_core::ALLOWED_HIGHLIGHTS_ORIGINS;
 use serde::Deserialize;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -183,9 +183,7 @@ pub(super) async fn ws(
 }
 
 async fn push(app: App, mut socket: WebSocket, format: Format) {
-    let Some((mut current, mut updates, mut epoch)) =
-        app.highlights.subscribe(app.highlights_owner)
-    else {
+    let Some((mut updates, mut epoch)) = app.highlights.subscribe(app.highlights_owner) else {
         return;
     };
     let mut keepalive = tokio::time::interval(Duration::from_secs(30));
@@ -193,21 +191,26 @@ async fn push(app: App, mut socket: WebSocket, format: Format) {
     keepalive.tick().await;
     let mut awaiting_pong = false;
     loop {
+        let (current, snapshot_epoch) = updates.borrow_and_update().clone();
         let frame = match format {
             Format::Json => Message::Text(current.json.clone().try_into().expect("JSON is UTF-8")),
             Format::Bin => Message::Binary(Bytes::clone(&current.bin)),
         };
-        tokio::select! {
-            biased;
-            () = async {
-                let _ = epoch.wait_for(|_| !app.highlights.is_owner(app.highlights_owner)).await;
-            } => return,
-            sent = tokio::time::timeout(Duration::from_secs(5), socket.send(frame)) => {
-                if !matches!(sent, Ok(Ok(()))) {
-                    return;
-                }
-            }
-        };
+        if !send_snapshot(
+            &mut epoch,
+            snapshot_epoch,
+            || app.highlights.is_owner(app.highlights_owner),
+            async {
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
+                    Ok(Ok(()))
+                )
+            },
+        )
+        .await
+        {
+            return;
+        }
         loop {
             tokio::select! {
                 biased;
@@ -228,21 +231,65 @@ async fn push(app: App, mut socket: WebSocket, format: Format) {
                     }
                     awaiting_pong = true;
                 }
-                next = updates.recv() => {
-                    current = match next {
-                        Ok(next) => next,
-                        Err(RecvError::Lagged(_)) => {
-                            let Some((latest, rx, _)) = app.highlights.subscribe(app.highlights_owner) else {
-                                return;
-                            };
-                            updates = rx;
-                            latest
-                        }
-                        Err(RecvError::Closed) => return,
-                    };
+                next = updates.changed() => {
+                    if next.is_err() {
+                        return;
+                    }
                     break;
                 }
             }
         }
+    }
+}
+
+async fn send_snapshot(
+    epoch: &mut watch::Receiver<u64>,
+    snapshot_epoch: u64,
+    is_owner: impl Fn() -> bool,
+    send: impl std::future::Future<Output = bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = epoch.wait_for(|&current| current != snapshot_epoch || !is_owner()) => false,
+        sent = send => sent,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blocked_snapshot_is_cancelled_and_updates_are_latest_only() {
+        let (updates, mut receiver) = watch::channel("initial");
+        let (epochs, mut epoch) = watch::channel(0);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            send_snapshot(&mut epoch, 0, || true, async {
+                let _ = started.send(());
+                let _ = blocked.await;
+                true
+            })
+            .await
+        });
+        ready.await.unwrap();
+        updates.send_replace("withdrawn snapshot");
+        updates.send_replace("empty");
+        epochs.send_replace(1);
+        assert!(!task.await.unwrap());
+        assert!(release.send(()).is_err());
+        receiver.changed().await.unwrap();
+        assert_eq!(*receiver.borrow_and_update(), "empty");
+        assert!(!receiver.has_changed().unwrap());
+
+        let mut epoch = epochs.subscribe();
+        assert!(send_snapshot(&mut epoch, 1, || true, async { true }).await);
+        assert!(
+            !send_snapshot(&mut epoch, 1, || false, async {
+                panic!("old owner sent a frame")
+            })
+            .await
+        );
     }
 }
