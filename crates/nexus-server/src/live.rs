@@ -4,6 +4,7 @@ use serde_json::Value;
 
 pub const BATCH_LIMIT: usize = 256;
 pub(crate) const LIVE_EVENT_CAPACITY: usize = 1024;
+pub(crate) const LIVE_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -251,10 +252,14 @@ pub(crate) fn valid_development(development: &DevelopmentInput) -> bool {
         && development.summary.len() <= 8192
         && !development.summary.contains('\0')
         && valid_url(&development.canonical_url)
-        && (1..=9999).contains(&development.occurred_at.year())
+        && rss_date_supported(development.occurred_at)
         && development.tags.len() <= 64
         && development.tags.iter().all(|tag| text(tag, 128))
         && safe_json(&development.payload)
+}
+
+pub(crate) fn rss_date_supported(date: DateTime<Utc>) -> bool {
+    (1..=9999).contains(&date.year())
 }
 
 pub(crate) fn origin(raw: &str) -> Option<String> {
@@ -271,22 +276,57 @@ fn text(value: &str, max: usize) -> bool {
 }
 
 pub(crate) fn safe_json(value: &Value) -> bool {
-    match value {
-        Value::String(s) => !s.contains('\0'),
-        Value::Array(values) => values.iter().all(safe_json),
-        Value::Object(fields) => fields
-            .iter()
-            .all(|(k, v)| !k.contains('\0') && k != "$serde_json::private::Number" && safe_json(v)),
-        Value::Number(number) => {
-            let raw = number.as_str();
-            let exponent = raw.split_once(['e', 'E']).map_or(Some(0), |(_, suffix)| {
-                suffix.parse::<i32>().ok().map(i32::unsigned_abs)
-            });
-            // JSONB expands exponents. Keep numbers bounded after that round trip.
-            exponent.is_some_and(|e| raw.len().saturating_add(e as usize) <= 1024)
-        }
-        _ => true,
+    fn spend(remaining: &mut usize, bytes: usize) -> bool {
+        let Some(left) = remaining.checked_sub(bytes) else {
+            return false;
+        };
+        *remaining = left;
+        true
     }
+
+    fn string(s: &str, remaining: &mut usize) -> bool {
+        spend(remaining, s.len() + 2)
+            && s.bytes().all(|b| match b {
+                0 => false,
+                b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => spend(remaining, 1),
+                1..=31 => spend(remaining, 5),
+                _ => true,
+            })
+    }
+
+    // Include JSONB's separator spaces and an upper bound on decimal expansion.
+    fn fits(value: &Value, remaining: &mut usize) -> bool {
+        match value {
+            Value::Null => spend(remaining, 4),
+            Value::Bool(v) => spend(remaining, if *v { 4 } else { 5 }),
+            Value::String(s) => string(s, remaining),
+            Value::Array(values) => {
+                spend(remaining, 2 + 2 * values.len().saturating_sub(1))
+                    && values.iter().all(|v| fits(v, remaining))
+            }
+            Value::Object(fields) => {
+                spend(remaining, 2 + 2 * fields.len().saturating_sub(1))
+                    && fields.iter().all(|(k, v)| {
+                        k != "$serde_json::private::Number"
+                            && string(k, remaining)
+                            && spend(remaining, 2)
+                            && fits(v, remaining)
+                    })
+            }
+            Value::Number(number) => {
+                let raw = number.as_str();
+                let exponent = raw.split_once(['e', 'E']).map_or(Some(0), |(_, suffix)| {
+                    suffix.parse::<i32>().ok().map(i32::unsigned_abs)
+                });
+                exponent.is_some_and(|e| {
+                    let cost = raw.len().saturating_add(e as usize);
+                    cost <= 1024 && spend(remaining, cost)
+                })
+            }
+        }
+    }
+    let mut remaining = LIVE_JSON_BYTES;
+    fits(value, &mut remaining)
 }
 
 #[cfg(test)]

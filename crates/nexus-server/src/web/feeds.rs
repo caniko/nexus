@@ -5,7 +5,7 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use nexus_core::{TrackConfig, TrackKind, bundle::valid_sha};
 use std::{collections::BTreeSet, fmt::Write};
 
@@ -267,7 +267,7 @@ async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Respo
                 "<item><title>{title}</title><link>{url}</link><guid>{id}</guid>"
             )
             .unwrap();
-            if (1..=9999).contains(&date.year()) {
+            if crate::live::rss_date_supported(date) {
                 write!(out, "<pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
             }
             if let Some((source, summary)) = attribution {

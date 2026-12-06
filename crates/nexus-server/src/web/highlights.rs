@@ -184,12 +184,17 @@ async fn push(app: App, mut socket: WebSocket, format: Format) {
             Format::Json => Message::Text(current.json.clone().try_into().expect("JSON is UTF-8")),
             Format::Bin => Message::Binary(Bytes::clone(&current.bin)),
         };
-        if !send_snapshot(&mut epoch, snapshot_epoch, async {
-            matches!(
-                tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
-                Ok(Ok(()))
-            )
-        })
+        if !send_snapshot(
+            &mut epoch,
+            snapshot_epoch,
+            || app.highlights.is_owner(app.highlights_owner),
+            async {
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await,
+                    Ok(Ok(()))
+                )
+            },
+        )
         .await
         {
             return;
@@ -228,11 +233,12 @@ async fn push(app: App, mut socket: WebSocket, format: Format) {
 async fn send_snapshot(
     epoch: &mut watch::Receiver<u64>,
     snapshot_epoch: u64,
+    is_owner: impl Fn() -> bool,
     send: impl std::future::Future<Output = bool>,
 ) -> bool {
     tokio::select! {
         biased;
-        _ = epoch.wait_for(|&current| current != snapshot_epoch) => false,
+        _ = epoch.wait_for(|&current| current != snapshot_epoch || !is_owner()) => false,
         sent = send => sent,
     }
 }
@@ -248,7 +254,7 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            send_snapshot(&mut epoch, 0, async {
+            send_snapshot(&mut epoch, 0, || true, async {
                 let _ = started.send(());
                 let _ = blocked.await;
                 true
@@ -266,6 +272,12 @@ mod tests {
         assert!(!receiver.has_changed().unwrap());
 
         let mut epoch = epochs.subscribe();
-        assert!(send_snapshot(&mut epoch, 1, async { true }).await);
+        assert!(send_snapshot(&mut epoch, 1, || true, async { true }).await);
+        assert!(
+            !send_snapshot(&mut epoch, 1, || false, async {
+                panic!("old owner sent a frame")
+            })
+            .await
+        );
     }
 }

@@ -198,6 +198,12 @@ async fn ship(
                     state.last_acked_seq = item.seq;
                     continue;
                 }
+                if !crate::live::rss_date_supported(item.data.occurred_at) {
+                    tracing::warn!(target = %target.id, seq = item.seq, id = %item.data.id,
+                        "skipping development with an unsupported date");
+                    state.last_acked_seq = item.seq;
+                    continue;
+                }
                 let mut batch = request(target.remote_track(&item.track));
                 let mut size = 0;
                 let mut nodes = 0;
@@ -234,6 +240,7 @@ async fn ship(
                         || next.hop_count != 0
                         || next.source_origin != local_origin
                         || next.source_origin == remote_origin
+                        || !crate::live::rss_date_supported(next.data.occurred_at)
                         || batch.developments.len() >= target.max_batch_size
                     {
                         break;

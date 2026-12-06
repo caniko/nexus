@@ -72,7 +72,10 @@ impl<'a> Projection<'a> {
             MetricTable::Json(value) => value,
         };
         if !crate::live::safe_json(&value) {
-            return Err(nexus_core::Error::Invalid("metric table contains NUL characters").into());
+            return Err(nexus_core::Error::Invalid(
+                "metric table contains unsupported JSON or exceeds the normalized JSON limit",
+            )
+            .into());
         }
         let key = audit_key(name);
         let key = if self

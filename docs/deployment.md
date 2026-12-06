@@ -121,10 +121,17 @@ Value notifications carry the then-current value, not a replay. Nexus closes
 the stream if value notifications may have been lost or a matching value
 stops being public. Refresh your values snapshot after reconnecting.
 
+Live writes are limited to 2 MiB after JSON normalization, including decimal
+expansion in PostgreSQL. Older oversized records stay in the database but
+are omitted from public reads and shipping. The migration computes this
+size guard for existing rows; allow time for PostgreSQL to rewrite the
+live values, value history, and developments tables.
+
 On the receiver, provision a managed workload token named `syndb` scoped to
 `beloda`, without a subject restriction. The token name must match the peer
 ID. Registered peer tokens can ingest federated records but cannot write
 local values or developments. Each federated record must declare `is_public`.
+Revoke the token before removing its peer registration.
 Register the sender's public origin on the receiver:
 
 ```toml
@@ -158,6 +165,9 @@ Use a new ship target ID when changing its endpoint, track mapping, or
 enabled record types. Stop old ship workers before upgrading: the first
 run under the new version replays previously shipped data to bind its
 cursor to the configured destination.
+Remapping previously delivered developments to another track on the same
+receiver is unsupported: the receiver keeps each development ID on its
+original track. Changing the ship target ID does not move those records.
 
 ## Managed workload tokens
 

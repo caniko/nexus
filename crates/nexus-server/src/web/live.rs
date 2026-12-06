@@ -415,7 +415,9 @@ fn parsed_input(headers: &HeaderMap, bytes: &[u8]) -> Result<Value> {
     }
     let value = nexus_core::parse_json(bytes)?;
     if !safe_json(&value) {
-        return Err(Error::Bad("unsupported JSON string, key or number"));
+        return Err(Error::Bad(
+            "unsupported JSON or normalized JSON exceeds 2 MiB",
+        ));
     }
     Ok(value)
 }

@@ -46,6 +46,12 @@ fn development(id: &str) -> Value {
     })
 }
 
+fn expanding_json() -> Value {
+    // About 15 KiB on the wire, over 2 MiB after numeric expansion in JSONB.
+    let number: Value = serde_json::from_str("1e1000").unwrap();
+    Value::Array(vec![number; 2200])
+}
+
 async fn token(store: &dyn NexusStore, name: &str, target: &str) -> String {
     let principal = store
         .provision_principal(
@@ -210,6 +216,20 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
             StatusCode::BAD_REQUEST
         );
     }
+    let mut dev = development("oversized-after-expansion");
+    dev["payload"] = expanding_json();
+    assert_eq!(
+        write(
+            &nexus,
+            Method::POST,
+            "/api/v1/syndb/developments",
+            Some(&bearer),
+            dev
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST,
+    );
     let receipt =
         json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), first.clone()).await).await;
     assert_eq!(receipt["upserted"], 1);
@@ -1099,6 +1119,35 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         1
     );
     std::fs::write(&token_file, &peer).unwrap();
+    let principal = source
+        .provision_principal(
+            "legacy-fixture",
+            WORKLOAD_PRINCIPAL_ISSUER,
+            "workload:legacy-fixture",
+        )
+        .await
+        .unwrap();
+    let mut legacy = development("legacy-date");
+    legacy["occurred_at"] = json!("+10000-01-01T00:00:00Z");
+    let mut first_after_gap = development("shipped-2");
+    first_after_gap["occurred_at"] = json!("2026-07-02T00:00:00Z");
+    let item = |data| nexus_server::live::Development {
+        seq: 0,
+        track: "syndb".into(),
+        source_origin: a.clone(),
+        hop_count: 0,
+        data: serde_json::from_value(data).unwrap(),
+    };
+    let seeded = live
+        .write(
+            "syndb",
+            Credential::principal(&principal.id),
+            vec![],
+            vec![item(legacy), item(first_after_gap)],
+            false,
+        )
+        .await
+        .unwrap();
     ship_once(live, &client, &a, &failing, true).await.unwrap();
     assert_eq!(
         live.ship_state(&failing.id)
@@ -1106,6 +1155,15 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
             .unwrap()
             .consecutive_failures,
         0
+    );
+    assert_eq!(
+        live.ship_state(&failing.id).await.unwrap().last_acked_seq,
+        seeded.developments[1].0
+    );
+    let rows = records.developments(&beloda, Some(0), 10).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|d| d.data.id.as_str()).collect::<Vec<_>>(),
+        ["shipped-1", "shipped-2"]
     );
     a_task.abort();
     b_task.abort();
@@ -1149,4 +1207,78 @@ async fn postgres_live_values_projection_and_pg_notify() {
             .unwrap()
     );
     assert_eq!(live.ship_state("peer").await.unwrap().last_acked_seq, 5);
+
+    let tracks = ["syndb".to_owned()];
+    let baseline = live.developments(&tracks, None, 1).await.unwrap()[0].seq;
+    let new_value = |revision, payload| {
+        let mut data = value("legacy-large", revision, 0, true);
+        data["value"] = payload;
+        nexus_server::live::LiveValue {
+            track: "syndb".into(),
+            source_origin: ORIGIN.into(),
+            hop_count: 0,
+            observed_at: chrono::Utc::now(),
+            data: serde_json::from_value(data).unwrap(),
+        }
+    };
+    let dev = |id, payload| {
+        let mut data = development(id);
+        data["payload"] = payload;
+        nexus_server::live::Development {
+            seq: 0,
+            track: "syndb".into(),
+            source_origin: ORIGIN.into(),
+            hop_count: 0,
+            data: serde_json::from_value(data).unwrap(),
+        }
+    };
+    let actor = Credential::principal("live-oidc");
+    live.write(
+        "syndb",
+        actor,
+        vec![new_value("r1", expanding_json())],
+        vec![
+            dev("legacy-large", expanding_json()),
+            dev("later", json!({})),
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    let key = nexus_server::live::ValueKey {
+        track: "syndb".into(),
+        key: "legacy-large".into(),
+    };
+    assert!(
+        live.values(&tracks, Some(std::slice::from_ref(&key)), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        live.values_page(&tracks, Some("legacy-large"), None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let visible = live.developments(&tracks, Some(baseline), 5).await.unwrap();
+    assert_eq!(
+        visible
+            .iter()
+            .map(|d| d.data.id.as_str())
+            .collect::<Vec<_>>(),
+        ["later"]
+    );
+    live.write(
+        "syndb",
+        actor,
+        vec![new_value("r2", json!(1))],
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    let history = live.history(&key, 10).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].revision, "r2");
 }
