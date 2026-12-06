@@ -21,6 +21,8 @@ pub struct NexusConfig {
     pub tracks: Vec<TrackConfig>,
     pub auth: AuthSettings,
     pub telemetry: TelemetrySettings,
+    pub ship_targets: Vec<ShipTarget>,
+    pub accepted_peers: Vec<AcceptedPeer>,
 }
 
 impl NexusConfig {
@@ -100,13 +102,7 @@ impl NexusConfig {
         }
         let mut ids = HashSet::new();
         for track in &self.tracks {
-            if track.id.len() > 63
-                || !track.id.bytes().enumerate().all(|(i, b)| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b == b'-')
-                })
-                || track.id.is_empty()
-                || !ids.insert(track.id.as_str())
-            {
+            if !valid_track_id(&track.id) || !ids.insert(track.id.as_str()) {
                 return Err(ConfigError::Invalid(
                     "track IDs must be unique lowercase URL slugs of 1–63 characters",
                 ));
@@ -123,6 +119,11 @@ impl NexusConfig {
                 endpoint(url, true)
                     .map_err(|_| ConfigError::Invalid("invalid track project_url"))?;
             }
+            if track.kind == TrackKind::LiveFeed && track.disclosure {
+                return Err(ConfigError::Invalid(
+                    "live-feed tracks do not support disclosure",
+                ));
+            }
             if let Some(spec) = track.audit_spec() {
                 spec.validate()?;
             } else if !track.required_files.is_empty()
@@ -134,8 +135,140 @@ impl NexusConfig {
                 ));
             }
         }
+        let tracks_ok = |tracks: &[String]| {
+            let mut seen = HashSet::new();
+            !tracks.is_empty()
+                && tracks.iter().all(|id| {
+                    valid_track_id(id)
+                        && seen.insert(id)
+                        && (self.tracks.is_empty()
+                            || self.tracks.iter().any(|t| t.enabled && t.id == *id))
+                })
+        };
+        let mut targets = HashSet::new();
+        for target in &self.ship_targets {
+            let url = endpoint(&target.remote_url, true)
+                .map_err(|_| ConfigError::Invalid("invalid ship target remote_url"))?;
+            if !valid_key(&target.id)
+                || !targets.insert(&target.id)
+                || url.query().is_some()
+                || url.origin() == origin.origin()
+                || target.token_file.as_os_str().is_empty()
+                || !tracks_ok(&target.tracks)
+                || target
+                    .target_track
+                    .as_deref()
+                    .is_some_and(|id| !valid_track_id(id))
+                || target.target_track.is_some() && target.target_track_prefix.is_some()
+                || target
+                    .tracks
+                    .iter()
+                    .any(|id| !valid_track_id(&target.remote_track(id)))
+                || !(1..=256).contains(&target.max_batch_size)
+                || !(1..=86_400).contains(&target.poll_interval_secs)
+                || !(target.include_live_values || target.include_developments)
+            {
+                return Err(ConfigError::Invalid("invalid ship target settings"));
+            }
+        }
+        let peer_tracks_ok = |tracks: &[String]| {
+            let mut seen = HashSet::new();
+            !tracks.is_empty()
+                && tracks.iter().all(|id| {
+                    valid_track_id(id)
+                        && seen.insert(id)
+                        && self
+                            .tracks
+                            .iter()
+                            .any(|t| t.enabled && t.kind == TrackKind::LiveFeed && t.id == *id)
+                })
+        };
+        let mut peers = HashSet::new();
+        let mut origins = HashSet::new();
+        for peer in &self.accepted_peers {
+            let peer_origin = endpoint(&peer.origin, true)
+                .map_err(|_| ConfigError::Invalid("invalid accepted peer origin"))?;
+            if !valid_key(&peer.id)
+                || !peers.insert(&peer.id)
+                || !origins.insert(peer_origin.origin().ascii_serialization())
+                || peer_origin.origin() == origin.origin()
+                || peer_origin.path() != "/"
+                || peer_origin.query().is_some()
+                || !peer_tracks_ok(&peer.allowed_tracks)
+                || peer.max_hops > i32::MAX as u32
+            {
+                return Err(ConfigError::Invalid("invalid accepted peer settings"));
+            }
+        }
         Ok(())
     }
+}
+
+pub fn valid_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+}
+
+fn valid_track_id(id: &str) -> bool {
+    (1..=63).contains(&id.len())
+        && id
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b == b'-'))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShipTarget {
+    pub id: String,
+    pub remote_url: String,
+    pub token_file: std::path::PathBuf,
+    pub tracks: Vec<String>,
+    pub target_track: Option<String>,
+    pub target_track_prefix: Option<String>,
+    #[serde(default = "enabled")]
+    pub include_live_values: bool,
+    #[serde(default = "enabled")]
+    pub include_developments: bool,
+    #[serde(default = "poll_interval")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "batch_size")]
+    pub max_batch_size: usize,
+}
+
+impl ShipTarget {
+    pub fn remote_track(&self, local: &str) -> String {
+        self.target_track.clone().unwrap_or_else(|| {
+            format!(
+                "{}{local}",
+                self.target_track_prefix.as_deref().unwrap_or("")
+            )
+        })
+    }
+}
+
+fn poll_interval() -> u64 {
+    30
+}
+fn batch_size() -> usize {
+    50
+}
+fn one_hop() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedPeer {
+    pub id: String,
+    pub origin: String,
+    pub allowed_tracks: Vec<String>,
+    #[serde(default = "one_hop")]
+    pub max_hops: u32,
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -170,12 +303,13 @@ impl Default for SiteConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrackKind {
     Dandi,
     SubjectReview,
     Audit,
+    LiveFeed,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -286,4 +420,73 @@ impl Default for AuthSettings {
 #[serde(default, deny_unknown_fields)]
 pub struct TelemetrySettings {
     pub otlp_endpoint: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FEDERATION: &str = r#"
+        [site]
+        public_origin = "https://nexus.example"
+
+        [[tracks]]
+        id = "live"
+        kind = "live-feed"
+        title = "Live data"
+        short_title = "Live"
+        description = "Public live data"
+
+        [[ship_targets]]
+        id = "outbound"
+        remote_url = "https://remote.example/nexus"
+        token_file = "/run/credentials/remote"
+        tracks = ["live"]
+        target_track_prefix = "source-"
+
+        [[accepted_peers]]
+        id = "peer"
+        origin = "https://peer.example"
+        allowed_tracks = ["live"]
+    "#;
+
+    #[test]
+    fn federation_defaults_and_track_prefix() {
+        let config = NexusConfig::from_toml_str(FEDERATION).unwrap();
+        assert_eq!(config.tracks[0].kind, TrackKind::LiveFeed);
+        assert_eq!(
+            serde_json::to_string(&config.tracks[0].kind).unwrap(),
+            "\"live-feed\""
+        );
+        let target = &config.ship_targets[0];
+        assert!(target.include_live_values && target.include_developments);
+        assert_eq!((target.poll_interval_secs, target.max_batch_size), (30, 50));
+        assert_eq!(target.remote_track("live"), "source-live");
+        let peer = &config.accepted_peers[0];
+        assert_eq!(peer.max_hops, 1);
+        assert!(!peer.allow_private);
+    }
+
+    #[test]
+    fn invalid_federation_config_and_key_slugs() {
+        for invalid in [
+            format!("{FEDERATION}\nunknown = true"),
+            FEDERATION.replace(
+                "target_track_prefix = \"source-\"",
+                "target_track_prefix = \"source/\"",
+            ),
+            FEDERATION.replace("tracks = [\"live\"]", "tracks = [\"typo\"]"),
+            FEDERATION.replace("https://peer.example", "https://peer.example/path"),
+            FEDERATION.replace("https://peer.example", "https://nexus.example:443/"),
+            FEDERATION.replace("https://remote.example", "http://remote.example"),
+            FEDERATION.replace("kind = \"live-feed\"", "kind = \"audit\""),
+        ] {
+            assert!(NexusConfig::from_toml_str(&invalid).is_err(), "{invalid}");
+        }
+        assert!(valid_key("audit.moat_metrics.csv"));
+        assert!(valid_key(&"a".repeat(128)));
+        for invalid in ["", "a/s", "A", "bad key", "é", &"a".repeat(129)] {
+            assert!(!valid_key(invalid), "{invalid}");
+        }
+    }
 }

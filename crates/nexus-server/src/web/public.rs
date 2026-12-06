@@ -1,5 +1,6 @@
 use super::{App, Error, Page, Result, feeds, render, svg};
 use crate::db::{Entry, RESULT_COLUMNS};
+use crate::live::{Development, LiveValue};
 use askama::Template;
 use axum::{
     Json,
@@ -26,6 +27,15 @@ struct Home<'a> {
     page: Page<'a>,
     counts: [(&'static str, u64); 3],
     plot: String,
+}
+
+#[derive(Template)]
+#[template(path = "live-feed.html")]
+struct LiveFeed<'a> {
+    page: Page<'a>,
+    track: &'a TrackConfig,
+    values: Vec<LiveValue>,
+    developments: Vec<Development>,
 }
 
 #[derive(Template)]
@@ -277,7 +287,7 @@ pub async fn home(State(app): State<App>, headers: HeaderMap) -> Result<Html<Str
     for track in &page.navigation {
         if track.kind == TrackKind::Audit {
             counts[2].1 += app.store.entries(track, true, None).await?.len() as u64;
-        } else {
+        } else if track.kind != TrackKind::LiveFeed {
             let impact = app.store.public_impact(track).await?;
             counts[0].1 += impact["dandisets_reviewed"].as_u64().unwrap_or(0);
             counts[1].1 += impact["assets_reviewed"].as_u64().unwrap_or(0);
@@ -428,6 +438,20 @@ pub async fn track_index(
         .with_session(browser.as_ref());
     if track.kind == TrackKind::Audit {
         return audit_index(&app, track, query, page).await;
+    }
+    if track.kind == TrackKind::LiveFeed {
+        let tracks = std::slice::from_ref(&track.id);
+        let live = app.live()?;
+        let (values, developments) = tokio::try_join!(
+            live.values(tracks, None, None),
+            live.developments(tracks, None, 50),
+        )?;
+        return render(LiveFeed {
+            page,
+            track,
+            values,
+            developments,
+        });
     }
     const PAGE_SIZE: u32 = 100;
     let offset = i64::from(query.page) * i64::from(PAGE_SIZE);
@@ -853,6 +877,7 @@ async fn detail(
         TrackKind::Dandi => format!("Dandiset {} review", display(&doc["dandiset"]["id"])),
         TrackKind::SubjectReview => format!("Subject {} review", display(&doc["dandiset"]["id"])),
         TrackKind::Audit => display(&doc["title"]),
+        TrackKind::LiveFeed => return Err(Error::NotFound),
     };
     let findings = review_findings(doc);
     let mut provenance = Vec::new();
@@ -1131,6 +1156,9 @@ pub(crate) fn schema_names(track: &TrackConfig) -> Vec<&'static str> {
 }
 
 fn schema_content(_track: &TrackConfig, name: &str) -> Option<&'static str> {
+    if _track.kind == TrackKind::LiveFeed {
+        return None;
+    }
     if _track.kind == TrackKind::Audit {
         return None;
     }

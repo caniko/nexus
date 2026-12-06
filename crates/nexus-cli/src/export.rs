@@ -133,7 +133,7 @@ async fn load_reviews(
                 now,
                 PublicationApproval {
                     dandiset_meta_sha256: hash.as_deref(),
-                    hold_override: None,
+                    ..Default::default()
                 },
             )
             .await

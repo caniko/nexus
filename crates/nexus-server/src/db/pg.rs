@@ -1,4 +1,5 @@
 use super::*;
+mod live;
 #[cfg(feature = "brick-dandi")]
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
@@ -25,6 +26,7 @@ fn reconcile_lock_timeout_fits_postgres_milliseconds() {
 pub struct PgStore {
     pub pool: PgPool,
     reconcile_lock_timeout: Duration,
+    live_listener: tokio::sync::OnceCell<live::Listener>,
 }
 
 struct PgReconcileSession(PgConnection);
@@ -119,15 +121,22 @@ impl TokenReconcileSession for PgReconcileSession {
 }
 
 impl PgStore {
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self {
+            pool,
+            reconcile_lock_timeout: RECONCILE_LOCK_TIMEOUT,
+            live_listener: Default::default(),
+        }
+    }
+
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
-        Ok(Self {
-            pool: PgPoolOptions::new()
+        Ok(Self::from_pool(
+            PgPoolOptions::new()
                 .max_connections(12)
                 .acquire_timeout(Duration::from_secs(5))
                 .connect(url)
                 .await?,
-            reconcile_lock_timeout: RECONCILE_LOCK_TIMEOUT,
-        })
+        ))
     }
 
     pub fn with_reconcile_lock_timeout(mut self, timeout: Duration) -> Self {
@@ -337,12 +346,240 @@ async fn feedback_docs(
     .collect()
 }
 
+async fn set_statement_timeout(
+    tx: &mut Transaction<'_, Postgres>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(StoreError::Backend(anyhow::anyhow!(
+            "public highlights projection deadline exceeded"
+        )));
+    }
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(format!(
+            "{}ms",
+            remaining.as_millis().clamp(1, i32::MAX as u128)
+        ))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl NexusStore for PgStore {
+    fn live(&self) -> Option<&dyn LiveStore> {
+        Some(self)
+    }
+
+    fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation> {
+        use HighlightsInvalidation::{Disconnected, Refresh};
+        use sqlx::postgres::PgListener;
+        use std::time::Duration;
+        use tokio::{sync::mpsc, time::timeout};
+
+        let pool = self.pool.clone();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let listen = async {
+                const INITIAL: Duration = Duration::from_millis(250);
+                const IDLE: Duration = Duration::from_secs(30);
+                const PROBE: Duration = Duration::from_secs(5);
+                let mut delay = INITIAL;
+                loop {
+                    let result: anyhow::Result<()> = async {
+                        let mut listener = PgListener::connect_with(&pool).await?;
+                        listener.eager_reconnect(false);
+                        timeout(PROBE, listener.listen("nexus_public_highlights")).await??;
+                        delay = INITIAL;
+                        // Catch commits between the initial projection and LISTEN.
+                        if tx.send(Refresh).await.is_err() {
+                            return Ok(());
+                        }
+                        loop {
+                            match timeout(IDLE, listener.try_recv()).await {
+                                Ok(Ok(Some(_))) => {
+                                    if tx.send(Refresh).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                Ok(Ok(None)) => {
+                                    anyhow::bail!("public highlights listener disconnected")
+                                }
+                                Ok(Err(error)) => return Err(error.into()),
+                                // Probe this session without registering another SQLx subscription.
+                                Err(_) => {
+                                    timeout(PROBE, sqlx::query("SELECT 1").execute(&mut listener))
+                                        .await??;
+                                }
+                            }
+                        }
+                    }
+                    .await;
+                    let Err::<(), _>(error) = result else { break };
+                    if tx.send(Disconnected).await.is_err() {
+                        break;
+                    }
+                    tracing::warn!(%error, "public highlights listener failed; reconnecting");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+            };
+            tokio::select! {
+                _ = tx.closed() => {},
+                _ = listen => {},
+            }
+        });
+        rx
+    }
+
+    async fn public_highlights(
+        &self,
+        tracks: &[TrackConfig],
+        public_origin: &str,
+        timeout: Duration,
+    ) -> Result<HighlightsSnapshot> {
+        use highlights::{AuditRow, Projection, ReviewRow};
+
+        // Leave time for PostgreSQL to cancel a blocked statement and roll back.
+        let query_budget = timeout.saturating_mul(4) / 5;
+        let query_deadline = tokio::time::Instant::now()
+            + if timeout.is_zero() {
+                query_budget
+            } else {
+                query_budget.max(Duration::from_millis(1))
+            };
+        let mut tx = tokio::time::timeout_at(query_deadline, self.pool.begin())
+            .await
+            .map_err(|_| {
+                StoreError::Backend(anyhow::anyhow!(
+                    "public highlights projection deadline exceeded"
+                ))
+            })??;
+        // A concurrent publication must not mix counts and artifact data from different snapshots.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let origin = public_origin.trim_end_matches('/');
+        let mut projection = Projection::default();
+        let (sorrel, phemus) = highlights::selected_tracks(tracks);
+        for track in sorrel.into_iter().chain(phemus) {
+            match track.kind {
+                TrackKind::Dandi | TrackKind::SubjectReview => {
+                    set_statement_timeout(&mut tx, query_deadline).await?;
+                    let reviews = sqlx::query_as::<_, ReviewRow>(
+                        "SELECT r.id::text, r.dandiset_id, r.published_at,
+                                r.published_dandiset_name AS name, r.mode, a.*, f.*
+                         FROM v_latest_reviews r
+                         CROSS JOIN LATERAL (
+                             SELECT count(*) AS assets_total,
+                                    count(*) FILTER (WHERE document->>'open_status' = 'ok') AS assets_opened
+                             FROM review_assets a WHERE (a.track_id, a.review_id) = (r.track_id, r.id)
+                         ) a
+                         CROSS JOIN LATERAL (
+                             SELECT count(*) AS published_findings,
+                                    count(*) FILTER (WHERE human_verified) AS human_verified_findings
+                             FROM findings f WHERE (f.track_id, f.review_id) = (r.track_id, r.id)
+                         ) f
+                         WHERE r.track_id = $1",
+                    )
+                    .bind(&track.id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for r in reviews {
+                        projection.review(track, origin, r)?;
+                    }
+                    if cfg!(feature = "brick-disclosure") && track.disclosure {
+                        set_statement_timeout(&mut tx, query_deadline).await?;
+                        let feedback = sqlx::query_scalar::<_, Option<String>>(
+                            "SELECT document->>'units_corrected' FROM v_public_feedback
+                             WHERE track_id = $1 AND status = 'republished'",
+                        )
+                        .bind(&track.id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                        for units in feedback {
+                            projection
+                                .republished_feedback(units.and_then(|value| value.parse().ok()));
+                        }
+                    }
+                }
+                TrackKind::LiveFeed => {}
+                TrackKind::Audit => {
+                    #[cfg(feature = "brick-audit")]
+                    let verified = {
+                        use futures_util::TryStreamExt;
+                        use nexus_core::bundle::MetricTable;
+                        use std::collections::HashMap;
+
+                        let mut counts = HashMap::<String, u64>::new();
+                        if !track.metric_tables.is_empty() {
+                            set_statement_timeout(&mut tx, query_deadline).await?;
+                            let mut artifacts = sqlx::query_as::<_, (String, String, Vec<u8>)>(
+                                "SELECT a.bundle_id::text, a.path, art.data
+                                 FROM audit_artifacts a
+                                 JOIN audit_bundles b ON (b.track_id, b.id) = (a.track_id, a.bundle_id)
+                                 JOIN artifacts art ON art.sha256 = a.sha256
+                                 WHERE a.track_id = $1 AND a.path = ANY($2)
+                                   AND b.published_at IS NOT NULL",
+                            )
+                            .bind(&track.id)
+                            .bind(&track.metric_tables)
+                            .fetch(&mut *tx);
+                            while let Some((id, path, bytes)) = artifacts.try_next().await? {
+                                if MetricTable::parse(&path, &bytes).is_ok() {
+                                    *counts.entry(id).or_default() += 1;
+                                }
+                            }
+                        }
+                        counts
+                    };
+                    set_statement_timeout(&mut tx, query_deadline).await?;
+                    let audits = sqlx::query_as::<_, AuditRow>(
+                        "SELECT b.id::text, b.document->>'title' AS title, b.published_at, a.moat_sha
+                         FROM audit_bundles b
+                         CROSS JOIN LATERAL (
+                             SELECT (array_agg(sha256::text ORDER BY path COLLATE \"C\")
+                                        FILTER (WHERE path = 'moat_metrics.csv'
+                                                    OR right(path, length('/moat_metrics.csv')) = '/moat_metrics.csv'))[1]
+                                        AS moat_sha
+                             FROM audit_artifacts a WHERE (a.track_id, a.bundle_id) = (b.track_id, b.id)
+                         ) a
+                         WHERE b.track_id = $1 AND b.published_at IS NOT NULL",
+                    )
+                    .bind(&track.id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    for a in audits {
+                        #[cfg(feature = "brick-audit")]
+                        let metric_tables_verified = verified.get(&a.id).copied().unwrap_or(0);
+                        #[cfg(not(feature = "brick-audit"))]
+                        let metric_tables_verified = 0;
+                        projection.audit(track, origin, a, metric_tables_verified)?;
+                    }
+                }
+            }
+        }
+        let moat = if let Some(sha) = projection.moat_sha() {
+            set_statement_timeout(&mut tx, query_deadline).await?;
+            Some(
+                sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM artifacts WHERE sha256 = $1")
+                    .bind(sha)
+                    .fetch_one(&mut *tx)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(projection.finish(moat.as_deref()))
+    }
+
     async fn ready(&self) -> Result<()> {
         let migrated: bool = sqlx::query_scalar(
             "SELECT to_regclass('public.audit_bundles') IS NOT NULL
-                AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL",
+                AND to_regclass('public.api_tokens_managed_uncleaned') IS NOT NULL
+                AND to_regclass('public.live_values') IS NOT NULL",
         )
         .fetch_one(&self.pool)
         .await?;
@@ -851,6 +1088,7 @@ impl NexusStore for PgStore {
                     .execute(&mut *tx)
                     .await?;
             }
+            TrackKind::LiveFeed => return Err(StoreError::NotFound),
             TrackKind::Audit => {
                 sqlx::query("UPDATE audit_bundles SET published_at=$2 WHERE id=$1 AND track_id=$3")
                     .bind(id)
@@ -859,6 +1097,17 @@ impl NexusStore for PgStore {
                     .execute(&mut *tx)
                     .await?;
             }
+        }
+        if matches!(action, Action::Publish | Action::Unpublish) {
+            let withdrawn = entry.published_at.is_some() && matches!(action, Action::Unpublish);
+            if let Some(origin) = approval.live_origin {
+                live::project(&mut tx, track, origin, withdrawn).await?;
+            } else if withdrawn {
+                live::clear_projection(&mut tx, track).await?;
+            }
+            sqlx::query("SELECT pg_notify('nexus_public_highlights', '')")
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -1033,6 +1282,9 @@ impl NexusStore for PgStore {
                 .await?;
         }
         credential.check_expiry()?;
+        sqlx::query("SELECT pg_notify('nexus_public_highlights', '')")
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(old.is_none())
     }
@@ -1068,15 +1320,20 @@ impl NexusStore for PgStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let entries = sqlx::query_as::<_, StoredEntry>(&format!(
-            "SELECT {REVIEW_COLS} FROM v_latest_reviews WHERE track_id=$1 ORDER BY dandiset_id COLLATE \"C\", id COLLATE \"C\""
-        )).bind(&track.id).fetch_all(&mut *tx).await?
-            .into_iter().map(StoredEntry::decode).collect::<Result<Vec<_>>>()?;
-        let feedback = feedback_docs(&mut *tx, track, None, true).await?;
+        let score = impact_score(&mut tx, track).await?;
         tx.commit().await?;
-        Ok(impact::score(
-            &entries.iter().collect::<Vec<_>>(),
-            &feedback.iter().collect::<Vec<_>>(),
-        ))
+        Ok(score)
     }
+}
+
+async fn impact_score(tx: &mut Transaction<'_, Postgres>, track: &TrackConfig) -> Result<Value> {
+    let entries = sqlx::query_as::<_, StoredEntry>(&format!(
+            "SELECT {REVIEW_COLS} FROM v_latest_reviews WHERE track_id=$1 ORDER BY dandiset_id COLLATE \"C\", id COLLATE \"C\""
+        )).bind(&track.id).fetch_all(&mut **tx).await?
+        .into_iter().map(StoredEntry::decode).collect::<Result<Vec<_>>>()?;
+    let feedback = feedback_docs(&mut **tx, track, None, true).await?;
+    Ok(impact::score(
+        &entries.iter().collect::<Vec<_>>(),
+        &feedback.iter().collect::<Vec<_>>(),
+    ))
 }

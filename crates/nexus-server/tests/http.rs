@@ -5,6 +5,10 @@
 ))]
 
 mod common;
+#[path = "http/highlights.rs"]
+mod highlights;
+#[path = "http/live.rs"]
+mod live;
 
 use axum::{
     Router,
@@ -971,7 +975,7 @@ async fn store_roundtrip(store: Arc<dyn NexusStore>) {
         .unwrap());
     let approval = || PublicationApproval {
         dandiset_meta_sha256: Some(&digest),
-        hold_override: None,
+        ..Default::default()
     };
     assert!(matches!(
         store

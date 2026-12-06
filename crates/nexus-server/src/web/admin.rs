@@ -316,6 +316,7 @@ async fn moderate(
     } else {
         None
     };
+    let origin = crate::live::origin(&app.config().site.public_origin).expect("validated origin");
     app.store
         .moderate(
             browser.credential(),
@@ -326,9 +327,13 @@ async fn moderate(
             PublicationApproval {
                 dandiset_meta_sha256: digest,
                 hold_override: override_by,
+                live_origin: Some(&origin),
             },
         )
         .await?;
+    if matches!(form.action, Action::Publish | Action::Unpublish) {
+        app.refresh_highlights_after_write().await;
+    }
     Ok(Redirect::to("/admin"))
 }
 
@@ -383,6 +388,8 @@ pub async fn feedback(
     app.store
         .put_feedback(browser.credential(), track, record, timers, doc)
         .await?;
+    app.project_live_track(track).await?;
+    app.refresh_highlights_after_write().await;
     Ok(Redirect::to("/admin"))
 }
 

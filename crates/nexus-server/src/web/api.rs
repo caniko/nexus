@@ -301,6 +301,8 @@ mod track_routes {
             .store
             .put_feedback(actor.credential(), track, record, timers, doc)
             .await?;
+        app.project_live_track(track).await?;
+        app.refresh_highlights_after_write().await;
         Ok(receipt_status(created))
     }
 }
