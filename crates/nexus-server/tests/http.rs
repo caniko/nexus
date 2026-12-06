@@ -338,6 +338,9 @@ async fn editorial_public_routes() {
     for (path, marker) in [
         ("/style.css", "tartan-layout"),
         ("/method", "SHA-256"),
+        ("/method", "nexus-upload login"),
+        ("/reviews/method", "nexus-upload upload-review"),
+        ("/audits/method", "nexus-upload upload-audit"),
         ("/", "<figure class=\"plot\"><svg"),
         (
             "/reviews?q=unknown&status=pass&sort=title",
