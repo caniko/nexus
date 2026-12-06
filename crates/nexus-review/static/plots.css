@@ -1,0 +1,14 @@
+:root { color-scheme: light dark; color: #585c52; --plot-accent: #286343; --plot-peak: #a13825; }
+@media (prefers-color-scheme: dark) {
+  :root { color: #b0b1a6; --plot-accent: #89cc9f; --plot-peak: #fb9b88; }
+}
+text { font: 11px ui-monospace, monospace; fill: currentColor; }
+.bars rect, .dots { fill: var(--plot-accent); }
+.dots { stroke: var(--plot-accent); }
+.axis, .tick, .zero { stroke: currentColor; fill: none; }
+.zero { opacity: .4; stroke-dasharray: 3 3; }
+polyline.wf, .median { fill: none; stroke: var(--plot-accent); stroke-width: 1.5; }
+polyline.wf.peak { stroke: var(--plot-peak); stroke-width: 2; }
+text.wf { fill: currentColor; }
+text.wf.peak { fill: var(--plot-peak); font-weight: bold; }
+.iqr { fill: var(--plot-accent); fill-opacity: .22; }

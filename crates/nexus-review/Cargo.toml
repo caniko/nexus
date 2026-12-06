@@ -1,0 +1,17 @@
+[package]
+name = "nexus-review"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Read-only web and JSON views for scientific review results"
+
+[dependencies]
+askama = { version = "0.16", default-features = false, features = ["derive", "std"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+tokio = { version = "1", features = ["net", "rt", "signal", "sync"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

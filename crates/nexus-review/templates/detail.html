@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}{{ detail.title }} · Review ledger{% endblock %}
+{% block content %}
+<nav class="pager" aria-label="Item navigation">
+  <a href="{{ back_href() }}" id="back">← Back to results</a>
+  {% if let Some(id) = detail.prev_id %}<a rel="prev" href="{{ item_href(id) }}">Previous item</a>{% endif %}
+  {% if let Some((number, total)) = detail.position %}<span>{{ number }} of {{ total }}</span>{% endif %}
+  {% if let Some(id) = detail.next_id %}<a rel="next" href="{{ item_href(id) }}">Next item →</a>{% endif %}
+</nav>
+<header>
+  <p class="eyebrow">{{ detail.id }}</p>
+  <h1>{{ detail.title }}</h1>
+  <span class="badge {{ detail.status.tone.css_class() }}">{{ detail.status.label }}</span>
+  {% for tag in detail.tags %}<span class="badge{% if tag.emphasized %} emphasized{% endif %}">{{ tag.text }}</span> {% endfor %}
+  {% if let Some(origin) = detail.origin %}<p>Origin: {{ origin }}</p>{% endif %}
+  {% if !detail.lineage.is_empty() %}<p>Lineage: {{ detail.lineage|join(" → ") }}</p>{% endif %}
+  {% if let Some(note) = detail.note %}<p class="lede">{{ note }}</p>{% endif %}
+</header>
+
+{% if !detail.kpis.is_empty() %}
+<dl class="counts" aria-label="Key metrics">
+  {% for kpi in detail.kpis %}
+  <div><dt{% if let Some(tooltip) = kpi.tooltip %} title="{{ tooltip }}"{% endif %}>{{ kpi.label }}</dt>
+    <dd class="value">{{ kpi.value }}{% if let Some(unit) = kpi.unit %} <small>{{ unit }}</small>{% endif %}</dd>
+  </div>
+  {% endfor %}
+</dl>
+{% endif %}
+
+{% if !detail.evidence_sections.is_empty() %}
+<section aria-labelledby="evidence">
+  <h2 id="evidence">Auto-Curation Evidence</h2>
+  <div class="grid">
+  {% for section in detail.evidence_sections %}
+    <section class="card">
+      <h3>{{ section.title }}</h3>
+      {% if let Some(subtitle) = section.subtitle %}<p class="muted">{{ subtitle }}</p>{% endif %}
+      {% if let Some(badge) = section.badge %}<span class="badge {{ badge.tone.css_class() }}">{{ badge.label }}</span>{% endif %}
+      {% if !section.items.is_empty() %}<dl class="kv">{% for (key, value) in section.items %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}
+      {% if !section.reasons.is_empty() %}<ul>{% for reason in section.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% endif %}
+      {% if let Some(note) = section.note %}<p>{{ note }}</p>{% endif %}
+    </section>
+  {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{% if !detail.plots.is_empty() %}
+<section aria-labelledby="plots">
+  <h2 id="plots">Plots</h2>
+  <div class="grid">
+    {% for plot in detail.plots %}
+    <figure class="card plot{% if plot.wide %} wide{% endif %}">
+      <h3>{{ plot.title }}</h3>
+      {% if let Some(svg) = plot.svg %}
+      <img src="{{ plot_src(svg) }}" alt="{{ plot.title }}">
+      {% else %}
+      <p class="muted">{{ plot.empty_label }}</p>
+      {% endif %}
+      {% if plot.caption_left.is_some() || plot.caption_center.is_some() || plot.caption_right.is_some() %}
+      <figcaption class="muted"><span>{{ plot.caption_left.as_deref().unwrap_or("") }}</span><span>{{ plot.caption_center.as_deref().unwrap_or("") }}</span><span>{{ plot.caption_right.as_deref().unwrap_or("") }}</span></figcaption>
+      {% endif %}
+    </figure>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+
+{% if !detail.metric_groups.is_empty() %}
+<section aria-labelledby="metrics">
+  <h2 id="metrics">Full metrics</h2>
+  <div class="grid">
+  {% for group in detail.metric_groups %}
+    <section class="card">
+      <h3>{{ group.title }}</h3>
+      {% if let Some(subtitle) = group.subtitle %}<p class="muted">{{ subtitle }}</p>{% endif %}
+      <dl class="kv">{% for (key, value) in group.rows %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+    </section>
+  {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,130 @@
+{% extends "base.html" %}
+{% block title %}{{ overview.title }} · Review ledger{% endblock %}
+{% block content %}
+<header>
+  <p class="eyebrow">{{ overview.badge }}</p>
+  <h1>{{ overview.title }}</h1>
+  <p class="lede">{{ overview.subtitle }}</p>
+  {% if overview.has_groups %}<p><a href="/groups">Grouped results →</a></p>{% endif %}
+</header>
+
+{% for advisory in overview.advisories %}
+<aside class="card advisory {% match advisory.tone %}{% when crate::AdvisoryTone::Info %}info{% when crate::AdvisoryTone::Warning %}warn{% endmatch %}">
+  <strong>{{ advisory.title }}</strong>
+  <p>{{ advisory.message }}</p>
+</aside>
+{% endfor %}
+
+{% if !overview.summary_cards.is_empty() %}
+<dl class="counts" aria-label="Summary">
+  {% for card in overview.summary_cards %}
+  <div><dt>{{ card.label }}</dt><dd class="value {{ card.tone.css_class() }}">{{ card.value }}</dd>
+    {% if let Some(detail) = card.detail %}<dd class="muted">{{ detail }}</dd>{% endif %}
+  </div>
+  {% endfor %}
+</dl>
+{% endif %}
+
+{% if !overview.metadata.is_empty() %}
+<section aria-labelledby="metadata">
+  <h2 id="metadata">Run metadata</h2>
+  <dl class="kv">{% for (key, value) in overview.metadata %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+</section>
+{% endif %}
+
+<section aria-labelledby="results">
+  <h2 id="results">Final results</h2>
+  {% if !overview.tabs.is_empty() %}
+  <nav class="tabs" aria-label="Quick filters">
+    <a href="{{ tab_href("") }}"{% if query.tab.as_deref().unwrap_or("").is_empty() %} aria-current="true"{% endif %}>All <span>{{ results.total }}</span></a>
+    {% for tab in overview.tabs %}
+    <a href="{{ tab_href(tab.id) }}"{% if query.tab.as_deref() == Some(tab.id.as_str()) %} aria-current="true"{% endif %}>{{ tab.label }} <span>{{ tab.count }}</span></a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  <form class="filters" method="get" action="/">
+    {% if let Some(tab) = query.tab %}<input type="hidden" name="tab" value="{{ tab }}">{% endif %}
+    {% if query.per_page() != 100 %}<input type="hidden" name="per_page" value="{{ query.per_page() }}">{% endif %}
+    <label>Search <input id="search" type="search" name="q" value="{{ query.q.as_deref().unwrap_or("") }}"></label>
+    <label>Status
+      <select name="status">
+        <option value="">All statuses</option>
+        {% for facet in overview.status_facets %}
+        <option value="{{ facet.value }}"{% if query.status.as_deref() == Some(facet.value.as_str()) %} selected{% endif %}>{{ facet.value }} ({{ facet.count }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Tag
+      <select name="tag">
+        <option value="">All tags</option>
+        {% for facet in overview.tag_facets %}
+        <option value="{{ facet.value }}"{% if query.tag.as_deref() == Some(facet.value.as_str()) %} selected{% endif %}>{{ facet.value }} ({{ facet.count }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Sort by
+      <select name="sort">
+        {% for (key, label) in sort_options %}
+        <option value="{{ key }}"{% if query.sort_key() == *key %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+        {% for column in overview.columns %}
+        <option value="{{ column.key }}"{% if query.sort_key() == column.key.as_str() %} selected{% endif %}>{{ column.label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Direction
+      <select name="dir">
+        <option value="asc">Ascending</option>
+        <option value="desc"{% if query.dir.unwrap_or_default() == crate::SortDir::Desc %} selected{% endif %}>Descending</option>
+      </select>
+    </label>
+    <button type="submit">Apply</button>
+    <a href="/">Reset</a>
+  </form>
+
+  <p id="result-count" class="muted">{{ results.filtered }} of {{ results.total }} items</p>
+  {% if results.items.is_empty() %}
+  <p>No items match these filters.</p>
+  {% else %}
+  <div class="scroll" role="region" aria-label="Results table" tabindex="0">
+    <table aria-describedby="result-count">
+      <thead><tr>
+        <th scope="col" aria-sort="{{ sort_state("id") }}"><a href="{{ sort_href("id") }}">Item</a></th>
+        <th scope="col" aria-sort="{{ sort_state("status") }}"><a href="{{ sort_href("status") }}">Status</a></th>
+        <th scope="col" aria-sort="{{ sort_state("tags") }}"><a href="{{ sort_href("tags") }}">Tags</a></th>
+        <th scope="col">Decision</th>
+        {% for column in overview.columns %}
+        <th scope="col" aria-sort="{{ sort_state(column.key) }}"{% if column.numeric %} class="num"{% endif %}>
+          <a href="{{ sort_href(column.key) }}"{% if let Some(tooltip) = column.tooltip %} title="{{ tooltip }}"{% endif %}>{{ column.label }}</a>
+          {% if let Some(unit) = column.unit %}<small>{{ unit }}</small>{% endif %}
+        </th>
+        {% endfor %}
+      </tr></thead>
+      <tbody>
+      {% for row in results.items %}
+        <tr>
+          <th scope="row"><a href="{{ item_href(row.id) }}">{{ row.title }}</a><br><span class="muted">{{ row.id }}</span>
+            {% if let Some(origin) = row.origin %}<br>{{ origin }}{% endif %}
+            {% if !row.lineage.is_empty() %}<br>{{ row.lineage|join(" → ") }}{% endif %}
+          </th>
+          <td><span class="badge {{ row.status.tone.css_class() }}">{{ row.status.label }}</span></td>
+          <td>{% for tag in row.tags %}<span class="badge{% if tag.emphasized %} emphasized{% endif %}">{{ tag.text }}</span> {% endfor %}</td>
+          <td>{{ row.decision_summary.as_deref().unwrap_or("—") }}</td>
+          {% for column in overview.columns %}
+          <td{% if column.numeric %} class="num"{% endif %}>{% if let Some(cell) = row.cells.get(*loop.index0) %}{{ cell.display }}{% else %}—{% endif %}</td>
+          {% endfor %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% if results.total_pages > 1 %}
+  <nav class="pager" aria-label="Pagination">
+    {% if results.page > 1 %}<a rel="prev" href="{{ page_href(results.page - 1) }}">← Previous</a>{% endif %}
+    <span>Page {{ results.page }} of {{ results.total_pages }}</span>
+    {% if results.page < results.total_pages %}<a rel="next" href="{{ page_href(results.page + 1) }}">Next →</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}
