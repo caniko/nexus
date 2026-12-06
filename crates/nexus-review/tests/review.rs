@@ -283,7 +283,7 @@ fn fixture(has_groups: bool) -> ReviewSnapshot {
     });
     let details = items.iter().map(|r| (r.id.clone(), ReviewItemDetail {
         id: r.id.clone(), title: r.title.clone(), status: r.status.clone(),
-        origin: Some("Example".into()), lineage: vec!["Parent".into()], tags: r.tags.clone(),
+        origin: Some("Example".into()), lineage: vec!["Parent A".into(), "Parent B".into()], tags: r.tags.clone(),
         note: Some(format!("Note {SCRIPT}")), prev_id: None, next_id: None, position: None,
         kpis: vec![KpiTile { label: "Latency".into(), tooltip: None, value: "12".into(), unit: Some("ms".into()) }],
         evidence_sections: vec![EvidenceSection {
@@ -304,7 +304,7 @@ fn fixture(has_groups: bool) -> ReviewSnapshot {
             target_item_id: SPECIAL_ID.into(),
             member_ids: vec!["1".into()],
             status: items[0].status.clone(),
-            provenance: vec!["Inference".into()],
+            provenance: vec!["Inference".into(), "Consensus".into()],
             summary: None,
             reasons: vec![format!("Group reason {SCRIPT}")],
         })
@@ -378,6 +378,7 @@ fn html_routes_escape_text_and_preserve_links() {
             "Tag &#60;script&#62;",
             "Note &#60;script&#62;",
             "Reason &#60;script&#62;",
+            "Lineage: Parent A, Parent B",
             "Auto-Curation Evidence",
             "Waveforms",
             "Full metrics",
@@ -400,6 +401,7 @@ fn html_routes_escape_text_and_preserve_links() {
             "Merge A",
             SPECIAL_PATH,
             "<code>1</code>",
+            "Inference · Consensus",
             "Group reason &#60;script&#62;",
         ] {
             assert!(body.contains(expected), "{expected}");
@@ -414,6 +416,12 @@ fn html_routes_escape_text_and_preserve_links() {
             request(&app, Method::GET, "/items/unknown").await.0,
             StatusCode::NOT_FOUND
         );
+        let (status, _, all_tab_body) = request(&app, Method::GET, "/?tab=all").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(all_tab_body.contains(r#"<a href="/" aria-current="true">All"#));
+        let (status, _, empty_tab_body) = request(&app, Method::GET, "/?tab=").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!empty_tab_body.contains(r#"name="tab""#));
         let app = router(Arc::new(SnapshotReviewAdapter::new(fixture(false))));
         assert_eq!(
             request(&app, Method::GET, "/groups").await.0,
@@ -439,6 +447,8 @@ fn json_and_assets_are_read_only() {
         let (status, headers, body) = request(&app, Method::GET, "/api/overview").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(
             serde_json::from_str::<ReviewOverview>(&body).unwrap().title,
             "Test Run"

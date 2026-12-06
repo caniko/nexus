@@ -36,14 +36,14 @@
   <h2 id="results">Final results</h2>
   {% if !overview.tabs.is_empty() %}
   <nav class="tabs" aria-label="Quick filters">
-    <a href="{{ tab_href("") }}"{% if query.tab.as_deref().unwrap_or("").is_empty() %} aria-current="true"{% endif %}>All <span>{{ results.total }}</span></a>
+    <a href="{{ tab_href("") }}"{% if query.tab.as_deref().unwrap_or("").is_empty() || query.tab.as_deref() == Some("all") %} aria-current="true"{% endif %}>All <span>{{ results.total }}</span></a>
     {% for tab in overview.tabs %}
     <a href="{{ tab_href(tab.id) }}"{% if query.tab.as_deref() == Some(tab.id.as_str()) %} aria-current="true"{% endif %}>{{ tab.label }} <span>{{ tab.count }}</span></a>
     {% endfor %}
   </nav>
   {% endif %}
   <form class="filters" method="get" action="/">
-    {% if let Some(tab) = query.tab %}<input type="hidden" name="tab" value="{{ tab }}">{% endif %}
+    {% if let Some(tab) = query.tab %}{% if !tab.is_empty() %}<input type="hidden" name="tab" value="{{ tab }}">{% endif %}{% endif %}
     {% if query.per_page() != 100 %}<input type="hidden" name="per_page" value="{{ query.per_page() }}">{% endif %}
     <label>Search <input id="search" type="search" name="q" value="{{ query.q.as_deref().unwrap_or("") }}"></label>
     <label>Status
@@ -105,7 +105,7 @@
         <tr>
           <th scope="row"><a href="{{ item_href(row.id) }}">{{ row.title }}</a><br><span class="muted">{{ row.id }}</span>
             {% if let Some(origin) = row.origin %}<br>{{ origin }}{% endif %}
-            {% if !row.lineage.is_empty() %}<br>{{ row.lineage|join(" → ") }}{% endif %}
+            {% if !row.lineage.is_empty() %}<br>{{ row.lineage|join(", ") }}{% endif %}
           </th>
           <td><span class="badge {{ row.status.tone.css_class() }}">{{ row.status.label }}</span></td>
           <td>{% for tag in row.tags %}<span class="badge{% if tag.emphasized %} emphasized{% endif %}">{{ tag.text }}</span> {% endfor %}</td>

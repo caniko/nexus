@@ -316,16 +316,27 @@ async fn groups(State(adapter): State<Adapter>) -> Result<Response, WebError> {
     .await
 }
 
-async fn api_overview(State(adapter): State<Adapter>) -> Result<Json<ReviewOverview>, WebError> {
-    read(adapter, |adapter| Ok(Json(adapter.overview()?))).await
+fn json<T: serde::Serialize>(value: T) -> Response {
+    (
+        [
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Json(value),
+    )
+        .into_response()
+}
+
+async fn api_overview(State(adapter): State<Adapter>) -> Result<Response, WebError> {
+    read(adapter, |adapter| Ok(json(adapter.overview()?))).await
 }
 
 async fn api_items(
     State(adapter): State<Adapter>,
     Query(query): Query<ItemQuery>,
-) -> Result<Json<ItemPage>, WebError> {
+) -> Result<Response, WebError> {
     read(adapter, move |adapter| {
-        Ok(Json(adapter.list_items(&query)?))
+        Ok(json(adapter.list_items(&query)?))
     })
     .await
 }
@@ -334,15 +345,15 @@ async fn api_detail(
     State(adapter): State<Adapter>,
     Path(id): Path<String>,
     Query(query): Query<ItemQuery>,
-) -> Result<Json<ReviewItemDetail>, WebError> {
+) -> Result<Response, WebError> {
     read(adapter, move |adapter| {
-        Ok(Json(get_detail(adapter, &id, &query)?))
+        Ok(json(get_detail(adapter, &id, &query)?))
     })
     .await
 }
 
-async fn api_groups(State(adapter): State<Adapter>) -> Result<Json<Vec<ReviewGroup>>, WebError> {
-    read(adapter, |adapter| Ok(Json(adapter.list_groups()?))).await
+async fn api_groups(State(adapter): State<Adapter>) -> Result<Response, WebError> {
+    read(adapter, |adapter| Ok(json(adapter.list_groups()?))).await
 }
 
 fn get_detail(
