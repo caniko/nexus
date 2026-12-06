@@ -443,7 +443,7 @@ pub async fn track_index(
         let tracks = std::slice::from_ref(&track.id);
         let live = app.live()?;
         let (values, developments) = tokio::try_join!(
-            live.values(tracks, None, None),
+            live.values_page(tracks, None, None, super::live::VALUES_PAGE_SIZE),
             live.developments(tracks, None, 50),
         )?;
         return render(LiveFeed {

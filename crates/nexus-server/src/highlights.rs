@@ -13,7 +13,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, watch};
 
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(30);
@@ -34,8 +34,7 @@ pub(crate) struct CachedHighlights {
 }
 
 type HighlightsSubscription = (
-    Arc<CachedHighlights>,
-    broadcast::Receiver<Arc<CachedHighlights>>,
+    watch::Receiver<(Arc<CachedHighlights>, u64)>,
     watch::Receiver<u64>,
 );
 
@@ -78,7 +77,7 @@ pub struct HighlightsCache {
     empty_dispatched: AtomicBool,
     refresh_guard: Mutex<()>,
     projection_timeout: Duration,
-    tx: broadcast::Sender<Arc<CachedHighlights>>,
+    tx: watch::Sender<(Arc<CachedHighlights>, u64)>,
     sinks: HighlightsSinks,
     sinks_disarmed_owner: AtomicU64,
     sinks_draining: AtomicBool,
@@ -103,8 +102,9 @@ impl HighlightsCache {
     }
 
     fn new(sinks: HighlightsSinks) -> Self {
+        let empty = Arc::new(CachedHighlights::empty().expect("empty snapshot"));
         Self {
-            current: RwLock::new(Arc::new(CachedHighlights::empty().expect("empty snapshot"))),
+            current: RwLock::new(Arc::clone(&empty)),
             initialized: AtomicBool::new(false),
             retry_scheduled: AtomicBool::new(false),
             listener_disconnected: AtomicBool::new(false),
@@ -115,7 +115,7 @@ impl HighlightsCache {
             empty_dispatched: AtomicBool::new(false),
             refresh_guard: Mutex::new(()),
             projection_timeout: PROJECTION_TIMEOUT,
-            tx: broadcast::channel(64).0,
+            tx: watch::channel((empty, 0)).0,
             sinks,
             sinks_disarmed_owner: AtomicU64::new(0),
             sinks_draining: AtomicBool::new(false),
@@ -139,14 +139,9 @@ impl HighlightsCache {
     }
 
     pub(crate) fn subscribe(&self, owner: u64) -> Option<HighlightsSubscription> {
-        let current = self.current.read().expect("highlights read lock");
-        self.is_owner(owner).then(|| {
-            (
-                Arc::clone(&current),
-                self.tx.subscribe(),
-                self.epoch_tx.subscribe(),
-            )
-        })
+        let _current = self.current.read().expect("highlights read lock");
+        self.is_owner(owner)
+            .then(|| (self.tx.subscribe(), self.epoch_tx.subscribe()))
     }
 
     pub(crate) async fn get_or_init(
@@ -275,6 +270,7 @@ impl HighlightsCache {
         self.sinks_disarmed_owner.store(0, Ordering::Release);
         self.initialized.store(false, Ordering::Relaxed);
         *current = Arc::new(CachedHighlights::empty().expect("empty snapshot"));
+        self.tx.send_replace((Arc::clone(current), next_epoch));
         self.epoch_tx.send_replace(next_epoch);
         watcher_id
     }
@@ -287,12 +283,15 @@ impl HighlightsCache {
             }
             let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             self.listener_disconnected.store(true, Ordering::Release);
+            self.epoch_tx.send_replace(next_epoch);
             let empty = if self.is_listener_confirmed() {
                 self.install_empty(&mut current)
             } else {
                 None
             };
-            self.epoch_tx.send_replace(next_epoch);
+            if empty.is_none() {
+                self.tx.send_replace((Arc::clone(&current), next_epoch));
+            }
             self.listener_confirmed.send_replace(Some(false));
             empty
         };
@@ -469,6 +468,12 @@ impl HighlightsCache {
                 Err(error) if retry_on_failure => {
                     // A committed withdrawal may have caused this refresh. Don't keep serving stale data.
                     self.schedule_retry(watcher_id, store, config);
+                    if self.initialized.load(Ordering::Relaxed)
+                        || !self.empty_dispatched.load(Ordering::Acquire)
+                    {
+                        let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                        self.epoch_tx.send_replace(next_epoch);
+                    }
                     (Err(error), self.install_empty(&mut current))
                 }
                 Err(error) => (Err(error), None),
@@ -492,7 +497,8 @@ impl HighlightsCache {
 
     fn install(&self, current: &mut Arc<CachedHighlights>, cache: &Arc<CachedHighlights>) {
         *current = Arc::clone(cache);
-        let _ = self.tx.send(Arc::clone(cache));
+        self.tx
+            .send_replace((Arc::clone(cache), self.epoch.load(Ordering::Acquire)));
     }
 
     fn dispatch(&self, owner: u64, cache: Arc<CachedHighlights>) {
@@ -512,5 +518,40 @@ impl HighlightsCache {
                 .get_or_init(|| SinkDispatch::start(&self.sinks))
                 .send(cache);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscription_coalesces_updates_and_disconnect_invalidates_epoch() {
+        let cache = HighlightsCache::default();
+        let owner = cache.claim_owner().unwrap();
+        assert!(cache.mark_listener_connected(owner));
+        let (mut updates, mut epoch) = cache.subscribe(owner).unwrap();
+        let original_epoch = *epoch.borrow();
+        {
+            let mut current = cache.current.write().unwrap();
+            for name in ["first", "withdrawn"] {
+                let mut snapshot = CachedHighlights::empty().unwrap().snapshot;
+                snapshot.generated_at = name.into();
+                let next = Arc::new(CachedHighlights::new(snapshot).unwrap());
+                cache.initialized.store(true, Ordering::Relaxed);
+                cache.install(&mut current, &next);
+            }
+        }
+        assert_eq!(
+            updates.borrow_and_update().0.snapshot.generated_at,
+            "withdrawn"
+        );
+        cache.fail_closed_disconnected(owner);
+        epoch.changed().await.unwrap();
+        let (latest, latest_epoch) = updates.borrow_and_update().clone();
+        assert!(latest.snapshot.recent.is_empty());
+        assert_ne!(latest_epoch, original_epoch);
+        assert_eq!(latest_epoch, *epoch.borrow());
+        assert!(!updates.has_changed().unwrap());
     }
 }

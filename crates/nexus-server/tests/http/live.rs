@@ -128,7 +128,7 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
     assert_eq!(principal.subject, "test-person");
     let bearer = token(&*store, "writer", "syndb").await;
     let nexus = app_with(
-        store,
+        store.clone(),
         &oidc,
         false,
         config(
@@ -170,6 +170,40 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
                 put_path,
                 Some(&bearer),
                 json!({"values": [value(key, "r1", 0, true)]})
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut typo = value("must-not-publish", "r1", 0, false);
+    typo.as_object_mut().unwrap().remove("is_public");
+    typo["is_publi"] = json!(false);
+    assert_eq!(
+        write(
+            &nexus,
+            Method::PUT,
+            put_path,
+            Some(&bearer),
+            json!({"values": [typo]})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for (field, invalid) in [
+        ("is_publi", json!(false)),
+        ("occurred_at", json!("+10000-01-01T00:00:00Z")),
+    ] {
+        let mut dev = development("must-not-publish");
+        dev[field] = invalid;
+        assert_eq!(
+            write(
+                &nexus,
+                Method::POST,
+                "/api/v1/syndb/developments",
+                Some(&bearer),
+                dev
             )
             .await
             .status(),
@@ -221,6 +255,27 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
     assert_eq!(current["ttl_secs"], 60);
     assert_ne!(current["observed_at"], current["as_of"]);
     assert!(current.get("is_public").is_none());
+    let page = json_body(
+        get(
+            &nexus,
+            &format!("{VALUES}?track=syndb&prefix=other.&limit=1"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(page["values"][0]["key"], "other.numeric");
+    assert_eq!(page["values"].as_array().unwrap().len(), 1);
+    let next = &page["next"];
+    let path = format!(
+        "{VALUES}?track=syndb&prefix=other.&limit=1&after_track={}&after_key={}",
+        next["after_track"].as_str().unwrap(),
+        next["after_key"].as_str().unwrap()
+    );
+    let page = json_body(get(&nexus, &path, None).await).await;
+    assert_eq!(page["values"][0]["key"], "other.rows");
+    assert_eq!(page["values"].as_array().unwrap().len(), 1);
+    assert!(page["next"].is_null());
     let history = json_body(
         get(
             &nexus,
@@ -284,6 +339,7 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
         "text/event-stream"
     );
     let mut withdrawn = response.into_body();
+    assert!(event(&mut withdrawn).await.0.contains("event: checkpoint"));
     let private = json!({"values": [value("index.rows", "r2", 12, false)]});
     assert_eq!(
         json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), private).await).await["upserted"],
@@ -383,6 +439,37 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
     assert!(wire.contains("event: development"));
     assert!(wire.contains(&format!("id: {second_seq}")));
     assert_eq!(data["id"], "release-1");
+
+    let mut legacy = development("legacy");
+    legacy["occurred_at"] = json!("+10000-01-01T00:00:00Z");
+    legacy["title"] = json!("Legacy out-of-range date");
+    store
+        .live()
+        .unwrap()
+        .write(
+            "syndb",
+            Credential::principal(&principal.id),
+            vec![],
+            vec![nexus_server::live::Development {
+                seq: 0,
+                track: "syndb".into(),
+                source_origin: ORIGIN.into(),
+                hop_count: 0,
+                data: serde_json::from_value(legacy).unwrap(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    let rss = get(&nexus, "/syndb/rss.xml", None).await;
+    assert_eq!(rss.status(), StatusCode::OK);
+    let rss = text(rss).await;
+    let legacy = rss
+        .lines()
+        .find(|line| line.contains("Legacy out-of-range date"))
+        .unwrap();
+    assert!(!legacy.contains("<pubDate>"));
+    assert!(rss.contains("<pubDate>"));
 }
 
 #[tokio::test]
@@ -407,6 +494,14 @@ async fn live_stream_reconnects_after_value_notification_gap() {
     let put = "/api/v1/syndb/values";
     let route = format!("{STREAM}?tracks=syndb&keys=index.rows");
     let mut body = get(&nexus, &route, None).await.into_body();
+    let (checkpoint, _) = event(&mut body).await;
+    assert!(checkpoint.contains("event: checkpoint"));
+    let resume = checkpoint
+        .lines()
+        .find_map(|line| line.strip_prefix("id: "))
+        .unwrap();
+    assert_eq!(resume, "0");
+    drop(body);
     let first = json_body(
         write(
             &nexus,
@@ -418,8 +513,16 @@ async fn live_stream_reconnects_after_value_notification_gap() {
         .await,
     )
     .await;
+    let mut body = send(
+        &nexus,
+        request(Method::GET, &route).header("Last-Event-ID", resume),
+        Body::empty(),
+    )
+    .await
+    .into_body();
     let (wire, _) = event(&mut body).await;
     let cursor = first["seq"].as_i64().unwrap();
+    assert!(wire.contains("event: development"));
     assert!(wire.contains(&format!("id: {cursor}\n")));
 
     json_body(
@@ -577,6 +680,7 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
     };
     let stream = format!("{STREAM}?tracks=phemus&keys=audit.moat_metrics.csv");
     let mut updates = get(&nexus, &stream, None).await.into_body();
+    assert!(event(&mut updates).await.0.contains("event: checkpoint"));
     store
         .moderate(
             actor,
@@ -618,6 +722,7 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
             "text/event-stream"
         );
         let mut withdrawn = response.into_body();
+        assert!(event(&mut withdrawn).await.0.contains("event: checkpoint"));
         store
             .moderate(
                 actor,
@@ -706,6 +811,23 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         RateLimit::default(),
     )
     .await;
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/api/v1/beloda/values",
+            json!({"values": [value("local", "r1", 1, true)]}),
+        ),
+        (
+            Method::POST,
+            "/api/v1/beloda/developments",
+            development("local-spoof"),
+        ),
+    ] {
+        assert_eq!(
+            write(&recv, method, path, Some(&peer), body).await.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     let recv_router = recv.clone();
     let a_task = tokio::spawn(async move { axum::serve(a_listener, sender).await.unwrap() });
     let b_task = tokio::spawn(async move { axum::serve(b_listener, recv_router).await.unwrap() });
@@ -724,6 +846,9 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
     )
     .await
     .into_body();
+    for stream in [&mut stream_a, &mut stream_b] {
+        assert!(event(stream).await.0.contains("event: checkpoint"));
+    }
 
     assert!(client.put(format!("{a}/api/v1/syndb/values")).bearer_auth(&writer)
         .json(&json!({"values": [value("index.rows", "r1", 42, true), value("secret", "r1", 99, false)]}))
@@ -862,6 +987,27 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         values: records.values(&beloda, None, None).await.unwrap(),
         developments: records.developments(&beloda, Some(0), 5).await.unwrap(),
     };
+    for collection in ["values", "developments"] {
+        let mut missing = json!(replay);
+        missing[collection][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("is_public");
+        assert_eq!(
+            write(&recv, Method::POST, INGEST, Some(&peer), missing)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut unknown = json!(replay);
+        unknown[collection][0]["is_publi"] = json!(false);
+        assert_eq!(
+            write(&recv, Method::POST, INGEST, Some(&peer), unknown)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let retry =
         json_body(write(&recv, Method::POST, INGEST, Some(&peer), json!(replay)).await).await;
     assert_eq!(
@@ -913,6 +1059,26 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
         StatusCode::FORBIDDEN
     );
 
+    let mut newest = replay.values.remove(0);
+    let mut delayed = newest.clone();
+    delayed.observed_at += chrono::TimeDelta::seconds(1);
+    delayed.data.value = json!(-1);
+    newest.observed_at += chrono::TimeDelta::seconds(2);
+    replay.values = vec![newest.clone()];
+    replay.developments.clear();
+    let history_path = format!("{VALUES}/beloda/{}?history=10", newest.data.key);
+    let before = json_body(get(&recv, &history_path, None).await).await;
+    let receipt =
+        json_body(write(&recv, Method::POST, INGEST, Some(&peer), json!(replay)).await).await;
+    assert_eq!(receipt["unchanged_values"], 1);
+    replay.values = vec![delayed];
+    let receipt =
+        json_body(write(&recv, Method::POST, INGEST, Some(&peer), json!(replay)).await).await;
+    assert_eq!(receipt["unchanged_values"], 1);
+    let after = json_body(get(&recv, &history_path, None).await).await;
+    assert_eq!(after["observed_at"], json!(newest.observed_at));
+    assert_eq!(after["value"], before["value"]);
+    assert_eq!(after["history"], before["history"]);
     let failing = ShipTarget {
         id: "failure-test".into(),
         ..target
@@ -967,4 +1133,20 @@ async fn postgres_live_values_projection_and_pg_notify() {
     stale.last_acked_seq = 8;
     live.save_ship_state(stale).await.unwrap();
     assert_eq!(live.ship_state("peer").await.unwrap().last_acked_seq, 7);
+    let (a, b) = tokio::join!(
+        live.claim_ship_route("peer", "route-a"),
+        peer.live().unwrap().claim_ship_route("peer", "route-b"),
+    );
+    let a = a.unwrap();
+    assert_ne!(a, b.unwrap());
+    let mut reset = live.ship_state("peer").await.unwrap();
+    assert_eq!(reset.last_acked_seq, 0);
+    reset.last_acked_seq = 5;
+    live.save_ship_state(reset).await.unwrap();
+    assert!(
+        live.claim_ship_route("peer", if a { "route-a" } else { "route-b" })
+            .await
+            .unwrap()
+    );
+    assert_eq!(live.ship_state("peer").await.unwrap().last_acked_seq, 5);
 }

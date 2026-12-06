@@ -68,7 +68,7 @@ async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<
             ValueAction::Skip => return Ok(false),
             ValueAction::RefreshObservation => {
                 sqlx::query(
-                    "UPDATE live_values SET as_of=$3, observed_at=$4 WHERE track_id=$1 AND key=$2",
+                    "UPDATE live_values SET as_of=greatest(as_of,$3), observed_at=$4 WHERE track_id=$1 AND key=$2",
                 )
                 .bind(&value.track)
                 .bind(&value.data.key)
@@ -344,6 +344,28 @@ impl LiveStore for PgStore {
         ).bind(tracks).bind(prefix).fetch_all(&self.pool).await?)
     }
 
+    async fn values_page(
+        &self,
+        tracks: &[String],
+        prefix: Option<&str>,
+        after: Option<&ValueKey>,
+        limit: u16,
+    ) -> Result<Vec<LiveValue>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM live_values WHERE is_public AND track_id=ANY($1)
+             AND ($2::text IS NULL OR starts_with(key,$2))
+             AND ($3::text IS NULL OR (track_id COLLATE \"C\", key COLLATE \"C\") > ($3,$4))
+             ORDER BY track_id COLLATE \"C\", key COLLATE \"C\" LIMIT $5",
+        )
+        .bind(tracks)
+        .bind(prefix)
+        .bind(after.map(|k| k.track.as_str()))
+        .bind(after.map(|k| k.key.as_str()))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>> {
         Ok(sqlx::query_as(
             "SELECT h.* FROM live_value_history h JOIN live_values v USING (track_id,key)
@@ -418,7 +440,7 @@ impl LiveStore for PgStore {
             .get_or_try_init(|| async {
                 let mut connection = listen(&self.pool).await?;
                 let pool = self.pool.clone();
-                let events = broadcast::channel(1024).0;
+                let events = broadcast::channel(crate::live::LIVE_EVENT_CAPACITY).0;
                 let tx = events.clone();
                 let task = tokio::spawn(async move {
                     loop {
@@ -474,6 +496,23 @@ impl LiveStore for PgStore {
                     ..Default::default()
                 }),
         )
+    }
+
+    async fn claim_ship_route(&self, id: &str, fingerprint: &str) -> Result<bool> {
+        let claimed = sqlx::query(
+            "INSERT INTO ship_state (target_id, routing_fingerprint, state_version) VALUES ($1, $2, 1)
+             ON CONFLICT (target_id) DO UPDATE SET
+               last_acked_seq = CASE WHEN ship_state.routing_fingerprint IS NULL THEN 0 ELSE ship_state.last_acked_seq END,
+               last_values_digest = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_values_digest END,
+               last_shipped_at = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_shipped_at END,
+               consecutive_failures = CASE WHEN ship_state.routing_fingerprint IS NULL THEN 0 ELSE ship_state.consecutive_failures END,
+               next_attempt_at = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.next_attempt_at END,
+               last_error = CASE WHEN ship_state.routing_fingerprint IS NULL THEN NULL ELSE ship_state.last_error END,
+               state_version = ship_state.state_version + CASE WHEN ship_state.routing_fingerprint IS NULL THEN 1 ELSE 0 END,
+               routing_fingerprint = EXCLUDED.routing_fingerprint
+             WHERE ship_state.routing_fingerprint IS NULL OR ship_state.routing_fingerprint = EXCLUDED.routing_fingerprint",
+        ).bind(id).bind(fingerprint).execute(&self.pool).await?;
+        Ok(claimed.rows_affected() == 1)
     }
 
     async fn save_ship_state(&self, s: ShipState) -> Result<()> {

@@ -12,7 +12,7 @@ pub(super) struct Data {
     developments: BTreeMap<i64, Development>,
     development_ids: HashMap<(String, String), i64>,
     next_seq: i64,
-    ships: HashMap<String, ShipState>,
+    ships: HashMap<String, (ShipState, Option<String>)>,
 }
 
 fn upsert(db: &mut Data, events: &broadcast::Sender<LiveEvent>, value: LiveValue) {
@@ -172,6 +172,33 @@ impl LiveStore for MemoryStore {
         })
     }
 
+    async fn values_page(
+        &self,
+        tracks: &[String],
+        prefix: Option<&str>,
+        after: Option<&ValueKey>,
+        limit: u16,
+    ) -> Result<Vec<LiveValue>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = after.map_or(Unbounded, |k| Excluded((k.track.clone(), k.key.clone())));
+        Ok(self
+            .0
+            .read()
+            .await
+            .live
+            .values
+            .range((start, Unbounded))
+            .map(|(_, v)| v)
+            .filter(|v| {
+                v.data.is_public
+                    && tracks.contains(&v.track)
+                    && prefix.is_none_or(|p| v.data.key.starts_with(p))
+            })
+            .take(usize::from(limit))
+            .cloned()
+            .collect())
+    }
+
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>> {
         let data = self.0.read().await;
         let pair = (key.track.clone(), key.key.clone());
@@ -266,7 +293,7 @@ impl LiveStore for MemoryStore {
                 match value.classify_update(old) {
                     ValueAction::Skip => continue,
                     ValueAction::RefreshObservation => {
-                        old.data.as_of = value.data.as_of;
+                        old.data.as_of = old.data.as_of.max(value.data.as_of);
                         old.observed_at = value.observed_at;
                         if value.data.is_public {
                             let _ = self.3.send(LiveEvent::Value {
@@ -308,20 +335,56 @@ impl LiveStore for MemoryStore {
             .live
             .ships
             .get(id)
-            .cloned()
+            .map(|(state, _)| state.clone())
             .unwrap_or_else(|| ShipState {
                 target_id: id.into(),
                 ..Default::default()
             }))
     }
 
+    async fn claim_ship_route(&self, id: &str, fingerprint: &str) -> Result<bool> {
+        let mut data = self.0.write().await;
+        let (state, route) = data.live.ships.entry(id.into()).or_insert_with(|| {
+            (
+                ShipState {
+                    target_id: id.into(),
+                    ..Default::default()
+                },
+                None,
+            )
+        });
+        if let Some(route) = route {
+            return Ok(route == fingerprint);
+        }
+        *state = ShipState {
+            target_id: id.into(),
+            state_version: state.state_version + 1,
+            ..Default::default()
+        };
+        *route = Some(fingerprint.into());
+        Ok(true)
+    }
+
     async fn save_ship_state(&self, mut state: ShipState) -> Result<()> {
         let mut data = self.0.write().await;
-        if data.live.ships.get(&state.target_id).is_none_or(|old| {
-            old.state_version == state.state_version && old.last_acked_seq <= state.last_acked_seq
-        }) {
+        if data
+            .live
+            .ships
+            .get(&state.target_id)
+            .is_none_or(|(old, _)| {
+                old.state_version == state.state_version
+                    && old.last_acked_seq <= state.last_acked_seq
+            })
+        {
             state.state_version += 1;
-            data.live.ships.insert(state.target_id.clone(), state);
+            let route = data
+                .live
+                .ships
+                .get_mut(&state.target_id)
+                .and_then(|(_, route)| route.take());
+            data.live
+                .ships
+                .insert(state.target_id.clone(), (state, route));
         }
         Ok(())
     }

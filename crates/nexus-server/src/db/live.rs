@@ -18,6 +18,14 @@ pub trait LiveStore: Send + Sync {
         prefix: Option<&str>,
     ) -> Result<Vec<LiveValue>>;
 
+    async fn values_page(
+        &self,
+        tracks: &[String],
+        prefix: Option<&str>,
+        after: Option<&ValueKey>,
+        limit: u16,
+    ) -> Result<Vec<LiveValue>>;
+
     async fn history(&self, key: &ValueKey, limit: i64) -> Result<Vec<ValueHistory>>;
 
     /// With a cursor, read forward; without one, read the newest records first.
@@ -42,5 +50,7 @@ pub trait LiveStore: Send + Sync {
     async fn project_publications(&self, track: &TrackConfig, origin: &str) -> Result<()>;
 
     async fn ship_state(&self, id: &str) -> Result<ShipState>;
+    /// Atomically bind an ID to a route, resetting any unbound legacy state.
+    async fn claim_ship_route(&self, id: &str, fingerprint: &str) -> Result<bool>;
     async fn save_ship_state(&self, state: ShipState) -> Result<()>;
 }

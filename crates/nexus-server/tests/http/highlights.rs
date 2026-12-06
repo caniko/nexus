@@ -2021,7 +2021,12 @@ fn empty_nexus_listen_env_uses_default_address_in_cli() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_nexus-server"))
         .env_clear()
         .env("NEXUS_LISTEN", "")
-        .args(["serve", "--memory"])
+        .args([
+            "serve",
+            "--memory",
+            "--public-url",
+            "https://nexus.example.test",
+        ])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

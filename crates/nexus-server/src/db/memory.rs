@@ -20,7 +20,7 @@ impl Default for MemoryStore {
             Default::default(),
             Mutex::new(()),
             tokio::sync::broadcast::channel(1).0,
-            tokio::sync::broadcast::channel(1024).0,
+            tokio::sync::broadcast::channel(crate::live::LIVE_EVENT_CAPACITY).0,
         )
     }
 }

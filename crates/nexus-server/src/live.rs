@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const BATCH_LIMIT: usize = 256;
+pub(crate) const LIVE_EVENT_CAPACITY: usize = 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,7 @@ fn yes() -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ValueInput {
     pub key: String,
     #[sqlx(rename = "value_json")]
@@ -39,6 +41,7 @@ pub struct ValueInput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
 pub struct LiveValue {
     #[serde(rename = "track")]
     #[sqlx(rename = "track_id")]
@@ -113,7 +116,9 @@ impl LiveValue {
             && new.ttl_secs == old_data.ttl_secs
             && new.is_public == old_data.is_public;
         if same_content {
-            if new.as_of.timestamp_micros() > old_data.as_of.timestamp_micros() {
+            if new.as_of > old_data.as_of
+                || (self.hop_count > 0 && self.observed_at > old.observed_at)
+            {
                 ValueAction::RefreshObservation
             } else {
                 ValueAction::Skip
@@ -145,6 +150,7 @@ impl From<&LiveValue> for ValueHistory {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
 pub struct DevelopmentInput {
     pub id: String,
     pub kind: String,
@@ -163,6 +169,7 @@ pub struct DevelopmentInput {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
 pub struct Development {
     pub seq: i64,
     #[sqlx(rename = "track_id")]
@@ -244,7 +251,7 @@ pub(crate) fn valid_development(development: &DevelopmentInput) -> bool {
         && development.summary.len() <= 8192
         && !development.summary.contains('\0')
         && valid_url(&development.canonical_url)
-        && development.occurred_at.year() >= 1
+        && (1..=9999).contains(&development.occurred_at.year())
         && development.tags.len() <= 64
         && development.tags.iter().all(|tag| text(tag, 128))
         && safe_json(&development.payload)

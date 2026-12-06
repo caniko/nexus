@@ -26,6 +26,31 @@ pub async fn ship_once(
     target: &ShipTarget,
     force: bool,
 ) -> Result<()> {
+    let remote = nexus_core::endpoint(&target.remote_url, true)?;
+    ensure!(
+        remote.origin().ascii_serialization() != local_origin,
+        "ship target points to this instance"
+    );
+    let mut tracks = target.tracks.clone();
+    tracks.sort();
+    tracks.dedup();
+    let mapping: Vec<_> = tracks
+        .iter()
+        .map(|track| (track, target.remote_track(track)))
+        .collect();
+    let fingerprint = sha256(&serde_json::to_vec(&(
+        "ship-route-v1",
+        local_origin,
+        remote.as_str().trim_end_matches('/'),
+        mapping,
+        target.include_live_values,
+        target.include_developments,
+        target.target_track.is_some() && target.tracks.len() > 1,
+    ))?);
+    ensure!(
+        store.claim_ship_route(&target.id, &fingerprint).await?,
+        "ship target routing changed; use a new target ID"
+    );
     let mut state = store.ship_state(&target.id).await?;
     if !force && state.next_attempt_at.is_some_and(|at| at > Utc::now()) {
         return Ok(());
@@ -352,7 +377,53 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::MemoryStore;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn route_claim_resets_legacy_state_and_rejects_changes() {
+        let store = MemoryStore::default();
+        let mut legacy = store.ship_state("peer").await.unwrap();
+        legacy.last_acked_seq = 42;
+        legacy.last_values_digest = Some("old".into());
+        store.save_ship_state(legacy.clone()).await.unwrap();
+        let client = client().unwrap();
+        let mut target: ShipTarget = serde_json::from_value(json!({
+            "id": "peer", "remote_url": "https://example.com", "token_file": "/unused",
+            "tracks": ["b", "a"], "include_live_values": false, "include_developments": false
+        }))
+        .unwrap();
+        ship_once(&store, &client, "https://local.example", &target, true)
+            .await
+            .unwrap();
+        let state = store.ship_state("peer").await.unwrap();
+        assert_eq!(state.last_acked_seq, 0);
+        assert_eq!(state.last_values_digest, None);
+        store.save_ship_state(legacy).await.unwrap();
+        assert_eq!(store.ship_state("peer").await.unwrap().last_acked_seq, 0);
+        target.tracks.reverse();
+        ship_once(&store, &client, "https://local.example", &target, true)
+            .await
+            .unwrap();
+        target.remote_url = "https://other.example".into();
+        assert!(
+            ship_once(&store, &client, "https://local.example", &target, true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("new target ID")
+        );
+    }
+
+    #[tokio::test]
+    async fn competing_routes_cannot_both_claim_an_id() {
+        let store = MemoryStore::default();
+        let (a, b) = tokio::join!(
+            store.claim_ship_route("peer", "a"),
+            store.claim_ship_route("peer", "b")
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+    }
 
     #[test]
     fn record_depth_matches_ingest_parser_limit() {
