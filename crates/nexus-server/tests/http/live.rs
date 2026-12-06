@@ -273,10 +273,27 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
         .status(),
         StatusCode::BAD_REQUEST
     );
+    let response = get(
+        &nexus,
+        &format!("{STREAM}?tracks=syndb&keys=index.rows"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let mut withdrawn = response.into_body();
     let private = json!({"values": [value("index.rows", "r2", 12, false)]});
     assert_eq!(
         json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), private).await).await["upserted"],
         1
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), withdrawn.frame())
+            .await
+            .expect("withdrawn value did not close the SSE stream")
+            .is_none()
     );
     assert_eq!(
         get(&nexus, &format!("{VALUES}/syndb/index.rows"), None)

@@ -21,7 +21,7 @@ fn upsert(db: &mut Data, events: &broadcast::Sender<LiveEvent>, value: LiveValue
         .entry(key.clone())
         .or_default()
         .push((value.data.is_public, (&value).into()));
-    if value.data.is_public {
+    if value.data.is_public || db.values.get(&key).is_some_and(|old| old.data.is_public) {
         let _ = events.send(LiveEvent::Value {
             track: key.0.clone(),
             key: key.1.clone(),

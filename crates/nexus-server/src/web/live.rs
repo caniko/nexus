@@ -244,19 +244,21 @@ impl Subscription {
                         continue;
                     }
                     let pair = ValueKey { track, key };
-                    if let Some(value) = self
+                    let Some(value) = self
                         .app
                         .live()?
                         .values(&self.tracks, Some(&[pair]), None)
                         .await?
                         .pop()
-                    {
-                        let event = Event::default()
-                            .event("value_updated")
-                            .json_data(value.dto(Utc::now()))
-                            .map_err(Error::internal)?;
-                        return Ok(Some((event, self)));
-                    }
+                    else {
+                        // The public value was withdrawn; refresh the snapshot on reconnect.
+                        return Ok(None);
+                    };
+                    let event = Event::default()
+                        .event("value_updated")
+                        .json_data(value.dto(Utc::now()))
+                        .map_err(Error::internal)?;
+                    return Ok(Some((event, self)));
                 }
             }
         }
