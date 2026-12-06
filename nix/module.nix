@@ -149,7 +149,7 @@ in {
     settings = mkOption {
       type = toml.type;
       default = {};
-      description = "Nexus TOML settings. Do not put secrets here because the file is stored in the Nix store.";
+      description = "Nexus TOML settings, including ship_targets and accepted_peers as lists of attribute sets. Use token_file paths for shipping credentials; never put token contents here because the file is stored in the Nix store.";
     };
     otlpEndpoint = mkOption {
       type = types.nullOr types.str;

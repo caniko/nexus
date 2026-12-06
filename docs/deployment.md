@@ -97,6 +97,53 @@ If clients need separate quotas, configure them at the ingress.
 Before opening ingress, verify that `/readyz` succeeds locally and through
 HTTPS, login works, and a restricted upload succeeds and remains private.
 
+## Live feeds and peer shipping
+
+Set `kind = "live-feed"` on a track for a public values and developments page.
+Writers use `PUT /api/v1/{track}/values` with a `values` array and
+`POST /api/v1/{track}/developments` for news or releases. Values are public by
+default; set `is_public = false` for private records. Use a new `revision` when
+a measurement changes or when re-observing it should renew its expiry.
+Audit metric tables appear as `audit.<table-path>` keys, and published review
+counts appear under `impact.`.
+
+Read current data at `/api/public/v1/values` and developments at
+`/api/public/v1/developments`. The SSE endpoint `/api/public/v1/stream` accepts
+comma-separated `tracks` and `keys`. Reconnect with `Last-Event-ID` to replay
+developments. Value notifications carry the then-current value, not a replay;
+refresh the values endpoint after reconnecting.
+
+On the receiver, provision a managed workload token named `syndb` scoped to
+`beloda`, without a subject restriction. The token name must match the peer
+ID. Register the sender's public origin on the receiver:
+
+```toml
+[[accepted_peers]]
+id = "syndb"
+origin = "https://syndb.example.org"
+allowed_tracks = ["beloda"]
+```
+
+On the sender, point `token_file` to a runtime file readable by Nexus. Put
+only the path in settings, not the token. For example:
+
+```toml
+[[ship_targets]]
+id = "beloda"
+remote_url = "https://beloda.example.org"
+token_file = "/run/nexus-secrets/beloda-token"
+tracks = ["syndb", "signals"]
+target_track = "beloda"
+```
+
+In NixOS, set `services.nexus.settings.accepted_peers` and
+`services.nexus.settings.ship_targets` to lists of the same attribute sets.
+When multiple tracks map to one track, Nexus prefixes each key with its
+original track ID, such as `syndb.index.rows`. The server polls in the
+background; use `nexus-server ship --target beloda` to try immediately using
+the same database and config. Shipping does not retract data already delivered
+to another instance.
+
 ## Managed workload tokens
 
 Use `services.nexus.workloadTokens.<name>.tracks` to provision upload

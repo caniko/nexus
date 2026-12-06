@@ -1,11 +1,21 @@
+mod highlights;
 mod impact;
+mod live;
 mod memory;
 mod pg;
+mod projection;
 
+pub use live::{LiveStore, LiveWrite};
 pub use memory::MemoryStore;
 pub use pg::PgStore;
 
 pub const WORKLOAD_PRINCIPAL_ISSUER: &str = "urn:nexus:workload";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightsInvalidation {
+    Refresh,
+    Disconnected,
+}
 
 use async_trait::async_trait;
 #[cfg(feature = "brick-audit")]
@@ -17,12 +27,13 @@ use nexus_core::ReviewBundle;
 #[cfg(feature = "brick-disclosure")]
 use nexus_core::feedback::{FeedbackRecord, Timers};
 use nexus_core::{
-    TrackConfig, TrackKind,
+    HighlightsSnapshot, TrackConfig, TrackKind,
     json::{MAX_MANIFEST_BYTES, canonical_json_bytes_limit},
     sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 
 fn items(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or(&[])
@@ -178,6 +189,7 @@ impl<'a> Credential<'a> {
 pub struct PublicationApproval<'a> {
     pub dandiset_meta_sha256: Option<&'a str>,
     pub hold_override: Option<&'a str>, // administrator's reason
+    pub live_origin: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -206,7 +218,7 @@ pub struct Token {
 }
 
 impl Token {
-    fn is_managed(&self) -> bool {
+    pub(crate) fn is_managed(&self) -> bool {
         self.managed_name.is_some() && self.managed_output_path.is_some()
     }
 }
@@ -215,11 +227,6 @@ pub(crate) fn permits(list: Option<&[String]>, value: Option<&str>) -> bool {
     list.is_none_or(|list| value.is_some_and(|value| list.iter().any(|item| item == value)))
 }
 
-#[cfg(any(
-    feature = "brick-subject-review",
-    feature = "brick-audit",
-    feature = "brick-disclosure"
-))]
 impl Token {
     fn check_scope(&self, track_id: &str, subject: Option<&str>) -> Result<()> {
         if !permits(self.track_scope.as_deref(), Some(track_id))
@@ -292,7 +299,9 @@ impl Package {
     ) -> Result<(&str, &nexus_core::Upload, &[nexus_core::bundle::Artifact])> {
         match self {
             #[cfg(feature = "brick-subject-review")]
-            Self::Review(r) if kind != TrackKind::Audit => Ok((&r.id, &r.upload, &r.review.files)),
+            Self::Review(r) if matches!(kind, TrackKind::Dandi | TrackKind::SubjectReview) => {
+                Ok((&r.id, &r.upload, &r.review.files))
+            }
             #[cfg(feature = "brick-audit")]
             Self::Audit(p) if kind == TrackKind::Audit => Ok((&p.id, &p.upload, &p.manifest.files)),
             _ => Err(StoreError::Conflict),
@@ -338,7 +347,7 @@ fn approve_snapshot(metadata: Option<String>, expected: Option<&str>) -> Result<
 }
 
 #[cfg(feature = "brick-disclosure")]
-fn active_hold(status: Option<&str>, timers: Timers, now: i64) -> bool {
+pub(crate) fn active_hold(status: Option<&str>, timers: Timers, now: i64) -> bool {
     status == Some("drafted")
         || (matches!(
             status,
@@ -415,19 +424,35 @@ pub trait TokenReconcileSession: Send {
 
 #[async_trait]
 pub trait NexusStore: Send + Sync {
+    fn live(&self) -> Option<&dyn LiveStore> {
+        None
+    }
+
     async fn ready(&self) -> Result<()>;
     async fn principal_by_subject(&self, issuer: &str, subject: &str) -> Result<Option<Principal>>;
     async fn principal(&self, id: &str) -> Result<Option<Principal>>;
     async fn provision_principal(&self, id: &str, issuer: &str, subject: &str)
     -> Result<Principal>;
     async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
+    async fn enable_principal(&self, actor: Credential<'_>, id: &str) -> Result<()>;
+    async fn list_principals(&self) -> Result<Vec<Principal>>;
     async fn create_session(&self, value: Session, now: i64) -> Result<()>;
     async fn session(&self, id: &str) -> Result<Option<Session>>;
     async fn delete_session(&self, id: &str) -> Result<()>;
     async fn create_token(&self, actor: Credential<'_>, token: Token) -> Result<()>;
     async fn token(&self, id: &str) -> Result<Option<Token>>;
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>>;
-    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
+    async fn all_tokens(&self) -> Result<Vec<Token>>;
+    async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
+        self.revoke_token(actor, id, now, false).await
+    }
+    async fn revoke_token(
+        &self,
+        actor: Credential<'_>,
+        id: &str,
+        now: i64,
+        admin: bool,
+    ) -> Result<()>;
     async fn begin_token_reconciliation(&self) -> Result<Box<dyn TokenReconcileSession + '_>>;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
     async fn put(
@@ -493,6 +518,12 @@ pub trait NexusStore: Send + Sync {
         dandiset: Option<&str>,
         public_only: bool,
     ) -> Result<Vec<Value>>;
+    #[cfg(feature = "brick-disclosure")]
+    async fn feedback_record(
+        &self,
+        track: &TrackConfig,
+        id: &str,
+    ) -> Result<Option<(String, Value)>>;
     async fn public_results(
         &self,
         track: &TrackConfig,
@@ -509,4 +540,12 @@ pub trait NexusStore: Send + Sync {
             .await
     }
     async fn public_impact(&self, track: &TrackConfig) -> Result<Value>;
+    fn highlights_invalidations(&self) -> tokio::sync::mpsc::Receiver<HighlightsInvalidation>;
+
+    async fn public_highlights(
+        &self,
+        tracks: &[TrackConfig],
+        public_origin: &str,
+        timeout: Duration,
+    ) -> Result<HighlightsSnapshot>;
 }

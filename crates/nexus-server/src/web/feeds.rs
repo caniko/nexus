@@ -138,7 +138,39 @@ pub async fn llms(State(app): State<App>) -> Result<Response> {
         let slug = &track.id;
         writeln!(out, "\n## {}\n\n{}\n\n- [Ledger]({origin}/{slug})\n- [Atom]({origin}/{slug}/feed.xml) · [RSS]({origin}/{slug}/rss.xml)",
             markdown_text(&track.title), markdown_text(&track.description)).unwrap();
-        if track.kind != TrackKind::Audit {
+        if track.kind == TrackKind::LiveFeed {
+            if !app.is_static() {
+                for (label, endpoint) in [
+                    ("Values JSON", format!("values?track={slug}")),
+                    ("Developments JSON", format!("developments?track={slug}")),
+                    ("Event stream", format!("stream?tracks={slug}")),
+                ] {
+                    writeln!(out, "- [{label}]({origin}/api/public/v1/{endpoint})").unwrap();
+                }
+            }
+            let developments = app
+                .live()?
+                .developments(std::slice::from_ref(slug), None, 50)
+                .await?;
+            if !developments.is_empty() {
+                writeln!(out, "\n### Recent developments\n").unwrap();
+            }
+            for item in developments {
+                let url = nexus_core::endpoint(&item.data.canonical_url, true)
+                    .map_err(Error::internal)?
+                    .as_str()
+                    .replace('\\', "%5C");
+                writeln!(
+                    out,
+                    "- [{}](<{url}>) · {}",
+                    markdown_text(&item.data.title),
+                    markdown_text(&item.data.summary),
+                )
+                .unwrap();
+            }
+            continue;
+        }
+        if matches!(track.kind, TrackKind::Dandi | TrackKind::SubjectReview) {
             for file in ["results.tsv", "results.spreadsheet.tsv", "impact.json"] {
                 writeln!(out, "- [{file}]({origin}/{slug}/data/{file})").unwrap();
             }
@@ -173,6 +205,15 @@ fn publication(entry: &Entry) -> Option<DateTime<Utc>> {
         .and_then(|epoch| DateTime::from_timestamp(epoch, 0))
 }
 
+struct FeedEntry {
+    date: DateTime<Utc>,
+    track: String,
+    id: String,
+    url: String,
+    title: String,
+    attribution: Option<(String, String)>,
+}
+
 async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Response> {
     let site = &app.config().site;
     let title = xml(track.map_or(&site.title, |t| &t.title));
@@ -181,21 +222,55 @@ async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Respo
     let dir = track.map_or_else(String::new, |t| format!("/{}", t.id));
     let home = format!("{origin}{dir}{}", if dir.is_empty() { "/" } else { "" });
     let mut entries = Vec::new();
+    let mut live_tracks = Vec::new();
     for t in enabled(app).filter(|t| track.is_none_or(|chosen| chosen.id == t.id)) {
+        if t.kind == TrackKind::LiveFeed {
+            live_tracks.push(t.id.clone());
+            continue;
+        }
         entries.extend(
             app.store
                 .entries(t, true, None)
                 .await?
                 .into_iter()
-                .filter_map(|entry| publication(&entry).map(|date| (date, t, entry))),
+                .filter_map(|entry| {
+                    let date = publication(&entry)?;
+                    let url = format!("{origin}{}", entry_path(t, &entry.id));
+                    Some(FeedEntry {
+                        date,
+                        track: t.id.clone(),
+                        id: url.clone(),
+                        url,
+                        title: xml(&entry_title(t, &entry)),
+                        attribution: None,
+                    })
+                }),
         );
     }
+    if !live_tracks.is_empty() {
+        for entry in app.live()?.developments(&live_tracks, None, 100).await? {
+            entries.push(FeedEntry {
+                date: entry.data.occurred_at,
+                track: entry.track,
+                id: format!(
+                    "{origin}/api/public/v1/developments?since_seq={}&amp;limit=1",
+                    entry.seq - 1
+                ),
+                url: xml(&entry.data.canonical_url),
+                title: xml(&entry.data.title),
+                attribution: Some((xml(&entry.source_origin), xml(&entry.data.summary))),
+            });
+        }
+    }
     entries.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.id.cmp(&b.1.id))
-            .then_with(|| a.2.id.cmp(&b.2.id))
+        b.date
+            .cmp(&a.date)
+            .then_with(|| a.track.cmp(&b.track))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    let updated = entries.first().map_or(DateTime::UNIX_EPOCH, |item| item.0);
+    let updated = entries
+        .first()
+        .map_or(DateTime::UNIX_EPOCH, |item| item.date);
     let atom_date = |date: DateTime<Utc>| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut out = if rss {
         format!(
@@ -209,14 +284,37 @@ async fn feed(app: &App, track: Option<&TrackConfig>, rss: bool) -> Result<Respo
             xml(&site.org_name)
         )
     };
-    for (date, track, entry) in entries {
-        let url = format!("{origin}{}", entry_path(track, &entry.id));
-        let title = xml(&entry_title(track, &entry));
+    for FeedEntry {
+        date,
+        id,
+        url,
+        title,
+        attribution,
+        ..
+    } in entries
+    {
         if rss {
-            writeln!(out, "<item><title>{title}</title><link>{url}</link><guid>{url}</guid><pubDate>{}</pubDate></item>", date.to_rfc2822()).unwrap();
+            let guid_attr = if attribution.is_some() {
+                " isPermaLink=\"false\""
+            } else {
+                ""
+            };
+            write!(out, "<item><title>{title}</title><link>{url}</link><guid{guid_attr}>{id}</guid><pubDate>{}</pubDate>", date.to_rfc2822()).unwrap();
+            if let Some((source, summary)) = attribution {
+                write!(
+                    out,
+                    "<source url=\"{source}\">{source}</source><description>{summary}</description>"
+                )
+                .unwrap();
+            }
+            out.push_str("</item>\n");
         } else {
-            writeln!(out, "<entry><title>{title}</title><id>{url}</id><link href=\"{url}\"/><updated>{}</updated><published>{}</published></entry>",
+            write!(out, "<entry><title>{title}</title><id>{id}</id><link href=\"{url}\"/><updated>{}</updated><published>{}</published>",
                 atom_date(date), atom_date(date)).unwrap();
+            if let Some((source, summary)) = attribution {
+                write!(out, "<author><name>{source}</name><uri>{source}</uri></author><summary>{summary}</summary>").unwrap();
+            }
+            out.push_str("</entry>\n");
         }
     }
     out.push_str(if rss {

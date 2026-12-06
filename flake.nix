@@ -56,6 +56,15 @@
         default = server;
         nexus = cli;
         nexus-server = server;
+        nexus-oci = pkgs.dockerTools.buildLayeredImage {
+          name = "nexus";
+          contents = [server pkgs.cacert pkgs.tzdata];
+          config = {
+            Entrypoint = ["/bin/nexus-server"];
+            Cmd = ["serve" "--listen" "0.0.0.0:8780"];
+            ExposedPorts."8780/tcp" = {};
+          };
+        };
         nexus-upload = upload;
         nexus-cli = cli;
       };

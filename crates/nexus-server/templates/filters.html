@@ -1,10 +1,12 @@
 {% if !page.static_mode %}
 <form method="get" class="filters" action="/{{ track.id }}">
   <label>Search <input type="search" name="q" value="{{ query.q }}"></label>
+  {% if statuses.len() > 1 %}
   <label>Status <select name="status">
     <option value="">All statuses</option>
     {% for status in statuses %}<option value="{{ status }}"{% if query.status.eq_ignore_ascii_case(status) %} selected{% endif %}>{{ status }}</option>{% endfor %}
   </select></label>
+  {% endif %}
   <label>Sort <select name="sort">
     <option value="">Default order</option>
     <option value="title"{% if query.sort == "title" %} selected{% endif %}>Title A–Z</option>

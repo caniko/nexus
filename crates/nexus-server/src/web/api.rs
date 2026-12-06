@@ -53,7 +53,8 @@ mod track_routes {
     #[cfg(any(
         feature = "brick-subject-review",
         feature = "brick-audit",
-        feature = "brick-dandi"
+        feature = "brick-dandi",
+        feature = "brick-disclosure"
     ))]
     use serde_json::Value;
     #[cfg(any(feature = "brick-subject-review", feature = "brick-audit"))]
@@ -271,6 +272,32 @@ mod track_routes {
     }
 
     #[cfg(feature = "brick-disclosure")]
+    pub async fn feedback_get(
+        State(app): State<App>,
+        Path((slug, id)): Path<(String, String)>,
+        headers: HeaderMap,
+    ) -> Result<Json<Value>> {
+        let browser = app
+            .auth()?
+            .browser(&headers)
+            .await?
+            .ok_or(Error::Unauthorized)?;
+        if !browser.reviewer() {
+            return Err(Error::Forbidden);
+        }
+        let track = app.disclosure_track(&slug)?;
+        if id.contains('\0') {
+            return Err(Error::NotFound);
+        }
+        let (_, doc) = app
+            .store
+            .feedback_record(track, &id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        Ok(Json(doc))
+    }
+
+    #[cfg(feature = "brick-disclosure")]
     pub async fn feedback(
         State(app): State<App>,
         Path((slug, id)): Path<(String, String)>,
@@ -301,6 +328,8 @@ mod track_routes {
             .store
             .put_feedback(actor.credential(), track, record, timers, doc)
             .await?;
+        app.project_live_track(track).await?;
+        app.refresh_highlights_after_write().await;
         Ok(receipt_status(created))
     }
 }

@@ -1,0 +1,1099 @@
+use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use http_body_util::BodyExt;
+use nexus_core::{
+    NexusConfig, TrackKind,
+    config::{AcceptedPeer, ShipTarget},
+};
+use nexus_server::{
+    db::WORKLOAD_PRINCIPAL_ISSUER,
+    federation::{client as ship_client, ship_once},
+    live::Ingest,
+    web::{RateLimit, router},
+};
+use std::time::Duration;
+use tokio::net::TcpListener;
+
+const VALUES: &str = "/api/public/v1/values";
+const DEVELOPMENTS: &str = "/api/public/v1/developments";
+const STREAM: &str = "/api/public/v1/stream";
+const INGEST: &str = "/api/v1/federation/ingest";
+const ORIGIN: &str = "https://nexus.example";
+
+fn config(origin: &str, tracks: Vec<nexus_core::TrackConfig>) -> NexusConfig {
+    let mut config = NexusConfig {
+        tracks,
+        ..Default::default()
+    };
+    config.site.public_origin = origin.into();
+    config
+}
+
+fn value(key: &str, revision: &str, value: i64, public: bool) -> Value {
+    json!({
+        "key": key, "revision": revision, "value": value, "value_type": "number",
+        "as_of": "2023-01-02T03:04:05.123456789Z", "ttl_secs": 60, "is_public": public,
+        "label": "Records", "unit": "rows", "source_url": "https://source.example/dataset",
+        "provenance": {"method": "query"},
+    })
+}
+
+fn development(id: &str) -> Value {
+    json!({
+        "id": id, "kind": "release", "title": "New <release>", "summary": "Public release notes",
+        "canonical_url": "https://canonical.example/releases/1", "occurred_at": "2026-07-01T04:05:06Z",
+        "tags": ["release", "data"], "payload": {"version": 1},
+    })
+}
+
+async fn token(store: &dyn NexusStore, name: &str, target: &str) -> String {
+    let principal = store
+        .provision_principal(
+            &format!("principal-{name}"),
+            WORKLOAD_PRINCIPAL_ISSUER,
+            &format!("workload:{name}"),
+        )
+        .await
+        .unwrap();
+    let mut bytes = [0; 48];
+    getrandom::fill(&mut bytes).unwrap();
+    let id = hex::encode(&bytes[..16]);
+    let secret = URL_SAFE_NO_PAD.encode(&bytes[16..]);
+    store
+        .create_token(
+            Credential::principal(&principal.id),
+            Token {
+                id: id.clone(),
+                principal_id: principal.id.clone(),
+                digest: sha256(secret.as_bytes()),
+                scopes: vec!["reviews:write".into()],
+                track_scope: Some(vec![target.into()]),
+                subject_allowlist: None,
+                expires_at: None,
+                revoked_at: None,
+                managed_name: None,
+                managed_output_path: None,
+                managed_cleaned_at: None,
+                managed_reader_gid: None,
+            },
+        )
+        .await
+        .unwrap();
+    format!("nxs_{id}_{secret}")
+}
+
+async fn write(
+    nexus: &Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> axum::response::Response {
+    let mut req = request(method, path).header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    send(nexus, req, body.to_string()).await
+}
+
+async fn json_body(response: axum::response::Response) -> Value {
+    let status = response.status();
+    let content = text(response).await;
+    assert_eq!(status, StatusCode::OK, "{content}");
+    serde_json::from_str(&content).unwrap()
+}
+
+async fn event(body: &mut Body) -> (String, Value) {
+    let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("timed out waiting for live event")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let text = std::str::from_utf8(&frame).unwrap();
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    (text.to_owned(), serde_json::from_str(data).unwrap())
+}
+
+async fn values_contract(store: Arc<dyn NexusStore>) {
+    let (oidc, _) = mock_oidc().await;
+    let principal = store
+        .provision_principal("live-oidc", &oidc.issuer, "test-person")
+        .await
+        .unwrap();
+    assert_eq!(principal.subject, "test-person");
+    let bearer = token(&*store, "writer", "syndb").await;
+    let mut disabled = track("disabled", TrackKind::LiveFeed, false);
+    disabled.enabled = false;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(
+            ORIGIN,
+            vec![
+                track("syndb", TrackKind::LiveFeed, false),
+                track("other", TrackKind::LiveFeed, false),
+                disabled,
+            ],
+        ),
+        RateLimit::default(),
+    )
+    .await;
+    let put_path = "/api/v1/syndb/values";
+    let first = json!({"values": [value("index.rows", "r1", 10, true)], "emit_development": true,
+        "development_title": "Index updated", "development_summary": "10 rows"});
+    assert_eq!(
+        write(&nexus, Method::PUT, put_path, None, first.clone())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        write(
+            &nexus,
+            Method::PUT,
+            "/api/v1/other/values",
+            Some(&bearer),
+            first.clone()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    for key in ["path/key", "UPPER", ""] {
+        assert_eq!(
+            write(
+                &nexus,
+                Method::PUT,
+                put_path,
+                Some(&bearer),
+                json!({"values": [value(key, "r1", 0, true)]})
+            )
+            .await
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut future_development = development("far-future");
+    future_development["occurred_at"] = json!("+10000-01-01T00:00:00Z");
+    assert_eq!(
+        write(
+            &nexus,
+            Method::POST,
+            "/api/v1/syndb/developments",
+            Some(&bearer),
+            future_development
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut future_value = value("index.rows", "r1", 0, true);
+    future_value["as_of"] = json!("+10000-01-01T00:00:00Z");
+    assert_eq!(
+        write(
+            &nexus,
+            Method::PUT,
+            put_path,
+            Some(&bearer),
+            json!({"values": [future_value]})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let receipt =
+        json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), first.clone()).await).await;
+    assert_eq!(receipt["upserted"], 1);
+    let first_seq = receipt["development_seq"].as_i64().unwrap();
+    let numeric = json!({"values": [value("other.numeric", "r1", 10, true)]}).to_string();
+    for (number, expected) in [("1e3", Some(1)), ("1e3", Some(0)), ("1e1000000", None)] {
+        let response = send(
+            &nexus,
+            request(Method::PUT, put_path)
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::CONTENT_TYPE, "application/json"),
+            numeric.replace("\"value\":10", &format!("\"value\":{number}")),
+        )
+        .await;
+        if let Some(upserted) = expected {
+            assert_eq!(json_body(response).await["upserted"], upserted);
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+    let retry = json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), first).await).await;
+    assert_eq!(
+        retry,
+        json!({"upserted": 0, "unchanged": 1, "development_seq": null})
+    );
+
+    let jwt = oidc.jwt(|_| {});
+    let changed = json!({"values": [value("index.rows", "r2", 12, true), value("index.secret", "r1", 9, false), value("other.rows", "r1", 5, true)]});
+    assert_eq!(
+        json_body(write(&nexus, Method::PUT, put_path, Some(&jwt), changed).await).await["upserted"],
+        3
+    );
+    let list =
+        json_body(get(&nexus, &format!("{VALUES}?track=syndb&prefix=index."), None).await).await;
+    assert_eq!(list["schema_version"], 1);
+    assert_eq!(list["origin"], ORIGIN);
+    assert_eq!(list["values"].as_array().unwrap().len(), 1);
+    let current = &list["values"][0];
+    assert_eq!(current["value"], 12);
+    assert_eq!(current["source_origin"], ORIGIN);
+    assert_eq!(current["stale"], true);
+    assert_eq!(current["provenance"]["method"], "query");
+    assert_eq!(current["ttl_secs"], 60);
+    assert_ne!(current["observed_at"], current["as_of"]);
+    assert!(current.get("is_public").is_none());
+    let history = json_body(
+        get(
+            &nexus,
+            &format!("{VALUES}/syndb/index.rows?history=10"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(history["history"].as_array().unwrap().len(), 2);
+    assert_eq!(history["history"][0]["revision"], "r2");
+    assert_eq!(history["history"][1]["value"], 10);
+    assert_eq!(
+        get(
+            &nexus,
+            &format!("{VALUES}/syndb/index.secret?history=10"),
+            None
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let pair = |key| json!({"track": "syndb", "key": key});
+    let cors_origin = nexus_core::ALLOWED_HIGHLIGHTS_ORIGINS[0];
+    let batch_path = format!("{VALUES}/batch");
+    let batched = send(
+        &nexus,
+        request(Method::POST, &batch_path)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::CONTENT_TYPE, "application/json"),
+        json!({"keys": [
+            pair("other.rows"), pair("index.secret"), pair("index.rows"), pair("not-found"),
+            pair("other.rows"), pair("index.secret"),
+        ]})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        batched.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    let batched = json_body(batched).await;
+    let keys: Vec<_> = batched["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["other.rows", "index.rows"]);
+    assert_eq!(
+        batched["missing"],
+        json!([pair("index.secret"), pair("not-found")])
+    );
+    for track in ["disabled", "unknown"] {
+        let response = send(
+            &nexus,
+            request(Method::POST, &batch_path)
+                .header(header::ORIGIN, cors_origin)
+                .header(header::CONTENT_TYPE, "application/json"),
+            json!({"keys": [{"track": track, "key": "index.rows"}]}).to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            cors_origin
+        );
+    }
+    let preflight = send(
+        &nexus,
+        request(Method::OPTIONS, &batch_path)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_METHODS],
+        "POST, OPTIONS"
+    );
+    assert_eq!(
+        preflight.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "Content-Type"
+    );
+    assert_eq!(
+        write(
+            &nexus,
+            Method::POST,
+            &format!("{VALUES}/batch"),
+            None,
+            json!({"keys": vec![pair("index.rows"); 257]})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let private = json!({"values": [value("index.rows", "r2", 12, false)]});
+    assert_eq!(
+        json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), private).await).await["upserted"],
+        1
+    );
+    assert_eq!(
+        get(&nexus, &format!("{VALUES}/syndb/index.rows"), None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let public = json!({"values": [value("index.rows", "r3", 15, true)]});
+    assert_eq!(
+        write(&nexus, Method::PUT, put_path, Some(&bearer), public)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let history = json_body(
+        get(
+            &nexus,
+            &format!("{VALUES}/syndb/index.rows?history=10"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        history["history"].as_array().unwrap().len(),
+        3,
+        "private revision must not enter public history"
+    );
+
+    let post = "/api/v1/syndb/developments";
+    let created = json_body(
+        write(
+            &nexus,
+            Method::POST,
+            post,
+            Some(&bearer),
+            development("release-1"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(created["created"], true);
+    let second_seq = created["seq"].as_i64().unwrap();
+    let duplicate = json_body(
+        write(
+            &nexus,
+            Method::POST,
+            post,
+            Some(&bearer),
+            development("release-1"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(duplicate, json!({"seq": second_seq, "created": false}));
+    let route = format!("{DEVELOPMENTS}?track=syndb&limit=1");
+    let page = get(&nexus, &route, None).await;
+    let etag = page.headers()[header::ETAG].clone();
+    let first_page = json_body(page).await;
+    assert_eq!(first_page["next_seq"], first_seq);
+    let next = json_body(get(&nexus, &format!("{route}&since_seq={first_seq}"), None).await).await;
+    assert_eq!(next["next_seq"], second_seq);
+    assert_eq!(next["developments"][0]["tags"], json!(["release", "data"]));
+    let not_modified = send(
+        &nexus,
+        request(Method::GET, &route)
+            .header(header::ORIGIN, cors_origin)
+            .header(header::IF_NONE_MATCH, etag),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        not_modified.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    assert_eq!(
+        not_modified.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+        "ETag"
+    );
+    for (origin, status) in [
+        (cors_origin, StatusCode::NO_CONTENT),
+        ("https://not-allowlisted.example", StatusCode::FORBIDDEN),
+    ] {
+        let response = send(
+            &nexus,
+            request(Method::OPTIONS, STREAM)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "last-event-id"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .map(|value| value.to_str().unwrap()),
+            (status == StatusCode::NO_CONTENT).then_some("If-None-Match, Last-Event-ID"),
+        );
+    }
+
+    for path in [
+        VALUES,
+        &format!("{VALUES}/syndb/index.rows"),
+        DEVELOPMENTS,
+        STREAM,
+    ] {
+        for origin in [cors_origin, "https://not-allowlisted.example"] {
+            let response = send(
+                &nexus,
+                request(Method::GET, path).header(header::ORIGIN, origin),
+                Body::empty(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .map(|value| value.to_str().unwrap()),
+                (origin == cors_origin).then_some(cors_origin),
+            );
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .any(|value| value == "Origin")
+            );
+        }
+    }
+
+    let sse = send(
+        &nexus,
+        request(Method::GET, &format!("{STREAM}?tracks=&keys=index.rows"))
+            .header(header::ORIGIN, cors_origin)
+            .header("Last-Event-ID", first_seq),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(sse.status(), StatusCode::OK);
+    assert_eq!(
+        sse.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        cors_origin
+    );
+    assert_eq!(sse.headers()[header::CONTENT_TYPE], "text/event-stream");
+    let (wire, data) = event(&mut sse.into_body()).await;
+    assert!(wire.contains("event: development"));
+    assert!(wire.contains(&format!("id: {second_seq}")));
+    assert_eq!(data["id"], "release-1");
+}
+
+#[tokio::test]
+async fn withdrawn_public_value_closes_matching_streams() {
+    let (oidc, _) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let bearer = token(&*store, "writer", "syndb").await;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(ORIGIN, vec![track("syndb", TrackKind::LiveFeed, false)]),
+        RateLimit::default(),
+    )
+    .await;
+    let path = "/api/v1/syndb/values";
+    assert!(
+        write(
+            &nexus,
+            Method::PUT,
+            path,
+            Some(&bearer),
+            json!({"values": [value("index.rows", "r1", 10, true)]})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    let mut stream = get(
+        &nexus,
+        &format!("{STREAM}?tracks=syndb&keys=index.rows"),
+        None,
+    )
+    .await
+    .into_body();
+    assert!(
+        write(
+            &nexus,
+            Method::PUT,
+            path,
+            Some(&bearer),
+            json!({"values": [value("index.rows", "r1", 10, false)]})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame())
+        .await
+        .expect("timed out waiting for the withdrawn value to close the stream");
+    assert!(
+        frame.is_none(),
+        "stream should close instead of keeping a withdrawn value"
+    );
+}
+
+#[tokio::test]
+async fn live_feed_web_method_machine_index_and_rss_use_public_developments() {
+    let (oidc, _) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let bearer = token(&*store, "writer", "syndb").await;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(ORIGIN, vec![track("syndb", TrackKind::LiveFeed, false)]),
+        RateLimit::default(),
+    )
+    .await;
+    let mut private = development("private-release");
+    private["is_public"] = json!(false);
+    private["title"] = json!("Private release");
+    for item in [development("release-1"), private] {
+        assert_eq!(
+            write(
+                &nexus,
+                Method::POST,
+                "/api/v1/syndb/developments",
+                Some(&bearer),
+                item
+            )
+            .await
+            .status(),
+            StatusCode::OK,
+        );
+    }
+    for path in ["/syndb/method", "/method"] {
+        let method = text(get(&nexus, path, None).await).await;
+        assert!(method.contains("Live Feed contract"));
+        assert!(!method.contains("Audit packages"));
+        assert!(!method.contains("Verify a record"));
+    }
+    let home = text(get(&nexus, "/syndb", None).await).await;
+    assert!(home.contains("href=\"/syndb/method\""));
+    let index = text(get(&nexus, "/llms.txt", None).await).await;
+    for endpoint in [
+        "/api/public/v1/values?track=syndb",
+        "/api/public/v1/developments?track=syndb",
+        "/api/public/v1/stream?tracks=syndb",
+    ] {
+        assert!(home.contains(&format!("href=\"{endpoint}\"")));
+        assert!(index.contains(&format!("({ORIGIN}{endpoint})")));
+    }
+    assert!(index.contains("## Recent developments"));
+    assert!(index.contains(r"[New \<release\>](<https://canonical.example/releases/1>)"));
+    assert!(index.contains("Public release notes"));
+    assert!(!index.contains("Private release"));
+    let rss = text(get(&nexus, "/syndb/rss.xml", None).await).await;
+    assert!(rss.contains(&format!(
+        "<guid isPermaLink=\"false\">{ORIGIN}/api/public/v1/developments?since_seq=0&amp;limit=1</guid>"
+    )));
+    assert!(!rss.contains("Private release"));
+}
+
+#[tokio::test]
+async fn live_value_history_batch_staleness_development_pagination_and_sse_replay() {
+    values_contract(Arc::new(MemoryStore::default())).await;
+}
+
+async fn projection_contract(store: Arc<dyn NexusStore>) {
+    let (oidc, _) = mock_oidc().await;
+    let mut audit = track("phemus", TrackKind::Audit, false);
+    audit.metric_tables.push("moat_metrics.csv".into());
+    let reviews = [
+        track("dandi", TrackKind::Dandi, false),
+        track("subjects", TrackKind::SubjectReview, false),
+    ];
+    let config = config(
+        ORIGIN,
+        vec![audit.clone(), reviews[0].clone(), reviews[1].clone()],
+    );
+    let principal = store
+        .provision_principal("projector", &oidc.issuer, "projector")
+        .await
+        .unwrap();
+    let actor = Credential::principal(&principal.id);
+    let mut audit_ids = Vec::new();
+    for (count, time) in [(7, 100), (12, 200)] {
+        let mut upload = audit_fixture();
+        let name = "moat_metrics.csv";
+        let bytes = format!("metric,value\nrules,{count}\n").into_bytes();
+        let artifact = json!({"path": name, "kind": "metrics_csv", "sha256": sha256(&bytes), "size_bytes": bytes.len()});
+        upload.files.insert(name.into(), bytes);
+        upload.doc["files"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, artifact);
+        let id = id(&upload.doc);
+        let bundle =
+            AuditBundle::validate_for_track(&audit.audit_spec().unwrap(), &id, upload).unwrap();
+        store
+            .put(actor, &audit, Package::Audit(bundle))
+            .await
+            .unwrap();
+        store
+            .moderate(
+                actor,
+                &audit,
+                &id,
+                Action::Publish,
+                time,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        audit_ids.push(id);
+    }
+    for review in &reviews {
+        let upload = review_fixture("000123");
+        let id = id(&upload.doc);
+        let bundle = ReviewBundle::validate(&id, upload).unwrap();
+        store
+            .put(actor, review, Package::Review(bundle))
+            .await
+            .unwrap();
+        for action in [Action::Accept, Action::Publish] {
+            store
+                .moderate(actor, review, &id, action, 250, Default::default())
+                .await
+                .unwrap();
+        }
+    }
+    let app = configured_app(store.clone(), &oidc, false, config, RateLimit::default()).await;
+    app.initialize_live().await.unwrap();
+    app.initialize_live().await.unwrap();
+    let nexus = router(app);
+    let audit_path = format!("{VALUES}/phemus/audit.moat_metrics.csv?history=5");
+    let first = json_body(get(&nexus, &audit_path, None).await).await;
+    assert_eq!(first["value"]["rows"][0], json!(["rules", "12"]));
+    assert_eq!(first["history"].as_array().unwrap().len(), 1);
+    let devs = json_body(get(&nexus, &format!("{DEVELOPMENTS}?track=phemus"), None).await).await;
+    assert_eq!(devs["developments"].as_array().unwrap().len(), 1);
+    assert_eq!(devs["developments"][0]["kind"], "publication_projection");
+    for review in &reviews {
+        let score =
+            json_body(get(&nexus, &format!("/{}/data/impact.json", review.id), None).await).await;
+        let impact = json_body(
+            get(
+                &nexus,
+                &format!("{VALUES}/{}/impact.assets_reviewed", review.id),
+                None,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(impact["value"], score["assets_reviewed"]);
+        assert!(impact["value"].as_u64().unwrap() > 0);
+    }
+    let approval = || PublicationApproval {
+        live_origin: Some(ORIGIN),
+        ..Default::default()
+    };
+    store
+        .moderate(
+            actor,
+            &audit,
+            &audit_ids[1],
+            Action::Unpublish,
+            300,
+            approval(),
+        )
+        .await
+        .unwrap();
+    let fallback = json_body(get(&nexus, &audit_path, None).await).await;
+    assert_eq!(fallback["value"]["rows"][0], json!(["rules", "7"]));
+    assert_eq!(
+        fallback["history"].as_array().unwrap().len(),
+        1,
+        "withdrawn value must not appear in history"
+    );
+    let mut stream = get(
+        &nexus,
+        &format!("{STREAM}?tracks=phemus&keys=audit.moat_metrics.csv"),
+        None,
+    )
+    .await
+    .into_body();
+    store
+        .moderate(
+            actor,
+            &audit,
+            &audit_ids[0],
+            Action::Unpublish,
+            301,
+            approval(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&nexus, &audit_path, None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame())
+        .await
+        .expect("timed out waiting for the deleted projection value to close the stream");
+    assert!(
+        frame.is_none(),
+        "stream should close instead of keeping a deleted projection value"
+    );
+}
+
+#[tokio::test]
+async fn live_publication_projections_restore_latest_audit_and_use_review_impact() {
+    projection_contract(Arc::new(MemoryStore::default())).await;
+}
+
+#[tokio::test]
+async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
+    let (oidc, _) = mock_oidc().await;
+    let a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = format!("http://{}", a_listener.local_addr().unwrap());
+    let b = format!("http://{}", b_listener.local_addr().unwrap());
+    let source = Arc::new(MemoryStore::default());
+    let receiver = Arc::new(MemoryStore::default());
+    let writer = token(&*source, "source-writer", "syndb").await;
+    let peer = token(&*receiver, "syndb", "beloda").await;
+    let wrong = token(&*receiver, "not-syndb", "beloda").await;
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("peer-token");
+    std::fs::write(&token_file, format!("{peer}\n")).unwrap();
+    let target = ShipTarget {
+        id: "beloda".into(),
+        remote_url: b.clone(),
+        token_file: token_file.clone(),
+        tracks: vec!["syndb".into(), "signals".into()],
+        target_track: Some("beloda".into()),
+        target_track_prefix: None,
+        include_live_values: true,
+        include_developments: true,
+        poll_interval_secs: 30,
+        max_batch_size: 1,
+    };
+    let mut sender_config = config(
+        &a,
+        vec![
+            track("syndb", TrackKind::LiveFeed, false),
+            track("signals", TrackKind::LiveFeed, false),
+        ],
+    );
+    sender_config.ship_targets.push(target.clone());
+    let mut receiver_config = config(&b, vec![track("beloda", TrackKind::LiveFeed, false)]);
+    receiver_config.accepted_peers.push(AcceptedPeer {
+        id: "syndb".into(),
+        origin: a.clone(),
+        allowed_tracks: vec!["beloda".into()],
+        max_hops: 1,
+        allow_private: false,
+    });
+    let sender = app_with(
+        source.clone(),
+        &oidc,
+        false,
+        sender_config,
+        RateLimit::default(),
+    )
+    .await;
+    let recv = app_with(
+        receiver.clone(),
+        &oidc,
+        false,
+        receiver_config,
+        RateLimit::default(),
+    )
+    .await;
+    let recv_router = recv.clone();
+    let a_task = tokio::spawn(async move { axum::serve(a_listener, sender).await.unwrap() });
+    let b_task = tokio::spawn(async move { axum::serve(b_listener, recv_router).await.unwrap() });
+    let client = ship_client().unwrap();
+    let mut stream_a = get(
+        &recv,
+        &format!("{STREAM}?tracks=beloda&keys=syndb.index.rows"),
+        None,
+    )
+    .await
+    .into_body();
+    let mut stream_b = get(
+        &recv,
+        &format!("{STREAM}?tracks=beloda&keys=syndb.index.rows"),
+        None,
+    )
+    .await
+    .into_body();
+
+    assert!(client.put(format!("{a}/api/v1/syndb/values")).bearer_auth(&writer)
+        .json(&json!({"values": [value("index.rows", "r1", 42, true), value("secret", "r1", 99, false)]}))
+        .send().await.unwrap().status().is_success());
+    let overlong_after_prefix = "k".repeat(123);
+    assert!(
+        client
+            .put(format!("{a}/api/v1/syndb/values"))
+            .bearer_auth(&writer)
+            .json(&json!({"values": [value(&overlong_after_prefix, "r1", 99, true)]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let writer_signals = token(&*source, "signals-writer", "signals").await;
+    assert!(
+        client
+            .put(format!("{a}/api/v1/signals/values"))
+            .bearer_auth(&writer_signals)
+            .json(&json!({"values": [value("index.rows", "s1", 5, true)]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert!(
+        client
+            .post(format!("{a}/api/v1/syndb/developments"))
+            .bearer_auth(&writer)
+            .json(&development("shipped-1"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let live = source.live().unwrap();
+    ship_once(live, &client, &a, &target, false).await.unwrap();
+    let state = live.ship_state("beloda").await.unwrap();
+    assert_eq!(state.last_acked_seq, 1);
+    assert!(state.last_values_digest.is_some());
+    assert!(state.last_shipped_at.is_some());
+    for stream in [&mut stream_a, &mut stream_b] {
+        let (wire, data) = event(stream).await;
+        assert!(wire.contains("event: value_updated"));
+        assert_eq!(data["track"], "beloda");
+        assert_eq!(data["key"], "syndb.index.rows");
+        assert_eq!(data["source_origin"], a);
+        let (wire, data) = event(stream).await;
+        assert!(wire.contains("event: development"));
+        assert_eq!(data["id"], "shipped-1");
+        assert_eq!(data["hop_count"], 1);
+        assert_eq!(data["source_origin"], a);
+    }
+    let published = json_body(get(&recv, &format!("{VALUES}?track=beloda"), None).await).await;
+    assert_eq!(published["values"].as_array().unwrap().len(), 2);
+    assert_eq!(published["values"][0]["key"], "signals.index.rows");
+    assert!(!published.to_string().contains("secret"));
+    let html = text(get(&recv, "/beloda", None).await).await;
+    assert!(
+        html.contains(&a) && html.contains("syndb.index.rows") && !html.contains("New <release>")
+    );
+    let atom = text(get(&recv, "/feed.xml", None).await).await;
+    assert!(atom.contains(&format!("<name>{a}</name>")) && atom.contains("New &lt;release&gt;"));
+    ship_once(live, &client, &a, &target, false).await.unwrap();
+    assert_eq!(
+        live.ship_state("beloda").await.unwrap().last_shipped_at,
+        state.last_shipped_at
+    );
+
+    // Refreshing `as_of` on an unchanged value updates freshness locally and on the peer
+    // without adding a duplicate history entry or emitting a new development.
+    let refreshed_as_of = chrono::DateTime::from_timestamp_micros(
+        (chrono::Utc::now() + chrono::TimeDelta::seconds(30)).timestamp_micros(),
+    )
+    .unwrap();
+    let mut refreshed = value("index.rows", "r1", 42, true);
+    refreshed["as_of"] = json!(refreshed_as_of);
+    let refresh_resp: Value = client
+        .put(format!("{a}/api/v1/syndb/values"))
+        .bearer_auth(&writer)
+        .json(&json!({
+            "values": [refreshed],
+            "emit_development": true,
+            "development_title": "Should not emit",
+            "development_summary": "Unchanged value refresh"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refresh_resp["upserted"], 0);
+    assert_eq!(refresh_resp["unchanged"], 1);
+    assert!(refresh_resp["development_seq"].is_null());
+    ship_once(live, &client, &a, &target, false).await.unwrap();
+    let (wire, data) = event(&mut stream_a).await;
+    assert!(wire.contains("event: value_updated"));
+    assert_eq!(data["track"], "beloda");
+    assert_eq!(data["key"], "syndb.index.rows");
+    assert_eq!(
+        data["as_of"].as_str().unwrap(),
+        refreshed_as_of.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    );
+    let refreshed_remote = json_body(
+        get(
+            &recv,
+            &format!("{VALUES}/beloda/syndb.index.rows?history=5"),
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        refreshed_remote["as_of"].as_str().unwrap(),
+        refreshed_as_of.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    );
+    assert_eq!(refreshed_remote["history"].as_array().unwrap().len(), 1);
+    let devs_after_refresh =
+        json_body(get(&recv, &format!("{DEVELOPMENTS}?track=beloda"), None).await).await;
+    assert_eq!(
+        devs_after_refresh["developments"].as_array().unwrap().len(),
+        1
+    );
+
+    let records = receiver.live().unwrap();
+    let beloda = ["beloda".into()];
+    let mut replay = Ingest {
+        source_origin: a.clone(),
+        target_track: "beloda".into(),
+        values: records.values(&beloda, None, None).await.unwrap(),
+        developments: records.developments(&beloda, Some(0), 5).await.unwrap(),
+    };
+    let retry =
+        json_body(write(&recv, Method::POST, INGEST, Some(&peer), json!(replay)).await).await;
+    assert_eq!(
+        retry,
+        json!({"accepted_values": 0, "unchanged_values": 2, "accepted_developments": 0,
+        "duplicate_developments": 1, "highest_remote_seq": 1})
+    );
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, None, json!(replay))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, Some(&wrong), json!(replay))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    replay.source_origin = "https://unlisted.example".into();
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, Some(&peer), json!(replay))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    replay.source_origin.clone_from(&a);
+    replay.values[0].data.is_public = false;
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, Some(&peer), json!(replay))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    replay.values[0].data.is_public = true;
+    replay.developments[0].hop_count = 2;
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, Some(&peer), json!(replay))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    replay.developments[0].hop_count = 1;
+    replay.developments[0].source_origin.clone_from(&b);
+    assert_eq!(
+        write(&recv, Method::POST, INGEST, Some(&peer), json!(replay))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let failing = ShipTarget {
+        id: "failure-test".into(),
+        ..target
+    };
+    std::fs::write(&token_file, &wrong).unwrap();
+    assert!(ship_once(live, &client, &a, &failing, false).await.is_err());
+    let failure = live.ship_state(&failing.id).await.unwrap();
+    assert_eq!(failure.consecutive_failures, 1);
+    assert_eq!(failure.last_acked_seq, 0);
+    assert!(failure.next_attempt_at.unwrap() > chrono::Utc::now());
+    assert!(failure.last_error.unwrap().contains("403"));
+    ship_once(live, &client, &a, &failing, false).await.unwrap();
+    assert_eq!(
+        live.ship_state(&failing.id)
+            .await
+            .unwrap()
+            .consecutive_failures,
+        1
+    );
+    std::fs::write(&token_file, &peer).unwrap();
+    ship_once(live, &client, &a, &failing, true).await.unwrap();
+    assert_eq!(
+        live.ship_state(&failing.id)
+            .await
+            .unwrap()
+            .consecutive_failures,
+        0
+    );
+    a_task.abort();
+    b_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database in NEXUS_TEST_DATABASE_URL"]
+async fn postgres_live_values_projection_and_pg_notify() {
+    let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
+    let store = Arc::new(PgStore::connect(&url).await.unwrap());
+    store.migrate().await.unwrap();
+    let peer = PgStore::connect(&url).await.unwrap();
+    let mut events = peer.live().unwrap().subscribe().await.unwrap();
+    values_contract(store.clone()).await;
+    assert!(
+        matches!(tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap(),
+        nexus_server::live::LiveEvent::Value { track, key } if track == "syndb" && key == "index.rows")
+    );
+    projection_contract(store.clone()).await;
+    let live = store.live().unwrap();
+    let mut state = live.ship_state("peer").await.unwrap();
+    let mut stale = state.clone();
+    state.last_acked_seq = 7;
+    live.save_ship_state(state).await.unwrap();
+    stale.last_acked_seq = 8;
+    live.save_ship_state(stale).await.unwrap();
+    assert_eq!(live.ship_state("peer").await.unwrap().last_acked_seq, 7);
+}

@@ -32,7 +32,9 @@ pub struct Mock {
     pub exchange_count: AtomicUsize,
     pub jwks_count: AtomicUsize,
     pub device_polls: AtomicUsize,
+    pub alternate_uploader: AtomicBool,
     pub ordinary_browser: AtomicBool,
+    pub alternate_reviewer: AtomicBool,
     pub nonce: Mutex<Option<(String, String)>>,
 }
 
@@ -79,14 +81,18 @@ async fn exchange(
         assert_eq!(form["client_id"], "nexus-upload");
         assert_eq!(form["device_code"], "mock-device-secret");
         s.device_polls.fetch_add(1, Ordering::Relaxed);
+        let token = s.jwt(|claims| {
+            if s.alternate_uploader.load(Ordering::Relaxed) {
+                claims["sub"] = json!("second-uploader");
+            }
+        });
         return (
             StatusCode::OK,
-            Json(json!({"access_token":s.jwt(|_|{}),"token_type":"Bearer","expires_in":300})),
+            Json(json!({"access_token":token,"token_type":"Bearer","expires_in":300})),
         );
     }
     assert_eq!(form["grant_type"], "authorization_code");
     assert_eq!(form["client_id"], "nexus-web");
-    assert_eq!(form["code"], "mock-web-code");
     s.exchange_count.fetch_add(1, Ordering::Relaxed);
     let guard = s.nonce.lock().unwrap();
     let (nonce, challenge) = guard.as_ref().unwrap();
@@ -94,6 +100,13 @@ async fn exchange(
         &URL_SAFE_NO_PAD.encode(Sha256::digest(form["code_verifier"].as_bytes())),
         challenge
     );
+    if form["code"] == "exchange-failure" {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"server_error"})),
+        );
+    }
+    assert_eq!(form["code"], "mock-web-code");
     let id = s.jwt(|c| {
         c["aud"] = json!("nexus-web");
         c["azp"] = json!("nexus-web");
@@ -103,6 +116,9 @@ async fn exchange(
             c["sub"] = json!("ordinary-person");
             c["groups"] = json!([]);
         } else {
+            if s.alternate_reviewer.load(Ordering::Relaxed) {
+                c["sub"] = json!("alternate-reviewer");
+            }
             c["groups"] = json!(["nexus-reviewers"]);
         }
     });
@@ -127,7 +143,9 @@ pub async fn mock_oidc() -> (Arc<Mock>, JoinHandle<()>) {
         exchange_count: AtomicUsize::new(0),
         jwks_count: AtomicUsize::new(0),
         device_polls: AtomicUsize::new(0),
+        alternate_uploader: AtomicBool::new(false),
         ordinary_browser: AtomicBool::new(false),
+        alternate_reviewer: AtomicBool::new(false),
         nonce: Mutex::new(None),
     });
     let handler = Router::new()

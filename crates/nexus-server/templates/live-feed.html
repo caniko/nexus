@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="crumb"><a href="/">Overview</a> / Live feed</p>
+<h1>{{ track.title }}</h1>
+<p class="lede">{{ track.description }}</p>
+<p class="links"><a href="/{{ track.id }}/method">Method</a> · {% if !page.static_mode %}<a href="/api/public/v1/values?track={{ track.id }}">Values JSON</a> · <a href="/api/public/v1/developments?track={{ track.id }}">Developments JSON</a> · <a href="/api/public/v1/stream?tracks={{ track.id }}">Event stream</a> · {% endif %}<a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+<h2>Live values</h2>
+<div class="scroll" tabindex="0" role="region" aria-label="Public live values">
+  <table class="ledger">
+    <thead><tr><th scope="col">Key</th><th scope="col">Value</th><th scope="col">As of</th><th scope="col">Source</th></tr></thead>
+    <tbody>{% for item in values %}
+      <tr><th scope="row">{% if !page.static_mode %}<a href="/api/public/v1/values/{{ track.id }}/{{ item.data.key }}">{{ item.data.key }}</a>{% else %}{{ item.data.key }}{% endif %}{% if let Some(label) = item.data.label %}<br>{{ label }}{% endif %}</th>
+      <td><code>{{ item.data.value }}</code>{% if let Some(unit) = item.data.unit %} {{ unit }}{% endif %}</td>
+      <td><time datetime="{{ item.data.as_of.to_rfc3339() }}">{{ item.data.as_of.to_rfc3339() }}</time></td>
+      <td>{% if let Some(url) = item.data.source_url %}<a href="{{ url }}">{{ item.source_origin }}</a>{% else %}{{ item.source_origin }}{% endif %}</td></tr>
+    {% else %}<tr><td colspan="4">No public values yet.</td></tr>{% endfor %}</tbody>
+  </table>
+</div>
+<h2>Recent developments</h2>
+<ul>{% for item in developments %}
+  <li><a href="{{ item.data.canonical_url }}">{{ item.data.title }}</a> · <time datetime="{{ item.data.occurred_at.to_rfc3339() }}">{{ item.data.occurred_at.to_rfc3339() }}</time> · {{ item.source_origin }}{% if !item.data.summary.is_empty() %}<p>{{ item.data.summary }}</p>{% endif %}</li>
+{% else %}<li>No public developments yet.</li>{% endfor %}</ul>
+{% endblock %}

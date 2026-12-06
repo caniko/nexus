@@ -3,6 +3,12 @@
 <p class="crumb"><a href="/">Overview</a> / <a href="/{{ track.id }}">{{ track.short_title }}</a>
 {% if let Some(dataset) = dandiset_id %} / <a href="/{{ track.id }}/{{ subject_route }}/{{ dataset }}">{{ label }} {{ dataset }}</a>{% endif %}</p>
 <h1>{{ title }}</h1>
+{% if let Some(review) = superseded_by %}
+<p class="aside"><strong>Superseded by</strong> <a class="hash" href="/{{ track.id }}/reviews/{{ review }}">{{ review }}</a></p>
+{% endif %}
+{% if page.reviewer %}
+<p class="aside" aria-label="Reviewer status">Moderation: <span class="tag">{{ moderation_state }}</span> · <a href="/admin/{{ track.id }}">Back to reviewer console</a></p>
+{% endif %}
 <div class="cardrow tartan-responsive-grid">
   <div class="mini tartan-surface"><span class="eyebrow">Publication</span><br><span class="tag {% if status == "Published" %}pass{% else %}marginal{% endif %}">{{ status }}</span></div>
   <div class="mini tartan-surface"><span class="eyebrow">Artifacts</span><br><span class="num">{{ artifacts.len() }}</span></div>
@@ -16,12 +22,34 @@
 <h2>Provenance</h2>
 <dl class="kv"><dt>SHA-256</dt><dd><code class="hash">{{ id }}</code></dd>
   {% for (label, value) in provenance %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
+  {% if let Some((review, visible)) = supersedes %}<dt>Supersedes</dt><dd>{% if *visible %}<a class="hash" href="/{{ track.id }}/reviews/{{ review }}">{{ review }}</a>{% else %}<code class="hash">{{ review }}</code>{% endif %}</dd>{% endif %}
 </dl>
+{% if !contributor.is_empty() %}
+<h3>Contributor</h3>
+<dl class="kv">{% for (label, value) in contributor %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+{% endif %}
 <p class="aside">To verify the manifest or its artifacts, follow the <a href="/{{ track.id }}/method">track methodology</a>. The digest identifies this record; it is not an endorsement of every result.</p>
 <section aria-label="Report" class="report">{{ report|safe }}</section>
 {% if !findings.is_empty() || !assets.is_empty() %}
 <h2>QC findings</h2>
 {% include "clauses.html" %}
+{% endif %}
+{% if !improvements.is_empty() %}
+<h2>Improvements</h2>
+<ul>
+  {% for item in improvements %}
+  <li><strong>{{ item.kind }}</strong> · <code>{{ item.id }}</code>
+    {{ item.description|safe }}
+    {% if !item.addresses.is_empty() %}
+    <p>Addresses findings: {% for id in item.addresses %}<a href="#finding-{{ id }}">{{ id }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</p>
+    {% endif %}
+    {% if !item.details.is_empty() %}
+    <dl class="kv">{% for (label, value) in item.details %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+    {% endif %}
+    {% if let Some((path, hash)) = item.deliverable %}<p>Deliverable: <a download="{{ path }}" href="/{{ track.id }}/artifacts/{{ hash }}">{{ path }}</a></p>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
 {% endif %}
 {% if !assets.is_empty() %}
 <h2>Asset QC and curation</h2>

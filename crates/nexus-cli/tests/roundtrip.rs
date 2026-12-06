@@ -5,6 +5,11 @@
 )]
 mod fixtures;
 
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode},
+    routing::{get, put},
+};
 use nexus_core::{NexusConfig, TrackKind, canonical_json_bytes, feedback::FeedbackRecord};
 use nexus_server::db::{Credential, MemoryStore, NexusStore};
 use serde_json::json;
@@ -53,6 +58,104 @@ fn write_bundle(dir: &Path, manifest: &str, bundle: nexus_core::Upload) {
 }
 
 #[tokio::test]
+async fn explicit_token_file_accepts_private_raw_and_json_credentials() {
+    let router = Router::new().route(
+        "/api/v1/whoami",
+        get(|headers: HeaderMap| async move {
+            if headers["authorization"] == "Bearer nxs_workload_fixture" {
+                (StatusCode::OK, r#"{"principal":"workload"}"#)
+            } else {
+                (StatusCode::UNAUTHORIZED, "")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("token");
+    let args = vec![
+        "whoami".into(),
+        "--remote".into(),
+        origin,
+        "--token-file".into(),
+        token.to_str().unwrap().into(),
+    ];
+    fs::write(&token, "nxs_workload_fixture\r\n").unwrap();
+    for mode in [0o400, 0o440, 0o600, 0o640, 0o444, 0o660] {
+        fs::set_permissions(&token, fs::Permissions::from_mode(mode)).unwrap();
+        let output = run(args.clone()).await;
+        if matches!(mode, 0o444 | 0o660) {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("explicit token file"));
+        } else {
+            assert!(
+                output.status.success(),
+                "mode {mode:o}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("workload"));
+        }
+    }
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        &token,
+        " \r\n{\"access_token\":\"nxs_workload_fixture\",\"expires_at\":null}\n",
+    )
+    .unwrap();
+    assert!(run(args).await.status.success());
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_errors_include_only_a_bounded_single_line_of_body() {
+    let failure = || async {
+        (
+            StatusCode::CONFLICT,
+            format!(
+                " \r\npolicy\t rejected\x1b  upload {}\nHIDDEN",
+                "x".repeat(4096)
+            ),
+        )
+    };
+    let router = Router::new()
+        .route("/api/v1/whoami", get(failure))
+        .route("/api/v1/reviews/reviews/{id}", put(failure));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("token");
+    fs::write(&token, "nxs_workload_fixture").unwrap();
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+    let bundle = root.path().join("bundle");
+    write_bundle(&bundle, "review.json", fixtures::review_fixture("000123"));
+    for mut args in [
+        vec!["whoami".into()],
+        vec!["upload-review".into(), bundle.to_str().unwrap().into()],
+    ] {
+        args.extend([
+            "--remote".into(),
+            origin.clone(),
+            "--token-file".into(),
+            token.to_str().unwrap().into(),
+        ]);
+        let output = run(args).await;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let (_, detail) = stderr
+            .split_once("409 Conflict: ")
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let detail = detail.trim_end();
+        assert!(detail.starts_with("policy rejected upload "));
+        assert!(!detail.contains(char::is_control));
+        assert!(!detail.contains("HIDDEN"));
+        assert!(detail.len() <= 4096);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn device_login_and_cli_upload_to_server() {
     let (oidc, provider) = fixtures::mock_oidc().await;
     let store = Arc::new(MemoryStore::default());
@@ -63,7 +166,11 @@ async fn device_login_and_cli_upload_to_server() {
     let reviews = fixtures::track("dataset-review", TrackKind::Dandi, true);
     let audits = fixtures::track("quality-audit", TrackKind::Audit, false);
     let config = NexusConfig {
-        tracks: vec![reviews.clone(), audits.clone()],
+        tracks: vec![
+            fixtures::track("signals", TrackKind::LiveFeed, false),
+            reviews.clone(),
+            audits.clone(),
+        ],
         ..NexusConfig::default()
     };
     let router = fixtures::app_with(store.clone(), &oidc, false, config, Default::default()).await;
@@ -308,6 +415,13 @@ public_origin = {origin:?}
 cname = "nexus.example.org"
 {issuer}
 [[tracks]]
+id = "signals"
+kind = "live-feed"
+title = "Signals"
+short_title = "Signals"
+description = "Live updates"
+
+[[tracks]]
 id = "dataset-review"
 kind = "dandi"
 title = "Dataset review"
@@ -369,6 +483,29 @@ async fn verify_detects_tampered_artifacts() {
     }
 }
 
+#[tokio::test]
+async fn explicitly_named_live_feed_rejects_bundle_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let config = write_config(root.path(), "https://nexus.example.org", None);
+    for command in ["verify", "upload-review", "upload-audit"] {
+        let output = run(vec![
+            command.into(),
+            "--config".into(),
+            config.clone(),
+            "--track".into(),
+            "signals".into(),
+            root.path().join("missing").to_str().unwrap().into(),
+        ])
+        .await;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("track signals is a live-feed track"),
+            "{stderr}"
+        );
+    }
+}
+
 #[cfg(feature = "static-export")]
 #[tokio::test]
 async fn build_exports_curated_store() {
@@ -376,6 +513,8 @@ async fn build_exports_curated_store() {
     let config = write_config(root.path(), "https://nexus.example.org", None);
     let store = root.path().join("store");
     let out = root.path().join("site");
+    fs::create_dir_all(store.join("signals/feedback")).unwrap();
+    fs::write(store.join("signals/feedback/unused.json"), "not JSON").unwrap();
     let reviews = store.join("dataset-review");
     let review = fixtures::review_fixture("000123");
     let review_id = fixtures::id(&review.doc);
@@ -436,7 +575,7 @@ async fn build_exports_curated_store() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("2 tracks"));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("3 tracks"));
     let review_page = format!("dataset-review/reviews/{review_id}");
     let audit_page = format!("quality-audit/bundles/{audit_id}");
     for path in [
@@ -452,6 +591,7 @@ async fn build_exports_curated_store() {
         "robots.txt",
         "llms.txt",
         "feed.xml",
+        "signals/index.html",
         "dataset-review/index.html",
         "dataset-review/feed.xml",
         "dataset-review/rss.xml",
@@ -479,6 +619,9 @@ async fn build_exports_curated_store() {
                 > 0
         );
     }
+    let llms = fs::read_to_string(out.join("llms.txt")).unwrap();
+    assert!(llms.contains("/signals/feed.xml"));
+    assert!(!llms.contains("/api/public/v1/"));
     let mut pending = vec![out.clone()];
     while let Some(path) = pending.pop() {
         if path.is_dir() {

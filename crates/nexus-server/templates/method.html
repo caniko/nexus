@@ -4,28 +4,35 @@
 <article class="prose">
   <h1>How the ledger works</h1>
   {% if let Some(intro) = page.site.method_intro %}<p class="lede">{{ intro }}</p>{% endif %}
+  {% if has_packages %}
   <h2>Verify a record</h2>
   <p>The record ID is the SHA-256 digest of its canonical JSON. Use the canonical JSON from the review or audit page as UTF-8, including its final newline. If you regenerate it, use the client’s canonicalizer: it sorts object keys, preserves array order, normalizes numbers, and uses two-space indentation. Compare the lowercase hex digest with the record ID. Check each downloaded artifact independently against the SHA-256 in the manifest.</p>
   <p class="aside">A matching digest checks integrity, not scientific validity. Read the report, the evidence identified by each finding, and the scope of the checks before reusing a result.</p>
+  {% endif %}
   <h2>Track contracts</h2>
   {% for (track, schemas) in methods %}
   <section id="{{ track.id }}">
     <h3><a href="/{{ track.id }}">{{ track.title }}</a></h3><p>{{ track.description }}</p>
-    {% if !schemas.is_empty() %}
+    {% if track.kind == nexus_core::TrackKind::Dandi || track.kind == nexus_core::TrackKind::SubjectReview %}
     <p>Versioned JSON schemas: {% for name in schemas %}<a href="/{{ track.id }}/schema/{{ name }}">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.</p>
     <p>Asset outcomes and evidence levels describe coverage, not a grade for the entire subject. A fired finding identifies a QC clause and its evidence pointer; a human-verified label means a person reviewed that finding. Missing measurements are not passes.</p>
-    {% else %}
+    {% else if track.kind == nexus_core::TrackKind::Audit %}
     <p>Audit packages use a versioned JSON manifest and a Markdown report. The manifest pins each required artifact by its SHA-256 digest; configured CSV and JSON metric tables appear alongside the report.</p>
     {% if !track.metric_tables.is_empty() %}<p>Configured metric tables: {% for name in track.metric_tables %}<code>{{ name }}</code>{% if !loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
+    {% else if track.kind == nexus_core::TrackKind::LiveFeed %}
+    <h4>Live Feed contract</h4>
+    <p>Live values are keyed by track and key. Each value carries a revision, an as-of timestamp, and its source origin. When a TTL is set, the API reports whether the value is stale. Use the source and provenance to interpret the measurement.</p>
+    <p>Developments are public events with a canonical URL and sequence number. Use the returned <code>next_seq</code> as <code>since_seq</code> to fetch the next page, or reconnect the event stream with <code>Last-Event-ID</code> to replay subsequent developments.</p>
     {% endif %}
     {% if track.disclosure %}<p>When a finding enters disclosure, the recorded grace period gives the recipient time to respond. Publication respects active holds unless an administrator records an override. The subject page shows the public disclosure timeline.</p>{% endif %}
     <ul>
       {% if !schemas.is_empty() %}<li><a href="/{{ track.id }}/data/results.tsv">Raw results TSV</a>, <a href="/{{ track.id }}/data/results.spreadsheet.tsv">spreadsheet-safe TSV</a>, and <a href="/{{ track.id }}/data/impact.json">impact JSON</a>.</li>{% endif %}
+      {% if track.kind == nexus_core::TrackKind::LiveFeed && !page.static_mode %}<li><a href="/api/public/v1/values?track={{ track.id }}">Values JSON</a>, <a href="/api/public/v1/developments?track={{ track.id }}">Developments JSON</a>, and <a href="/api/public/v1/stream?tracks={{ track.id }}">Event stream</a>.</li>{% endif %}
       <li>Subscribe via <a href="/{{ track.id }}/feed.xml">Atom</a> or <a href="/{{ track.id }}/rss.xml">RSS</a>.</li>
     </ul>
   </section>
   {% else %}<p>No tracks are enabled.</p>{% endfor %}
   <h2>Discover and cite</h2>
-  <p>Use the <a href="/llms.txt">machine index</a>, <a href="/sitemap.xml">sitemap</a>, or <a href="/feed.xml">site-wide Atom feed</a> to find published records. Each published review and audit bundle has a <code>CITATION.cff</code> and BibTeX download.</p>
+  <p>Use the <a href="/llms.txt">machine index</a>, <a href="/sitemap.xml">sitemap</a>, or <a href="/feed.xml">site-wide Atom feed</a> to find published records.{% if has_packages %} Each published review and audit bundle has a <code>CITATION.cff</code> and BibTeX download.{% endif %}</p>
 </article>
 {% endblock %}

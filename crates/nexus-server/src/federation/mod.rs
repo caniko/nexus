@@ -1,0 +1,377 @@
+use crate::{
+    db::LiveStore,
+    live::{Ingest, IngestReceipt, ShipState},
+};
+use anyhow::{Context, Result, ensure};
+use chrono::{TimeDelta, Utc};
+use nexus_core::{
+    config::{ShipTarget, valid_key},
+    sha256,
+};
+use std::{collections::BTreeMap, time::Duration};
+use tokio::io::AsyncReadExt;
+
+pub fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+/// One full poll bounded by the development high-water mark at the start of the run.
+pub async fn ship_once(
+    store: &dyn LiveStore,
+    client: &reqwest::Client,
+    local_origin: &str,
+    target: &ShipTarget,
+    force: bool,
+) -> Result<()> {
+    let mut state = store.ship_state(&target.id).await?;
+    if !force && state.next_attempt_at.is_some_and(|at| at > Utc::now()) {
+        return Ok(());
+    }
+    let result = ship(store, client, local_origin, target, &mut state).await;
+    state.next_attempt_at = None;
+    state.last_error = None;
+    if let Err(error) = &result {
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let exponent = state.consecutive_failures.saturating_sub(1).min(10) as u32;
+        let backoff = target
+            .poll_interval_secs
+            .saturating_mul(1 << exponent)
+            .min(target.poll_interval_secs.max(3600));
+        state.next_attempt_at = Some(Utc::now() + TimeDelta::seconds(backoff as i64));
+        state.last_error = Some(error.to_string());
+    } else {
+        state.consecutive_failures = 0;
+    }
+    store.save_ship_state(state).await?;
+    result
+}
+
+async fn ship(
+    store: &dyn LiveStore,
+    client: &reqwest::Client,
+    local_origin: &str,
+    target: &ShipTarget,
+    state: &mut ShipState,
+) -> Result<()> {
+    let remote = nexus_core::endpoint(&target.remote_url, true)?;
+    let remote_origin = remote.origin().ascii_serialization();
+    ensure!(
+        remote_origin != local_origin,
+        "ship target points to this instance"
+    );
+    let url = format!(
+        "{}/api/v1/federation/ingest",
+        remote.as_str().trim_end_matches('/')
+    );
+    let limit = target.max_batch_size as i64;
+    let mut token = None;
+    let request = |target_track: String| Ingest {
+        source_origin: local_origin.into(),
+        target_track,
+        values: vec![],
+        developments: vec![],
+    };
+
+    if target.include_live_values {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        let mut values = store.values(&target.tracks, None, None).await?;
+        // Ship only locally originated records by default so imported hop-1 records
+        // do not stall default max_hops=1 peers with 403 rejections.
+        values.retain(|v| {
+            v.hop_count == 0 && v.source_origin == local_origin && v.source_origin != remote_origin
+        });
+        for mut value in values {
+            if target.target_track.is_some() && target.tracks.len() > 1 {
+                value.data.key = format!("{}.{}", value.track, value.data.key);
+            }
+            value.track = target.remote_track(&value.track);
+            value.hop_count = value
+                .hop_count
+                .checked_add(1)
+                .context("value hop count overflow")?;
+            groups.entry(value.track.clone()).or_default().push(value);
+        }
+        let digest = sha256(&serde_json::to_vec(&groups)?);
+        if state.last_values_digest.as_deref() != Some(&digest) {
+            for (track, values) in groups {
+                let mut batch = request(track);
+                let mut size = 0;
+                let mut nodes = 0;
+                for value in values {
+                    if !valid_key(&value.data.key) {
+                        tracing::warn!(
+                            target = %target.id,
+                            track = %value.track,
+                            "skipping live value with an invalid federation key"
+                        );
+                        continue;
+                    }
+                    let (bytes, item_nodes, item_depth) = record_cost(&value)?;
+                    if bytes > RECORD_BYTES
+                        || item_nodes > RECORD_NODES
+                        || item_depth > RECORD_DEPTH
+                    {
+                        tracing::warn!(
+                            target = %target.id,
+                            track = %value.track,
+                            key = %value.data.key,
+                            bytes,
+                            nodes = item_nodes,
+                            depth = item_depth,
+                            "skipping oversized live value that cannot fit in a federation ingest batch"
+                        );
+                        continue;
+                    }
+                    if !batch.values.is_empty()
+                        && (batch.values.len() >= target.max_batch_size
+                            || size + bytes > RECORD_BYTES
+                            || nodes + item_nodes > RECORD_NODES)
+                    {
+                        send(client, &url, target, &mut token, &batch).await?;
+                        state.last_shipped_at = Some(Utc::now());
+                        batch.values.clear();
+                        size = 0;
+                        nodes = 0;
+                    }
+                    size += bytes;
+                    nodes += item_nodes;
+                    batch.values.push(value);
+                }
+                if !batch.values.is_empty() {
+                    send(client, &url, target, &mut token, &batch).await?;
+                    state.last_shipped_at = Some(Utc::now());
+                }
+            }
+            state.last_values_digest = Some(digest);
+        }
+    }
+
+    if target.include_developments {
+        let high_water = store
+            .developments(&target.tracks, None, 1)
+            .await?
+            .first()
+            .map_or(state.last_acked_seq, |d| d.seq);
+        while state.last_acked_seq < high_water {
+            let rows = store
+                .developments(&target.tracks, Some(state.last_acked_seq), limit)
+                .await?;
+            let mut rows = rows
+                .into_iter()
+                .take_while(|d| d.seq <= high_water)
+                .peekable();
+            if rows.peek().is_none() {
+                break;
+            }
+            while let Some(mut item) = rows.next() {
+                if item.hop_count != 0
+                    || item.source_origin != local_origin
+                    || item.source_origin == remote_origin
+                {
+                    state.last_acked_seq = item.seq;
+                    continue;
+                }
+                let mut batch = request(target.remote_track(&item.track));
+                let mut size = 0;
+                let mut nodes = 0;
+                loop {
+                    item.track.clone_from(&batch.target_track);
+                    item.hop_count = item
+                        .hop_count
+                        .checked_add(1)
+                        .context("development hop count overflow")?;
+                    let (bytes, item_nodes, item_depth) = record_cost(&item)?;
+                    if bytes > RECORD_BYTES
+                        || item_nodes > RECORD_NODES
+                        || item_depth > RECORD_DEPTH
+                    {
+                        tracing::warn!(
+                            target = %target.id,
+                            seq = item.seq,
+                            id = %item.data.id,
+                            bytes,
+                            nodes = item_nodes,
+                            depth = item_depth,
+                            "skipping oversized development that cannot fit in a federation ingest batch"
+                        );
+                        if batch.developments.is_empty() {
+                            state.last_acked_seq = item.seq;
+                        }
+                        break;
+                    }
+                    size += bytes;
+                    nodes += item_nodes;
+                    batch.developments.push(item);
+                    let Some(next) = rows.peek() else { break };
+                    if target.remote_track(&next.track) != batch.target_track
+                        || next.hop_count != 0
+                        || next.source_origin != local_origin
+                        || next.source_origin == remote_origin
+                        || batch.developments.len() >= target.max_batch_size
+                    {
+                        break;
+                    }
+                    let (next_bytes, next_nodes, next_depth) = record_cost(next)?;
+                    if next_depth > RECORD_DEPTH
+                        || size + next_bytes + 128 > RECORD_BYTES
+                        || nodes + next_nodes > RECORD_NODES
+                    {
+                        break;
+                    }
+                    item = rows.next().expect("peeked record");
+                }
+                if !batch.developments.is_empty() {
+                    let ack = send(client, &url, target, &mut token, &batch).await?;
+                    state.last_acked_seq = ack.highest_remote_seq;
+                    state.last_shipped_at = Some(Utc::now());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Leave space for the federation envelope ({ "values"|"developments": [ ... ] })
+// under the server's 2 MiB, MAX_JSON_NODES, and MAX_JSON_DEPTH limits.
+const RECORD_BYTES: usize = 2 * 1024 * 1024 - 4096;
+const RECORD_NODES: usize = nexus_core::json::MAX_JSON_NODES - 64;
+const RECORD_DEPTH: usize = nexus_core::json::MAX_JSON_DEPTH - 2;
+
+fn json_shape(value: &serde_json::Value) -> (usize, usize) {
+    match value {
+        serde_json::Value::Array(items) => {
+            let mut nodes = 1usize;
+            let mut depth = 1usize;
+            for item in items {
+                let (n, d) = json_shape(item);
+                nodes += n;
+                depth = depth.max(1 + d);
+            }
+            (nodes, depth)
+        }
+        serde_json::Value::Object(map) => {
+            let mut nodes = 1usize;
+            let mut depth = 1usize;
+            for v in map.values() {
+                let (n, d) = json_shape(v);
+                nodes += 1 + n;
+                depth = depth.max(1 + d);
+            }
+            (nodes, depth)
+        }
+        _ => (1, 1),
+    }
+}
+
+fn record_cost<T: serde::Serialize>(record: &T) -> Result<(usize, usize, usize)> {
+    let bytes = serde_json::to_vec(record)?.len() + 1;
+    let value = serde_json::to_value(record)?;
+    let (nodes, depth) = json_shape(&value);
+    Ok((bytes, nodes, depth))
+}
+
+async fn send(
+    client: &reqwest::Client,
+    url: &str,
+    target: &ShipTarget,
+    token: &mut Option<String>,
+    request: &Ingest,
+) -> Result<IngestReceipt> {
+    let body = serde_json::to_vec(request)?;
+    ensure!(
+        body.len() <= 2 * 1024 * 1024,
+        "shipping record exceeds the receiver body limit"
+    );
+    if token.is_none() {
+        const TOKEN_LIMIT: usize = 16 * 1024;
+        let file = tokio::fs::File::open(&target.token_file)
+            .await
+            .context("could not read shipping token file")?;
+        let mut secret = String::new();
+        file.take((TOKEN_LIMIT + 3) as u64)
+            .read_to_string(&mut secret)
+            .await
+            .context("could not read shipping token file")?;
+        ensure!(
+            secret.len() <= TOKEN_LIMIT + 2,
+            "shipping token file is too large"
+        );
+        let secret = secret.trim();
+        ensure!(
+            !secret.is_empty()
+                && secret.len() <= TOKEN_LIMIT
+                && secret.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid shipping token"
+        );
+        *token = Some(secret.to_owned());
+    }
+    let mut response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .bearer_auth(token.as_deref().expect("shipping token loaded"))
+        .body(body)
+        .send()
+        .await
+        .context("shipping request failed")?;
+    ensure!(
+        response.status().is_success(),
+        "shipping rejected: HTTP {}",
+        response.status()
+    );
+    let mut receipt = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("could not read shipping receipt")?
+    {
+        ensure!(
+            receipt.len() + chunk.len() <= 4096,
+            "shipping receipt is too large"
+        );
+        receipt.extend_from_slice(&chunk);
+    }
+    let receipt: IngestReceipt =
+        serde_json::from_slice(&receipt).context("invalid shipping receipt")?;
+    ensure!(
+        receipt
+            .accepted_values
+            .checked_add(receipt.unchanged_values)
+            == Some(request.values.len())
+            && receipt
+                .accepted_developments
+                .checked_add(receipt.duplicate_developments)
+                == Some(request.developments.len())
+            && receipt.highest_remote_seq == request.developments.last().map_or(0, |d| d.seq),
+        "shipping acknowledgement does not cover the request"
+    );
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn record_depth_matches_ingest_parser_limit() {
+        let wrap = |levels: usize| {
+            let mut v = json!(1);
+            for _ in 0..levels {
+                v = json!([v]);
+            }
+            json!({"payload": v})
+        };
+        let fits = wrap(60);
+        assert_eq!(json_shape(&fits).1, RECORD_DEPTH);
+        let envelope_fits = serde_json::to_vec(&json!({"developments": [fits]})).unwrap();
+        assert!(nexus_core::parse_json(&envelope_fits).is_ok());
+
+        let too_deep = wrap(61);
+        assert!(json_shape(&too_deep).1 > RECORD_DEPTH);
+        let envelope_deep = serde_json::to_vec(&json!({"developments": [too_deep]})).unwrap();
+        assert!(nexus_core::parse_json(&envelope_deep).is_err());
+    }
+}
