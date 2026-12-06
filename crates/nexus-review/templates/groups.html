@@ -22,7 +22,7 @@
         <td><a href="{{ item_href(group.target_item_id) }}">{{ group.target_item_id }}</a></td>
         <td>{% for id in group.member_ids %}<code>{{ id }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</td>
         <td><span class="badge {{ group.status.tone.css_class() }}">{{ group.status.label }}</span></td>
-        <td>{{ group.provenance|join(" → ") }}</td>
+        <td>{{ group.provenance|join(" · ") }}</td>
         <td>{% if let Some(summary) = group.summary %}{{ summary }}{% endif %}
           {% if !group.reasons.is_empty() %}<ul>{% for reason in group.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% endif %}
         </td>
