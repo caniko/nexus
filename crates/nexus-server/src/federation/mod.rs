@@ -106,7 +106,9 @@ async fn ship(
                 let mut nodes = 0;
                 for value in values {
                     let (bytes, item_nodes, item_depth) = record_cost(&value)?;
-                    if bytes > RECORD_BYTES || item_nodes > RECORD_NODES || item_depth > RECORD_DEPTH
+                    if bytes > RECORD_BYTES
+                        || item_nodes > RECORD_NODES
+                        || item_depth > RECORD_DEPTH
                     {
                         tracing::warn!(
                             target = %target.id,
@@ -178,7 +180,9 @@ async fn ship(
                         .checked_add(1)
                         .context("development hop count overflow")?;
                     let (bytes, item_nodes, item_depth) = record_cost(&item)?;
-                    if bytes > RECORD_BYTES || item_nodes > RECORD_NODES || item_depth > RECORD_DEPTH
+                    if bytes > RECORD_BYTES
+                        || item_nodes > RECORD_NODES
+                        || item_depth > RECORD_DEPTH
                     {
                         tracing::warn!(
                             target = %target.id,
