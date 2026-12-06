@@ -91,7 +91,19 @@ async fn upsert(tx: &mut Transaction<'_, Postgres>, value: LiveValue) -> Result<
                 }
                 return Ok(false);
             }
-            ValueAction::Store => {}
+            ValueAction::Store => {
+                if old.value.data.is_public && !value.data.is_public {
+                    // Wake subscribers so the stream closes and the withdrawn value is reloaded.
+                    notify(
+                        tx,
+                        LiveEvent::Value {
+                            track: value.track.clone(),
+                            key: value.data.key.clone(),
+                        },
+                    )
+                    .await?;
+                }
+            }
         }
     }
     store_value(tx, value).await?;

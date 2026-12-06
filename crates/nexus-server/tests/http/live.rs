@@ -514,6 +514,60 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
 }
 
 #[tokio::test]
+async fn withdrawn_public_value_closes_matching_streams() {
+    let (oidc, _) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let bearer = token(&*store, "writer", "syndb").await;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(ORIGIN, vec![track("syndb", TrackKind::LiveFeed, false)]),
+        RateLimit::default(),
+    )
+    .await;
+    let path = "/api/v1/syndb/values";
+    assert!(
+        write(
+            &nexus,
+            Method::PUT,
+            path,
+            Some(&bearer),
+            json!({"values": [value("index.rows", "r1", 10, true)]})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    let mut stream = get(
+        &nexus,
+        &format!("{STREAM}?tracks=syndb&keys=index.rows"),
+        None,
+    )
+    .await
+    .into_body();
+    assert!(
+        write(
+            &nexus,
+            Method::PUT,
+            path,
+            Some(&bearer),
+            json!({"values": [value("index.rows", "r1", 10, false)]})
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame())
+        .await
+        .expect("timed out waiting for the withdrawn value to close the stream");
+    assert!(
+        frame.is_none(),
+        "stream should close instead of keeping a withdrawn value"
+    );
+}
+
+#[tokio::test]
 async fn live_feed_web_method_machine_index_and_rss_use_public_developments() {
     let (oidc, _) = mock_oidc().await;
     let store = Arc::new(MemoryStore::default());

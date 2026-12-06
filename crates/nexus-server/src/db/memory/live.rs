@@ -17,11 +17,13 @@ pub(super) struct Data {
 
 fn upsert(db: &mut Data, events: &broadcast::Sender<LiveEvent>, value: LiveValue) {
     let key = (value.track.clone(), value.data.key.clone());
+    let was_public = db.values.get(&key).is_some_and(|old| old.data.is_public);
     db.history
         .entry(key.clone())
         .or_default()
         .push((value.data.is_public, (&value).into()));
-    if value.data.is_public {
+    // A withdrawn public value also wakes subscribers so their stream closes.
+    if value.data.is_public || was_public {
         let _ = events.send(LiveEvent::Value {
             track: key.0.clone(),
             key: key.1.clone(),
