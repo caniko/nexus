@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Review{% endblock %}</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead wrap">
+    <a href="/">Review ledger</a><span>Read-only</span>
+  </header>
+  <main class="wrap" id="main">
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="wrap">Review ledger · Read-only results</footer>
+</body>
+</html>

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nexus-core", "crates/nexus-server", "crates/nexus-cli"]
+members = ["crates/nexus-core", "crates/nexus-server", "crates/nexus-cli", "crates/nexus-review"]
 resolver = "3"
 
 [workspace.package]

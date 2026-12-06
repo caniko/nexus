@@ -30,6 +30,7 @@
           || pkgs.lib.hasPrefix "${toString ./assets}/" "${path}/"
           || path == toString ./docs/deployment.md
           || pkgs.lib.hasInfix "/templates/" "${path}/"
+          || pkgs.lib.hasPrefix "${toString ./.}/crates/nexus-review/static/" "${path}/"
           || pkgs.lib.hasInfix "/tests/fixtures/" "${path}/";
       };
       common = {
