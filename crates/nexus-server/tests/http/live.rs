@@ -373,6 +373,98 @@ async fn live_value_history_batch_staleness_development_pagination_and_sse_repla
     values_contract(Arc::new(MemoryStore::default())).await;
 }
 
+#[tokio::test]
+async fn live_stream_reconnects_after_value_notification_gap() {
+    let (oidc, _) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let bearer = token(&*store, "writer", "syndb").await;
+    let nexus = app_with(
+        store,
+        &oidc,
+        false,
+        config(ORIGIN, vec![track("syndb", TrackKind::LiveFeed, false)]),
+        RateLimit::default(),
+    )
+    .await;
+    let post = "/api/v1/syndb/developments";
+    let put = "/api/v1/syndb/values";
+    let route = format!("{STREAM}?tracks=syndb&keys=index.rows");
+    let mut body = get(&nexus, &route, None).await.into_body();
+    let first = json_body(
+        write(
+            &nexus,
+            Method::POST,
+            post,
+            Some(&bearer),
+            development("before"),
+        )
+        .await,
+    )
+    .await;
+    let (wire, _) = event(&mut body).await;
+    let cursor = first["seq"].as_i64().unwrap();
+    assert!(wire.contains(&format!("id: {cursor}\n")));
+
+    json_body(
+        write(
+            &nexus,
+            Method::POST,
+            post,
+            Some(&bearer),
+            development("during"),
+        )
+        .await,
+    )
+    .await;
+    json_body(
+        write(
+            &nexus,
+            Method::PUT,
+            put,
+            Some(&bearer),
+            json!({"values": [value("index.rows", "r1", 42, true)]}),
+        )
+        .await,
+    )
+    .await;
+    // Fill the 1,024-slot buffer without polling the body. The last update
+    // to index.rows and the development notification both fall out.
+    for batch in 0..4 {
+        let values: Vec<_> = (0..256)
+            .map(|i| value(&format!("noise.{batch}.{i}"), "r1", i, true))
+            .collect();
+        json_body(
+            write(
+                &nexus,
+                Method::PUT,
+                put,
+                Some(&bearer),
+                json!({"values": values}),
+            )
+            .await,
+        )
+        .await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .expect("lagged SSE connection did not close")
+            .is_none()
+    );
+
+    let refreshed = json_body(get(&nexus, &format!("{VALUES}/syndb/index.rows"), None).await).await;
+    assert_eq!(refreshed["value"], 42);
+    let reconnected = send(
+        &nexus,
+        request(Method::GET, &route).header("Last-Event-ID", cursor),
+        Body::empty(),
+    )
+    .await;
+    let (wire, data) = event(&mut reconnected.into_body()).await;
+    assert!(wire.contains("event: development"));
+    assert_eq!(data["id"], "during");
+}
+
 async fn projection_contract(store: Arc<dyn NexusStore>) {
     let (oidc, _) = mock_oidc().await;
     let mut audit = track("phemus", TrackKind::Audit, false);

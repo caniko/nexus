@@ -110,8 +110,9 @@ counts appear under `impact.`.
 Read current data at `/api/public/v1/values` and developments at
 `/api/public/v1/developments`. The SSE endpoint `/api/public/v1/stream` accepts
 comma-separated `tracks` and `keys`. Reconnect with `Last-Event-ID` to replay
-developments. Value notifications carry the then-current value, not a replay;
-refresh the values endpoint after reconnecting.
+developments. Value notifications carry the then-current value, not a replay.
+Nexus closes the stream if value notifications may have been lost. Refresh the
+values endpoint after reconnecting.
 
 On the receiver, provision a managed workload token named `syndb` scoped to
 `beloda`, without a subject restriction. The token name must match the peer

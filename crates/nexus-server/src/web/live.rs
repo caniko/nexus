@@ -234,11 +234,9 @@ impl Subscription {
                 signal = self.events.recv() => signal,
             };
             match signal {
-                Ok(LiveEvent::Development | LiveEvent::Reset)
-                | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    self.replay = true;
-                }
-                Err(broadcast::error::RecvError::Closed) => return Ok(None),
+                Ok(LiveEvent::Development) => self.replay = true,
+                // There is no value replay. Reconnecting clients refresh their snapshot.
+                Ok(LiveEvent::Reset) | Err(_) => return Ok(None),
                 Ok(LiveEvent::Value { track, key }) => {
                     if !self.tracks.contains(&track)
                         || !self.keys.as_ref().is_none_or(|keys| keys.contains(&key))
