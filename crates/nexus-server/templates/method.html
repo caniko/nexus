@@ -16,9 +16,11 @@
     {% if track.kind == nexus_core::TrackKind::Dandi || track.kind == nexus_core::TrackKind::SubjectReview %}
     <p>Versioned JSON schemas: {% for name in schemas %}<a href="/{{ track.id }}/schema/{{ name }}">{{ name }}</a>{% if !loop.last %}, {% endif %}{% endfor %}.</p>
     <p>Asset outcomes and evidence levels describe coverage, not a grade for the entire subject. A fired finding identifies a QC clause and its evidence pointer; a human-verified label means a person reviewed that finding. Missing measurements are not passes.</p>
+    <p>Validate a review bundle offline with <code>nexus-upload verify --track {{ track.id }} &lt;bundle&gt;</code>, or upload privately with <code>nexus-upload upload-review --remote {{ page.site.public_origin }} --track {{ track.id }} --skip-feedback &lt;bundle&gt;</code>.</p>
     {% else if track.kind == nexus_core::TrackKind::Audit %}
     <p>Audit packages use a versioned JSON manifest and a Markdown report. The manifest pins each required artifact by its SHA-256 digest; configured CSV and JSON metric tables appear alongside the report.</p>
     {% if !track.metric_tables.is_empty() %}<p>Configured metric tables: {% for name in track.metric_tables %}<code>{{ name }}</code>{% if !loop.last %}, {% endif %}{% endfor %}.</p>{% endif %}
+    <p>Validate an audit bundle offline with <code>nexus-upload verify --track {{ track.id }} &lt;bundle&gt;</code>, or upload privately with <code>nexus-upload upload-audit --remote {{ page.site.public_origin }} --track {{ track.id }} &lt;bundle&gt;</code>.</p>
     {% else if track.kind == nexus_core::TrackKind::LiveFeed %}
     <h4>Live Feed contract</h4>
     <p>Live values are keyed by track and key. Each value carries a revision, an as-of timestamp, and its source origin. When a TTL is set, the API reports whether the value is stale. Use the source and provenance to interpret the measurement.</p>
@@ -32,6 +34,11 @@
     </ul>
   </section>
   {% else %}<p>No tracks are enabled.</p>{% endfor %}
+  {% if has_packages %}
+  <h2>Contribute and upload</h2>
+  <p>Contributors can pack and validate bundles offline without server credentials and share the verified bundle directory directly. Reviewers with an authorized account can sign in from any connected machine with <code>nexus-upload login --remote {{ page.site.public_origin }}</code> (and confirm with <code>nexus-upload whoami --remote {{ page.site.public_origin }}</code>) or pass a provisioned <code>NEXUS_TOKEN</code>.</p>
+  <p class="aside">Uploads default to private and never publish a record or send disclosure correspondence without separate administrator moderation.</p>
+  {% endif %}
   <h2>Discover and cite</h2>
   <p>Use the <a href="/llms.txt">machine index</a>, <a href="/sitemap.xml">sitemap</a>, or <a href="/feed.xml">site-wide Atom feed</a> to find published records.{% if has_packages %} Each published review and audit bundle has a <code>CITATION.cff</code> and BibTeX download.{% endif %}</p>
 </article>
