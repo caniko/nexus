@@ -13,7 +13,7 @@
   <span class="badge {{ detail.status.tone.css_class() }}">{{ detail.status.label }}</span>
   {% for tag in detail.tags %}<span class="badge{% if tag.emphasized %} emphasized{% endif %}">{{ tag.text }}</span> {% endfor %}
   {% if let Some(origin) = detail.origin %}<p>Origin: {{ origin }}</p>{% endif %}
-  {% if !detail.lineage.is_empty() %}<p>Lineage: {{ detail.lineage|join(" → ") }}</p>{% endif %}
+  {% if !detail.lineage.is_empty() %}<p>Lineage: {{ detail.lineage|join(", ") }}</p>{% endif %}
   {% if let Some(note) = detail.note %}<p class="lede">{{ note }}</p>{% endif %}
 </header>
 
