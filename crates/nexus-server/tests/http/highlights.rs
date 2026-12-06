@@ -283,12 +283,15 @@ async fn assert_file_snapshot(dir: &Path, snapshot: &HighlightsSnapshot) {
     let bin = snapshot.to_postcard_bytes().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
+            // Another publish may briefly hold its temp file in the directory, so
+            // wait for the final two-file state instead of racing it.
             if tokio::fs::read(dir.join("highlights.json"))
                 .await
                 .is_ok_and(|bytes| bytes == json)
                 && tokio::fs::read(dir.join("highlights.bin"))
                     .await
                     .is_ok_and(|bytes| bytes == bin)
+                && std::fs::read_dir(dir).is_ok_and(|entries| entries.count() == 2)
             {
                 break;
             }
