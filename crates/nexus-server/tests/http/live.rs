@@ -679,6 +679,19 @@ async fn live_shipping_two_servers_remaps_acknowledges_and_fans_out() {
     assert!(client.put(format!("{a}/api/v1/syndb/values")).bearer_auth(&writer)
         .json(&json!({"values": [value("index.rows", "r1", 42, true), value("secret", "r1", 99, false)]}))
         .send().await.unwrap().status().is_success());
+    // This key is valid locally but exceeds 128 characters with the syndb prefix.
+    let overlong = "k".repeat(123);
+    assert!(
+        client
+            .put(format!("{a}/api/v1/syndb/values"))
+            .bearer_auth(&writer)
+            .json(&json!({"values": [value(&overlong, "r1", 99, true)]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
     let writer_signals = token(&*source, "signals-writer", "signals").await;
     assert!(
         client

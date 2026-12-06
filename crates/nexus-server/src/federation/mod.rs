@@ -86,10 +86,6 @@ async fn ship(
         for mut value in values {
             if target.target_track.is_some() && target.tracks.len() > 1 {
                 value.data.key = format!("{}.{}", value.track, value.data.key);
-                ensure!(
-                    valid_key(&value.data.key),
-                    "merged shipping key exceeds 128 characters"
-                );
             }
             value.track = target.remote_track(&value.track);
             value.hop_count = value
@@ -105,6 +101,13 @@ async fn ship(
                 let mut size = 0;
                 let mut nodes = 0;
                 for value in values {
+                    if !valid_key(&value.data.key) {
+                        tracing::warn!(
+                            target = %target.id, track = %value.track, key = %value.data.key,
+                            "skipping live value with an invalid prefixed shipping key"
+                        );
+                        continue;
+                    }
                     let (bytes, item_nodes, item_depth) = record_cost(&value)?;
                     if bytes > RECORD_BYTES
                         || item_nodes > RECORD_NODES
