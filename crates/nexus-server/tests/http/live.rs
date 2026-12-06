@@ -575,6 +575,8 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
         live_origin: Some(ORIGIN),
         ..Default::default()
     };
+    let stream = format!("{STREAM}?tracks=phemus&keys=audit.moat_metrics.csv");
+    let mut updates = get(&nexus, &stream, None).await.into_body();
     store
         .moderate(
             actor,
@@ -593,21 +595,51 @@ async fn projection_contract(store: Arc<dyn NexusStore>) {
         1,
         "withdrawn value must not appear in history"
     );
-    store
-        .moderate(
-            actor,
-            &audit,
-            &audit_ids[0],
-            Action::Unpublish,
-            301,
-            approval(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        get(&nexus, &audit_path, None).await.status(),
-        StatusCode::NOT_FOUND
-    );
+    let (wire, value) = event(&mut updates).await;
+    assert!(wire.contains("event: value_updated"));
+    assert_eq!(value["value"]["rows"][0], json!(["rules", "7"]));
+    for (time, withdrawal) in [(301, approval()), (303, PublicationApproval::default())] {
+        if time == 303 {
+            store
+                .moderate(
+                    actor,
+                    &audit,
+                    &audit_ids[0],
+                    Action::Publish,
+                    302,
+                    approval(),
+                )
+                .await
+                .unwrap();
+        }
+        let response = get(&nexus, &stream, None).await;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        let mut withdrawn = response.into_body();
+        store
+            .moderate(
+                actor,
+                &audit,
+                &audit_ids[0],
+                Action::Unpublish,
+                time,
+                withdrawal,
+            )
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), withdrawn.frame())
+                .await
+                .expect("removed projection did not close the SSE stream")
+                .is_none()
+        );
+        assert_eq!(
+            get(&nexus, &audit_path, None).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 #[tokio::test]

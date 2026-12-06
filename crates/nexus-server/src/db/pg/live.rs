@@ -188,13 +188,40 @@ pub(super) async fn clear_projection(
     if let Some(prefix) = projection::prefix(track.kind) {
         write_lock(tx).await?;
         clear_projection_history(tx, track, prefix).await?;
-        sqlx::query("DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2)")
-            .bind(&track.id)
-            .bind(prefix)
-            .execute(&mut **tx)
-            .await?;
+        remove_projection_values(tx, track, prefix, &[]).await?;
     }
     Ok(())
+}
+
+async fn remove_projection_values(
+    tx: &mut Transaction<'_, Postgres>,
+    track: &TrackConfig,
+    prefix: &str,
+    retained: &[&str],
+) -> Result<bool> {
+    let removed: Vec<(String, bool)> = sqlx::query_as(
+        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2)
+         AND NOT (key=ANY($3)) RETURNING key, is_public",
+    )
+    .bind(&track.id)
+    .bind(prefix)
+    .bind(retained)
+    .fetch_all(&mut **tx)
+    .await?;
+    let changed = !removed.is_empty();
+    for (key, public) in removed {
+        if public {
+            notify(
+                tx,
+                LiveEvent::Value {
+                    track: track.id.clone(),
+                    key,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(changed)
 }
 
 async fn clear_projection_history(
@@ -257,15 +284,7 @@ pub(super) async fn project(
         clear_projection_history(tx, track, prefix).await?;
     }
     let keys: Vec<_> = plan.values.iter().map(|v| v.data.key.as_str()).collect();
-    let removed = sqlx::query(
-        "DELETE FROM live_values WHERE track_id=$1 AND starts_with(key,$2) AND NOT (key=ANY($3))",
-    )
-    .bind(&track.id)
-    .bind(prefix)
-    .bind(keys)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
+    let mut changed = remove_projection_values(tx, track, prefix, &keys).await?;
     #[derive(sqlx::FromRow)]
     struct Existing {
         #[sqlx(flatten)]
@@ -273,7 +292,6 @@ pub(super) async fn project(
         same_json: bool,
     }
     let development = plan.development();
-    let mut changed = removed > 0;
     for mut value in plan.values {
         let old: Option<Existing> = sqlx::query_as(
             "SELECT *, value_json=$3 AND provenance_json=$4 AS same_json

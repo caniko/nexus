@@ -698,7 +698,7 @@ impl NexusStore for MemoryStore {
             if let Some(origin) = approval.live_origin {
                 live::project(&mut data, &self.3, track, origin, withdrawn);
             } else if withdrawn {
-                live::clear_projection(&mut data.live, track);
+                live::clear_projection(&mut data.live, &self.3, track);
             }
         }
         if override_by.is_some() {

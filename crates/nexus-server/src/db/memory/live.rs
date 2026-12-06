@@ -52,12 +52,40 @@ fn insert(
     (db.next_seq, true)
 }
 
-pub(super) fn clear_projection(db: &mut Data, track: &TrackConfig) {
+pub(super) fn clear_projection(
+    db: &mut Data,
+    events: &broadcast::Sender<LiveEvent>,
+    track: &TrackConfig,
+) {
     if let Some(prefix) = projection::prefix(track.kind) {
-        let keep = |(id, key): &(String, String)| id != &track.id || !key.starts_with(prefix);
-        db.history.retain(|pair, _| keep(pair));
-        db.values.retain(|pair, _| keep(pair));
+        db.history
+            .retain(|(id, key), _| id != &track.id || !key.starts_with(prefix));
+        remove_projection_values(db, events, track, prefix, |_| false);
     }
+}
+
+fn remove_projection_values(
+    db: &mut Data,
+    events: &broadcast::Sender<LiveEvent>,
+    track: &TrackConfig,
+    prefix: &str,
+    retained: impl Fn(&str) -> bool,
+) -> bool {
+    let mut changed = false;
+    db.values.retain(|(id, key), value| {
+        if id != &track.id || !key.starts_with(prefix) || retained(key) {
+            return true;
+        }
+        changed = true;
+        if value.data.is_public {
+            let _ = events.send(LiveEvent::Value {
+                track: id.clone(),
+                key: key.clone(),
+            });
+        }
+        false
+    });
+    changed
 }
 
 pub(super) fn project(
@@ -95,15 +123,12 @@ pub(super) fn project(
     }
     let dev = plan.development();
     let db = &mut data.live;
-    let withdrawn_key = |id: &str, key: &str| id == track.id && key.starts_with(prefix);
-    let mut changed = false;
     if withdrawn {
-        db.history.retain(|(id, key), _| !withdrawn_key(id, key));
+        db.history
+            .retain(|(id, key), _| id != &track.id || !key.starts_with(prefix));
     }
-    db.values.retain(|(id, key), _| {
-        let keep = !withdrawn_key(id, key) || plan.values.iter().any(|v| v.data.key == *key);
-        changed |= !keep;
-        keep
+    let mut changed = remove_projection_values(db, events, track, prefix, |key| {
+        plan.values.iter().any(|v| v.data.key == key)
     });
     for mut value in plan.values {
         if let Some(old) = db
