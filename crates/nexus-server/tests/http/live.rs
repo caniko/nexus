@@ -179,6 +179,34 @@ async fn values_contract(store: Arc<dyn NexusStore>) {
             StatusCode::BAD_REQUEST
         );
     }
+    let mut future_development = development("far-future");
+    future_development["occurred_at"] = json!("+10000-01-01T00:00:00Z");
+    assert_eq!(
+        write(
+            &nexus,
+            Method::POST,
+            "/api/v1/syndb/developments",
+            Some(&bearer),
+            future_development
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut future_value = value("index.rows", "r1", 0, true);
+    future_value["as_of"] = json!("+10000-01-01T00:00:00Z");
+    assert_eq!(
+        write(
+            &nexus,
+            Method::PUT,
+            put_path,
+            Some(&bearer),
+            json!({"values": [future_value]})
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
     let receipt =
         json_body(write(&nexus, Method::PUT, put_path, Some(&bearer), first.clone()).await).await;
     assert_eq!(receipt["upserted"], 1);

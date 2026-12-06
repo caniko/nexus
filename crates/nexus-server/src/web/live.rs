@@ -301,9 +301,11 @@ impl Subscription {
                 signal = self.events.recv() => signal,
             };
             match signal {
-                Ok(LiveEvent::Development | LiveEvent::Reset)
-                | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    self.replay = true;
+                Ok(LiveEvent::Development) => self.replay = true,
+                // A reconnect or lagged subscriber can miss value signals. Close so the
+                // client reloads the current values instead of keeping stale ones.
+                Ok(LiveEvent::Reset) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    return Ok(None);
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(None),
                 Ok(LiveEvent::Value { track, key }) => {

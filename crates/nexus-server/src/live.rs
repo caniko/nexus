@@ -231,7 +231,7 @@ pub(crate) fn valid_value(value: &ValueInput) -> bool {
         && value.unit.as_deref().is_none_or(|s| text(s, 128))
         && value.label.as_deref().is_none_or(|s| text(s, 256))
         && value.ttl_secs.is_none_or(|ttl| ttl >= 0)
-        && value.as_of.year() >= 1
+        && (1..=9999).contains(&value.as_of.year())
         && value.source_url.as_deref().is_none_or(valid_url)
         && safe_json(&value.value)
         && safe_json(&value.provenance)
@@ -244,7 +244,7 @@ pub(crate) fn valid_development(development: &DevelopmentInput) -> bool {
         && development.summary.len() <= 8192
         && !development.summary.contains('\0')
         && valid_url(&development.canonical_url)
-        && development.occurred_at.year() >= 1
+        && (1..=9999).contains(&development.occurred_at.year())
         && development.tags.len() <= 64
         && development.tags.iter().all(|tag| text(tag, 128))
         && safe_json(&development.payload)
