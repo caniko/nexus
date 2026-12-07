@@ -394,6 +394,24 @@ fn assert_strict_html(response: &axum::response::Response) {
     );
 }
 
+async fn assert_action_html(
+    response: axum::response::Response,
+    status: StatusCode,
+    url: &str,
+    action: &str,
+) -> String {
+    assert_eq!(response.status(), status);
+    assert_strict_html(&response);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+    let page = text(response).await;
+    assert!(page.contains("content=\"noindex, nofollow\""));
+    assert!(page.contains(&format!("href=\"{url}\">{action}</a>")));
+    page
+}
+
 async fn sign_in_error_html(response: axum::response::Response, login: &str) -> String {
     assert_strict_html(&response);
     assert_eq!(
@@ -564,6 +582,73 @@ async fn signed_out_post_signs_in_at_home_instead_of_returning_to_the_post_route
         get(&router, "/", Some(cookie)).await.status(),
         StatusCode::OK
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn logout_clears_stale_cookies_but_requires_csrf_for_live_sessions() {
+    let (oidc, server) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let router = app(store.clone(), &oidc, true).await;
+    let logout = "/auth/logout";
+    let stale = "__Host-nexus_session=invalid";
+    let clear = "__Host-nexus_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure";
+    let post = || {
+        request(Method::POST, logout)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+    };
+    let response = send(&router, request(Method::POST, logout), "").await;
+    assert_redirect(&response, "/");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let response = send(&router, post(), "").await;
+    assert_redirect(&response, "/");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    let response = send(
+        &router,
+        request(Method::POST, logout).header(header::COOKIE, stale),
+        "",
+    )
+    .await;
+    assert_redirect(&response, "/");
+    assert_eq!(response.headers()[header::SET_COOKIE], clear);
+    let response = form(&router, logout, stale, &[]).await;
+    assert_redirect(&response, "/");
+    assert_eq!(response.headers()[header::SET_COOKIE], clear);
+    for cookie in [None, Some(stale)] {
+        let mut req = request(Method::POST, logout).header(header::AUTHORIZATION, "Bearer upload");
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        let response = send(&router, req, "").await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+
+    let cookie_id = |cookie: &str| {
+        let raw = cookie.split_once('=').unwrap().1.split_once('.').unwrap().0;
+        sha256(raw.as_bytes())
+    };
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let id = cookie_id(&cookie);
+    let response = form(&router, logout, &cookie, &[("csrf", "wrong")]).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert!(store.session(&id).await.unwrap().is_some());
+    let response = form(&router, logout, &cookie, &[("csrf", &csrf)]).await;
+    assert_redirect(&response, "/");
+    assert_eq!(response.headers()[header::SET_COOKIE], clear);
+    assert!(store.session(&id).await.unwrap().is_none());
+
+    let cookie = login_cookie(&router, &oidc).await;
+    let id = cookie_id(&cookie);
+    let mut expired = store.session(&id).await.unwrap().unwrap();
+    store.delete_session(&id).await.unwrap();
+    let expiry = now() - 1;
+    expired.expires_at = expiry;
+    store.create_session(expired, expiry - 1).await.unwrap();
+    let response = form(&router, logout, &cookie, &[]).await;
+    assert_redirect(&response, "/");
+    assert_eq!(response.headers()[header::SET_COOKIE], clear);
     server.abort();
 }
 
@@ -1391,6 +1476,7 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
         NexusConfig {
             tracks: vec![
                 sorrel.clone(),
+                track("subjects", TrackKind::SubjectReview, false),
                 audits.clone(),
                 track("live", TrackKind::LiveFeed, false),
                 track("other-live", TrackKind::LiveFeed, false),
@@ -1463,6 +1549,26 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
         .unwrap();
 
     let moderate = format!("/admin/sorrel/reviews/{older_id}/state");
+    let response = form(
+        &router,
+        &moderate,
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("action", "publish"),
+            ("dandiset_meta_sha256", "bad"),
+            ("return_to", "/admin/%2e%2e/sorrel"),
+        ],
+    )
+    .await;
+    let page = assert_action_html(
+        response,
+        StatusCode::BAD_REQUEST,
+        "/admin",
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(page.contains("invalid metadata digest"));
     for (return_to, target) in [
         ("/admin/sorrel", "/admin/sorrel"),
         ("/admin/sorrel?state=pending", "/admin/sorrel?state=pending"),
@@ -1470,6 +1576,7 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
         ("//other.example/admin", "/admin"),
         ("/sorrel", "/admin"),
         ("/administer", "/admin"),
+        ("/admin/principals/disable", "/admin"),
         ("/admin/%2e%2e/sorrel", "/admin"),
     ] {
         assert_redirect(
@@ -1503,8 +1610,9 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
     );
 
     let mut feedback = sent_feedback(&older_id);
+    let checked_at = now();
     let date = |days| {
-        chrono::DateTime::from_timestamp(now() + days * 86_400, 0)
+        chrono::DateTime::from_timestamp(checked_at + days * 86_400, 0)
             .unwrap()
             .to_rfc3339()
     };
@@ -1526,6 +1634,117 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
         .await,
         "/admin/sorrel",
     );
+
+    let payload = "\n</textarea><script>retry-only</script>";
+    let mut bad_timeline = feedback.clone();
+    bad_timeline["publish_eligible_at"] = json!(date(28));
+    let bad_timeline = serde_json::to_string_pretty(&bad_timeline).unwrap();
+    let feedback_form = "/admin/sorrel/feedback";
+    let return_to = "/admin/sorrel?state=accepted&q=private";
+    let escaped_return = "/admin/sorrel?state=accepted&#38;q=private";
+    for (record, message) in [
+        (payload, "expected JSON value"),
+        (
+            &bad_timeline,
+            "feedback timestamp disagrees with event history",
+        ),
+    ] {
+        let response = form(
+            &router,
+            feedback_form,
+            &cookie,
+            &[
+                ("csrf", &csrf),
+                ("record", record),
+                ("return_to", return_to),
+            ],
+        )
+        .await;
+        let html = assert_action_html(
+            response,
+            StatusCode::BAD_REQUEST,
+            escaped_return,
+            "Back to reviewer console",
+        )
+        .await;
+        assert!(html.contains(message));
+        assert!(html.contains(&format!("name=\"csrf\" value=\"{csrf}\"")));
+        assert!(html.contains(&format!("name=\"return_to\" value=\"{escaped_return}\"")));
+        let textarea = html
+            .split_once("name=\"record\"")
+            .unwrap()
+            .1
+            .split_once(">\n")
+            .unwrap()
+            .1
+            .split_once("</textarea>")
+            .unwrap()
+            .0;
+        let decoded = textarea
+            .replace("&#60;", "<")
+            .replace("&#62;", ">")
+            .replace("&#34;", "\"");
+        assert_eq!(decoded, record);
+        assert!(!html.contains("<script>"));
+    }
+    let too_large = "x".repeat(nexus_core::json::MAX_MANIFEST_BYTES + 1);
+    let response = form(
+        &router,
+        feedback_form,
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("record", &too_large),
+            ("return_to", "//other.example/admin"),
+        ],
+    )
+    .await;
+    let html = assert_action_html(
+        response,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "/admin",
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(html.contains(&too_large));
+    drop(html);
+    drop(too_large);
+    for (path, session_cookie, csrf, status) in [
+        (feedback_form, "", csrf.as_str(), StatusCode::UNAUTHORIZED),
+        (
+            feedback_form,
+            cookie.as_str(),
+            "wrong",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/admin/subjects/feedback",
+            cookie.as_str(),
+            csrf.as_str(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/admin/missing/feedback",
+            cookie.as_str(),
+            csrf.as_str(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = form(
+            &router,
+            path,
+            session_cookie,
+            &[("csrf", csrf), ("record", payload)],
+        )
+        .await;
+        assert_eq!(response.status(), status);
+        let html = text(response).await;
+        assert!(!html.contains("retry-only"));
+        assert!(!html.contains("name=\"record\""));
+        if status == StatusCode::UNAUTHORIZED {
+            assert!(html.contains("href=\"/auth/login\""));
+        }
+    }
 
     let feedback_path = "/api/v1/sorrel/feedback/contact-1";
     for path in [feedback_path, "/api/v1/sorrel/feedback/missing"] {
@@ -1626,6 +1845,39 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
     assert!(pending.contains(&newer_id));
     assert!(!pending.contains(&format!("href=\"/sorrel/reviews/{older_id}\"")));
     assert!(!pending.contains("name=\"override_hold\""));
+    let nav = text(
+        get(
+            &router,
+            "/admin/sorrel?state=pending&q=+PrIvAtE+&reviews_page=2",
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    for url in [
+        "/admin?state=pending&#38;q=PrIvAtE",
+        "/admin/sorrel?state=pending&#38;q=PrIvAtE",
+        "/admin/subjects?state=pending&#38;q=PrIvAtE",
+        "/admin/audits?state=pending&#38;q=PrIvAtE",
+        "/admin/sorrel?state=accepted&#38;q=PrIvAtE",
+        "/admin/live?q=PrIvAtE",
+    ] {
+        assert!(nav.contains(&format!("href=\"{url}\"")), "{url}");
+    }
+    assert!(nav.contains("href=\"/admin/sorrel?state=pending\">Clear"));
+    for query in [
+        "state=pending&state=accepted",
+        "q=a&q=b",
+        "audits_page=-1",
+        "reviews_page=1&reviews_page=2",
+    ] {
+        assert_eq!(
+            get(&router, &format!("/admin?{query}"), Some(&cookie))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let detail = text(
         get(
             &router,
@@ -1637,17 +1889,25 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
     .await;
     assert!(detail.contains("Moderation: <span class=\"tag\">accepted</span>"));
     assert!(detail.contains("href=\"/admin/sorrel\">Back to reviewer console"));
-    assert_eq!(
-        form(
-            &router,
-            &moderate,
-            &cookie,
-            &[("csrf", &csrf), ("action", "publish")]
-        )
-        .await
-        .status(),
-        409,
-    );
+    let response = form(
+        &router,
+        &moderate,
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("action", "publish"),
+            ("return_to", return_to),
+        ],
+    )
+    .await;
+    let html = assert_action_html(
+        response,
+        StatusCode::CONFLICT,
+        escaped_return,
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(html.contains("content or state conflict"));
     assert_redirect(
         &form(
             &router,
@@ -1664,6 +1924,28 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
         .await,
         "/admin/sorrel?state=published",
     );
+    let mut conflicting = feedback.clone();
+    conflicting["feedback_id"] = json!("active-hold-after-publication");
+    let record = serde_json::to_string_pretty(&conflicting).unwrap();
+    let response = form(
+        &router,
+        feedback_form,
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("record", &record),
+            ("return_to", return_to),
+        ],
+    )
+    .await;
+    let html = assert_action_html(
+        response,
+        StatusCode::CONFLICT,
+        escaped_return,
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(html.contains(&record.replace('"', "&#34;")));
     let audit = text(get(&router, "/admin/audits?state=published", Some(&cookie)).await).await;
     assert!(audit.contains("<h2>Audit bundles</h2>"));
     assert!(audit.contains(&audit_id));
@@ -1705,9 +1987,19 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
     let mut retired = live.ship_state("peer-retired").await.unwrap();
     retired.last_acked_seq = 7;
     live.save_ship_state(retired).await.unwrap();
-    let page = get(&router, "/admin/live", Some(&cookie)).await;
+    let page = get(&router, "/admin/live?state=pending", Some(&cookie)).await;
     assert_strict_html(&page);
     let live_page = text(page).await;
+    assert!(!live_page.contains("name=\"state\""));
+    assert!(!live_page.contains("href=\"/admin?state=pending\""));
+    assert!(!live_page.contains("href=\"/admin/sorrel?state=pending\""));
+    assert!(live_page.contains("name=\"return_to\" value=\"/admin/live\""));
+    assert_eq!(
+        get(&router, "/admin/live?state=bogus", Some(&cookie))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     for marker in [
         "<h2>Live Values</h2>",
         "<h2>Recent Developments</h2>",
@@ -1751,6 +2043,107 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
             .await
             .contains("Private development")
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
+    use nexus_core::{NexusConfig, TrackKind};
+    let (oidc, server) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let reviews = track("reviews", TrackKind::Dandi, false);
+    let audits = track("audits", TrackKind::Audit, false);
+    let router = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        NexusConfig {
+            tracks: vec![reviews.clone(), audits.clone()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    let cookie = login_cookie(&router, &oidc).await;
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = Credential::principal(&principal.id);
+    let spec = audits.audit_spec().unwrap();
+    let mut review_ids = Vec::new();
+    let mut audit_ids = Vec::new();
+    for index in 0..51 {
+        let subject = format!("{:06}", 100 + index);
+        let review = review_fixture(&subject);
+        let rid = id(&review.doc);
+        store
+            .put(
+                actor,
+                &reviews,
+                Package::Review(ReviewBundle::validate(&rid, review).unwrap()),
+            )
+            .await
+            .unwrap();
+        review_ids.push((rid, subject));
+        let mut audit = audit_fixture();
+        audit.doc["title"] = json!(format!("Private audit {index}"));
+        let aid = id(&audit.doc);
+        store
+            .put(
+                actor,
+                &audits,
+                Package::Audit(AuditBundle::validate_for_track(&spec, &aid, audit).unwrap()),
+            )
+            .await
+            .unwrap();
+        audit_ids.push(aid);
+    }
+    review_ids.sort_unstable();
+    audit_ids.sort_unstable();
+    let mut revision = metadata(json!({}));
+    revision["dandiset_id"] = json!(review_ids[50].1);
+    revision["name"] = json!("Second-page metadata");
+    store
+        .put_metadata(
+            actor,
+            &reviews,
+            DandisetMetadata::validate(&review_ids[50].1, revision).unwrap(),
+        )
+        .await
+        .unwrap();
+    let filters = "/admin?state=pending&q=PRIVATE";
+    let first = text(get(&router, filters, Some(&cookie)).await).await;
+    assert_eq!(first.matches("href=\"/reviews/reviews/").count(), 50);
+    assert_eq!(first.matches("href=\"/audits/bundles/").count(), 50);
+    assert!(!first.contains("Second-page metadata"));
+    assert!(
+        first.contains(
+            "href=\"/admin?state=pending&#38;q=PRIVATE&#38;reviews_page=1\">Next results"
+        )
+    );
+    assert!(
+        first
+            .contains("href=\"/admin?state=pending&#38;q=PRIVATE&#38;audits_page=1\">Next results")
+    );
+    let review_second =
+        text(get(&router, &format!("{filters}&reviews_page=1"), Some(&cookie)).await).await;
+    assert_eq!(review_second.matches("href=\"/reviews/reviews/").count(), 1);
+    assert_eq!(review_second.matches("href=\"/audits/bundles/").count(), 50);
+    assert!(review_second.contains(&format!("href=\"/reviews/reviews/{}\"", review_ids[50].0)));
+    assert!(!review_second.contains(&format!("href=\"/reviews/reviews/{}\"", review_ids[0].0)));
+    assert!(review_second.contains("Second-page metadata"));
+    assert!(review_second.contains("href=\"/admin?state=pending&#38;q=PRIVATE&#38;reviews_page=1&#38;audits_page=1\">Next results"));
+    assert!(review_second.contains(
+        "name=\"return_to\" value=\"/admin?state=pending&#38;q=PRIVATE&#38;reviews_page=1\""
+    ));
+    let audit_second =
+        text(get(&router, &format!("{filters}&audits_page=1"), Some(&cookie)).await).await;
+    assert_eq!(audit_second.matches("href=\"/reviews/reviews/").count(), 50);
+    assert_eq!(audit_second.matches("href=\"/audits/bundles/").count(), 1);
+    assert!(audit_second.contains(&format!("href=\"/audits/bundles/{}\"", audit_ids[50])));
+    assert!(!audit_second.contains(&format!("href=\"/audits/bundles/{}\"", audit_ids[0])));
     server.abort();
 }
 
@@ -1801,15 +2194,21 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
         &router,
         disable_path,
         &admin,
-        &[("csrf", &csrf), ("principal", &admin_id)],
+        &[
+            ("csrf", &csrf),
+            ("principal", &admin_id),
+            ("return_to", "/admin?q=active"),
+        ],
     )
     .await;
-    assert_eq!(response.status(), 400);
-    assert!(
-        text(response)
-            .await
-            .contains("cannot disable your own principal")
-    );
+    let html = assert_action_html(
+        response,
+        StatusCode::BAD_REQUEST,
+        "/admin?q=active",
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(html.contains("cannot disable your own principal"));
     assert_redirect(
         &form(
             &router,
@@ -1841,6 +2240,9 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
     let page = text(get(&router, "/admin", Some(&admin)).await).await;
     assert!(page.contains(&enable_path));
     assert!(page.contains(">Disabled</td>"));
+    let filtered = text(get(&router, "/admin?q=+dIsAbLeD+", Some(&admin)).await).await;
+    assert!(filtered.contains(&enable_path));
+    assert!(!filtered.contains(">Active</td>"));
     assert_eq!(
         form(&router, &enable_path, &admin, &[("csrf", "wrong")])
             .await
@@ -1946,12 +2348,23 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
     }
     assert!(listing.contains(&revoke(user_id)));
     assert!(!listing.contains(&revoke(&managed_id)));
-    assert_eq!(
-        form(&router, &revoke(&managed_id), &admin, &[("csrf", &csrf)])
-            .await
-            .status(),
-        404
-    );
+    let denied = form(
+        &router,
+        &revoke(&managed_id),
+        &admin,
+        &[
+            ("csrf", &csrf),
+            ("return_to", "/admin/tokens/%2e%2e/reviews"),
+        ],
+    )
+    .await;
+    assert_action_html(
+        denied,
+        StatusCode::NOT_FOUND,
+        "/admin/tokens",
+        "Back to workload tokens",
+    )
+    .await;
     assert!(
         store
             .token(&managed_id)
@@ -1962,10 +2375,92 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
             .is_none()
     );
     assert_redirect(
-        &form(&router, &revoke(user_id), &admin, &[("csrf", &csrf)]).await,
-        "/admin/tokens",
+        &form(
+            &router,
+            &revoke(user_id),
+            &admin,
+            &[
+                ("csrf", &csrf),
+                ("return_to", "/admin/tokens?q=user-minted&page=1"),
+            ],
+        )
+        .await,
+        "/admin/tokens?q=user-minted&page=1",
     );
     assert_eq!(whoami(&router, &user_token).await.status(), 401);
+    let managed_search =
+        text(get(&router, "/admin/tokens?q=MANAGED-TEST", Some(&admin)).await).await;
+    assert!(managed_search.contains(&managed_id));
+    assert!(!managed_search.contains(user_id));
+    let allow_search = text(get(&router, "/admin/tokens?q=all", Some(&admin)).await).await;
+    assert!(allow_search.contains(&managed_id));
+    let unauthenticated_feedback = send(
+        &router,
+        request(Method::POST, "/admin/sorrel/feedback"),
+        Body::from(vec![b'x'; 3 * 1024 * 1024]),
+    )
+    .await;
+    assert_eq!(unauthenticated_feedback.status(), StatusCode::UNAUTHORIZED);
+    let digest = store.token(user_id).await.unwrap().unwrap().digest;
+    let digest_search =
+        text(get(&router, &format!("/admin/tokens?q={digest}"), Some(&admin)).await).await;
+    assert!(digest_search.contains("No tokens."));
+    assert!(!digest_search.contains(user_id));
+    for path in [
+        "/admin/tokens?page=-1".into(),
+        "/admin/tokens?q=one&q=two".into(),
+        format!("/admin/tokens?q={}", "x".repeat(201)),
+    ] {
+        assert_eq!(
+            get(&router, &path, Some(&admin)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    for index in 0..51 {
+        store
+            .provision_principal(
+                &format!("{index:043}"),
+                &oidc.issuer,
+                &format!("Queue operator {index:02}"),
+            )
+            .await
+            .unwrap();
+        let token_id = format!("{index:032x}");
+        let mut token = credential_cases(&token_id, &admin_id, None);
+        token.scopes.push("queue-list:read".into());
+        token.digest = sha256(token_id.as_bytes());
+        store
+            .create_token(Credential::principal(&admin_id), token)
+            .await
+            .unwrap();
+    }
+    let first = text(get(&router, "/admin?q=Queue+operator", Some(&admin)).await).await;
+    assert!(first.contains("Queue operator 00"));
+    assert!(!first.contains("Queue operator 50"));
+    assert!(first.contains("href=\"/admin?q=Queue+operator&#38;principals_page=1\">Next results"));
+    let second = text(
+        get(
+            &router,
+            "/admin?q=Queue+operator&principals_page=1",
+            Some(&admin),
+        )
+        .await,
+    )
+    .await;
+    assert!(!second.contains("Queue operator 00"));
+    assert!(second.contains("Queue operator 50"));
+    assert!(
+        second
+            .contains("name=\"return_to\" value=\"/admin?q=Queue+operator&#38;principals_page=1\"")
+    );
+    let first = text(get(&router, "/admin/tokens?q=QUEUE-LIST", Some(&admin)).await).await;
+    assert!(first.contains("href=\"/admin/tokens?q=QUEUE-LIST&#38;page=1\">Next results"));
+    assert_eq!(first.matches("queue-list:read").count(), 50);
+    let second = text(get(&router, "/admin/tokens?q=QUEUE-LIST&page=1", Some(&admin)).await).await;
+    assert!(second.contains(&revoke(&format!("{:032x}", 50))));
+    assert_eq!(second.matches("queue-list:read").count(), 1);
+    assert!(second.contains("name=\"return_to\" value=\"/admin/tokens?q=QUEUE-LIST&#38;page=1\""));
     server.abort();
 }
 

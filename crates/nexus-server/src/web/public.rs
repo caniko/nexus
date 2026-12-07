@@ -169,16 +169,26 @@ pub(super) struct ReviewSummary {
 }
 
 impl ReviewSummary {
-    pub(super) fn new(track: &TrackConfig, entry: &Entry) -> Self {
-        let doc = &entry.document;
-        let version = display(&doc["dandiset"]["version"]);
-        let created = doc["created_at"].as_str().unwrap_or("Date unavailable");
+    pub(super) fn label(entry: &Entry) -> String {
+        Self::label_for_version(entry, &display(&entry.document["dandiset"]["version"]))
+    }
+
+    fn label_for_version(entry: &Entry, version: &str) -> String {
+        let created = entry.document["created_at"]
+            .as_str()
+            .unwrap_or("Date unavailable");
         let date = created.split_once('T').map_or(created, |(date, _)| date);
         let status = if entry.published_at.is_some() {
             "Published"
         } else {
             "Private"
         };
+        format!("{version} · {date} · {status}")
+    }
+
+    pub(super) fn new(track: &TrackConfig, entry: &Entry) -> Self {
+        let doc = &entry.document;
+        let version = display(&doc["dandiset"]["version"]);
         let findings = items(&doc["findings"]);
         let verified = findings
             .iter()
@@ -213,7 +223,7 @@ impl ReviewSummary {
             .filter(|_| track.kind == TrackKind::Dandi)
             .map(|id| format!("https://dandiarchive.org/dandiset/{id}/{version}"));
         Self {
-            label: format!("{version} · {date} · {status}"),
+            label: Self::label_for_version(entry, &version),
             verification,
             selection: selection.into(),
             tiers: if tiers.is_empty() {

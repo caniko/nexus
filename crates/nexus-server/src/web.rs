@@ -834,7 +834,15 @@ pub fn router(app: App) -> Router {
     );
     #[cfg(feature = "brick-disclosure")]
     let routes = routes
-        .route("/admin/{track}/feedback", post(admin::feedback))
+        .merge(
+            Router::new()
+                .route("/admin/{track}/feedback", post(admin::feedback))
+                // A URL-encoded byte can take three wire bytes. Let the handler
+                // enforce the document limit after authentication and CSRF.
+                .route_layer(DefaultBodyLimit::max(
+                    nexus_core::json::MAX_MANIFEST_BYTES * 3 + 16 * 1024,
+                )),
+        )
         .merge(
             Router::new()
                 .route(
