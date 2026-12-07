@@ -3,13 +3,18 @@
 <h1>Reviewer console</h1>
 <p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a></p>
 <nav aria-label="Review tracks"><ul>
-  <li><a href="/admin"{% if selected.is_none() %} aria-current="page"{% endif %}>All tracks</a></li>
-  {% for track in tracks %}<li><a href="/admin/{{ track.id }}"{% if let Some(active) = selected %}{% if active.id == track.id %} aria-current="page"{% endif %}{% endif %}>{{ track.title }}</a></li>{% endfor %}
+  {% for track in track_links %}<li><a href="{{ track.link.url }}"{% if track.link.active %} aria-current="page"{% endif %}>{{ track.link.label }}</a></li>{% endfor %}
 </ul></nav>
+<form method="get" action="{{ path }}" role="search">
+  {% if !state.is_empty() %}<input type="hidden" name="state" value="{{ state }}">{% endif %}
+  <label for="admin-search">Search console</label>
+  <input id="admin-search" type="search" name="q" value="{{ q }}">
+  <button>Search</button>
+  {% if !q.is_empty() %}<a href="{{ clear_search }}">Clear</a>{% endif %}
+</form>
 {% if show_reviews || show_audits %}
 <nav aria-label="Moderation state">
-  <a href="{{ path }}"{% if state.is_empty() %} aria-current="true"{% endif %}>All states</a>
-  {% for filter in states %} · <a href="{{ path }}?state={{ filter }}"{% if state.as_str() == *filter %} aria-current="true"{% endif %}>{{ filter }}</a>{% endfor %}
+  {% for filter in state_links %}{% if !loop.first %} · {% endif %}<a href="{{ filter.url }}"{% if filter.active %} aria-current="true"{% endif %}>{{ filter.label }}</a>{% endfor %}
 </nav>
 {% endif %}
 {% if show_reviews %}
@@ -42,6 +47,9 @@
     {% endif %}
   </form></li>
 {% else %}<li>No reviews queued.</li>{% endfor %}</ul>
+{% let previous = reviews_pager.previous %}
+{% let next = reviews_pager.next %}
+{% include "pagination.html" %}
 {% for (track, id, sha, doc) in metadata %}
 <details class="fullnote" id="metadata-{{ track }}-{{ sha }}"><summary>{{ track }} / {{ id }} metadata · <code class="hash">{{ sha }}</code></summary><pre>{{ doc }}</pre></details>
 {% endfor %}
@@ -65,8 +73,8 @@
 {% endif %}
 {% if show_audits %}
 <h2>Audit bundles</h2>
-<ul>{% for entry in audits %}
-<li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.document["title"].as_str().unwrap_or("Audit bundle") }}</a>
+<ul>{% for row in audits %}{% let entry = row.entry %}
+<li><a href="/{{ entry.track_id }}/bundles/{{ entry.id }}">{{ entry.document["title"].as_str().unwrap_or("Audit bundle") }}</a> · {% if entry.published_at.is_some() %}published{% else %}{{ entry.state }}{% endif %}
   <details><summary>Bundle SHA-256</summary><code class="hash">{{ entry.id }}</code></details>
   <form method="post" action="/admin/{{ entry.track_id }}/bundles/{{ entry.id }}/publish">
     <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -75,9 +83,12 @@
     {% else %}<button name="action" value="publish">Publish</button>{% endif %}
   </form></li>
 {% else %}<li>No bundles queued.</li>{% endfor %}</ul>
+{% let previous = audits_pager.previous %}
+{% let next = audits_pager.next %}
+{% include "pagination.html" %}
 {% endif %}
-{% if selected.is_some() %}
-{% if !live_tracks.is_empty() %}
+{% if track_selected %}
+{% if show_live %}
 <h2>Live Values</h2>
 <ul>{% for value in live_values %}
   <li><code>{{ value.data.key }}</code> · {% if value.data.is_public %}Public{% else %}Private{% endif %} · <code>{{ value.data.value }}</code></li>
@@ -87,11 +98,11 @@
   <li>{{ development.data.title }} · {% if development.data.is_public %}Public{% else %}Private{% endif %} · {{ development.data.occurred_at }}<p>{{ development.data.summary }}</p></li>
 {% else %}<li>No developments.</li>{% endfor %}</ul>
 {% endif %}
-{% else if !live_tracks.is_empty() %}
+{% else if show_live %}
 <h2>Live Feeds</h2>
-<ul>{% for track in live_tracks %}<li><a href="/admin/{{ track.id }}">{{ track.title }}</a></li>{% endfor %}</ul>
+<ul>{% for track in track_links %}{% if track.live %}<li><a href="{{ track.link.url }}">{{ track.link.label }}</a></li>{% endif %}{% endfor %}</ul>
 {% endif %}
-{% if !live_tracks.is_empty() || !ship_states.is_empty() %}
+{% if show_live || !ship_states.is_empty() %}
 <h2>Peer Shipping status</h2>
 <p>Shipping status is shared across each peer’s tracks.</p>
 <div class="scroll" tabindex="0" role="region" aria-label="Peer shipping status">
@@ -126,8 +137,11 @@
       </form>
       {% else %}Current admin{% endif %}
     </td></tr>
-  {% endfor %}</tbody>
+  {% else %}<tr><td colspan="5">No matching principals.</td></tr>{% endfor %}</tbody>
 </table>
 </div>
+{% let previous = principals_pager.previous %}
+{% let next = principals_pager.next %}
+{% include "pagination.html" %}
 {% endif %}
 {% endblock %}

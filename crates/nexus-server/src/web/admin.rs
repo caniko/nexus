@@ -11,7 +11,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Form,
-    extract::{OriginalUri, Path, Query, Request, State},
+    extract::{FromRequest, OriginalUri, Path, Query, Request, State},
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Redirect, Response},
@@ -182,19 +182,27 @@ pub async fn logout_page(State(app): State<App>, headers: HeaderMap) -> Result<R
     .into_response())
 }
 
-pub async fn logout(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Form(form): Form<Csrf>,
-) -> Result<Response> {
-    let browser = session(&app, &headers).await?;
-    browser.csrf(&form.csrf)?;
-    app.store.delete_session(&browser.session.id).await?;
-    Ok((
-        [(header::SET_COOKIE, app.auth()?.clear_session())],
-        Redirect::to("/"),
-    )
-        .into_response())
+pub async fn logout(State(app): State<App>, request: Request) -> Result<Response> {
+    let auth = app.auth()?;
+    let clear = match auth.browser(request.headers()).await? {
+        Some(browser) => {
+            let Form(form) = match Form::<Csrf>::from_request(request, &app).await {
+                Ok(form) => form,
+                Err(rejection) => return Ok(rejection.into_response()),
+            };
+            browser.csrf(&form.csrf)?;
+            app.store.delete_session(&browser.session.id).await?;
+            true
+        }
+        None => auth.has_session_cookie(request.headers()),
+    };
+    let mut response = Redirect::to("/").into_response();
+    if clear {
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, auth.clear_session());
+    }
+    Ok(response)
 }
 
 #[derive(Template)]
@@ -205,13 +213,18 @@ struct Dashboard<'a> {
     admin: bool,
     principal_id: String,
     reviews: Vec<ReviewRow>,
-    audits: Vec<Entry>,
-    tracks: Vec<&'a TrackConfig>,
-    selected: Option<&'a TrackConfig>,
+    audits: Vec<TimedEntry>,
+    track_links: Vec<TrackLink<'a>>,
+    track_selected: bool,
     path: String,
     return_to: String,
-    state: String,
-    states: &'static [&'static str],
+    state: &'a str,
+    q: &'a str,
+    clear_search: String,
+    state_links: Vec<FilterLink<'static>>,
+    reviews_pager: Pagination,
+    audits_pager: Pagination,
+    principals_pager: Pagination,
     show_reviews: bool,
     show_audits: bool,
     show_disclosure: bool,
@@ -219,10 +232,35 @@ struct Dashboard<'a> {
     disclosure: Vec<Disclosure>,
     metadata: Vec<(String, String, String, String)>,
     principals: Vec<Principal>,
-    live_tracks: Vec<&'a TrackConfig>,
+    show_live: bool,
     live_values: Vec<LiveValue>,
     developments: Vec<Development>,
     ship_states: Vec<ShipState>,
+}
+
+struct FilterLink<'a> {
+    label: &'a str,
+    url: String,
+    active: bool,
+}
+
+struct TrackLink<'a> {
+    link: FilterLink<'a>,
+    live: bool,
+}
+
+struct TimedEntry {
+    created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    entry: Entry,
+}
+
+impl From<Entry> for TimedEntry {
+    fn from(entry: Entry) -> Self {
+        let created_at = entry.document["created_at"]
+            .as_str()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        Self { created_at, entry }
+    }
 }
 
 struct ReviewRow {
@@ -243,23 +281,173 @@ struct Disclosure {
 }
 
 const STATES: &[&str] = &["pending", "accepted", "published", "rejected"];
+const ADMIN_PAGE_SIZE: usize = 50;
+const MAX_SEARCH_BYTES: usize = 200;
+const DASHBOARD_CURSORS: [&str; 3] = ["reviews_page", "audits_page", "principals_page"];
+const CONSOLE: &str = "/admin";
+const TOKENS: &str = "/admin/tokens";
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 pub(super) struct DashboardQuery {
-    state: Option<String>,
+    state: String,
+    q: String,
+    reviews_page: u32,
+    audits_page: u32,
+    principals_page: u32,
 }
 
-fn admin_redirect(raw: Option<&str>) -> Redirect {
-    let path = sanitize_return_to(raw);
-    let under_admin = |p: &str| p == "/admin" || p.starts_with("/admin/");
-    let raw_path = path.split(['?', '#']).next().unwrap_or_default();
-    if under_admin(raw_path)
-        && url::Url::parse(&format!("https://nexus.invalid{path}"))
-            .is_ok_and(|url| under_admin(url.path()))
-    {
-        Redirect::to(&path)
+fn search_query(raw: &str) -> Result<&str> {
+    let q = raw.trim();
+    if q.len() > MAX_SEARCH_BYTES {
+        return Err(Error::Bad("search query is too long"));
+    }
+    Ok(q)
+}
+
+fn matches_search(term: &str, fields: &[&str]) -> bool {
+    term.is_empty()
+        || fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(term))
+}
+
+fn list_url(
+    path: &str,
+    state: &str,
+    q: &str,
+    cursors: impl IntoIterator<Item = (&'static str, u32)>,
+) -> String {
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in [("state", state), ("q", q)] {
+        if !value.is_empty() {
+            params.append_pair(key, value);
+        }
+    }
+    for (key, page) in cursors {
+        if page != 0 {
+            params.append_pair(key, &page.to_string());
+        }
+    }
+    let params = params.finish();
+    if params.is_empty() {
+        path.to_owned()
     } else {
-        Redirect::to("/admin")
+        format!("{path}?{params}")
+    }
+}
+
+struct Pagination {
+    previous: Option<String>,
+    next: Option<String>,
+}
+
+fn paginate<T>(rows: &mut Vec<T>, page: u32, url: impl Fn(u32) -> String) -> Pagination {
+    let start = (page as usize)
+        .saturating_mul(ADMIN_PAGE_SIZE)
+        .min(rows.len());
+    let end = start.saturating_add(ADMIN_PAGE_SIZE);
+    let has_next = rows.len() > end;
+    rows.truncate(end);
+    rows.drain(..start);
+    let previous = page.checked_sub(1).map(&url);
+    let next = has_next.then(|| page.checked_add(1).map(url)).flatten();
+    Pagination { previous, next }
+}
+
+fn entry_state(entry: &Entry) -> &str {
+    if entry.published_at.is_some() {
+        "published"
+    } else {
+        &entry.state
+    }
+}
+
+fn audit_label(entry: &Entry) -> &str {
+    entry.document["title"].as_str().unwrap_or("Audit bundle")
+}
+
+fn principal_status(principal: &Principal) -> &'static str {
+    if principal.disabled_at.is_some() {
+        "Disabled"
+    } else {
+        "Active"
+    }
+}
+
+fn sanitize_admin_return_to(raw: Option<&str>, fallback: &str) -> String {
+    let path = sanitize_return_to(raw);
+    let allowed = |p: &str| {
+        if fallback == TOKENS {
+            p == TOKENS
+        } else {
+            p == CONSOLE
+                || p.strip_prefix("/admin/")
+                    .is_some_and(|seg| !seg.is_empty() && !seg.contains('/'))
+        }
+    };
+    let raw_path = path.split(['?', '#']).next().unwrap_or_default();
+    if allowed(raw_path)
+        && url::Url::parse(&format!("https://nexus.invalid{path}"))
+            .is_ok_and(|url| allowed(url.path()))
+    {
+        path
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn action_error_page(
+    app: &App,
+    browser: &Browser,
+    status: StatusCode,
+    message: &'static str,
+    fallback: &str,
+    return_to: Option<&str>,
+) -> Result<Response> {
+    let title = status.canonical_reason().unwrap_or("Request failed");
+    let action = if fallback == TOKENS {
+        "Back to workload tokens"
+    } else {
+        "Back to reviewer console"
+    };
+    let html = render(ErrorPage {
+        page: app
+            .page("error", fallback, title, message)
+            .with_session(Some(browser))
+            .private(true),
+        title,
+        message,
+        action,
+        action_url: sanitize_admin_return_to(return_to, fallback),
+    })?;
+    Ok((status, html).into_response())
+}
+
+fn admin_action_error(
+    app: &App,
+    browser: &Browser,
+    error: Error,
+    fallback: &str,
+    return_to: Option<&str>,
+) -> Result<Response> {
+    if matches!(error, Error::Unauthorized | Error::Forbidden) {
+        return Err(error);
+    }
+    let (status, message) = error.status_and_message();
+    action_error_page(app, browser, status, message, fallback, return_to)
+}
+
+fn finish_action(
+    app: &App,
+    browser: &Browser,
+    result: Result<()>,
+    fallback: &str,
+    return_to: Option<&str>,
+) -> Result<Response> {
+    match result {
+        Ok(()) => Ok(Redirect::to(&sanitize_admin_return_to(return_to, fallback)).into_response()),
+        Err(error) => admin_action_error(app, browser, error, fallback, return_to),
     }
 }
 
@@ -314,22 +502,75 @@ async fn dashboard(
     let browser = reviewer(app, headers).await?;
     let selected = slug.map(|slug| app.track(slug)).transpose()?;
     let tracks: Vec<_> = app.config().tracks.iter().filter(|t| t.enabled).collect();
-    let state = query.state.unwrap_or_default();
-    if !state.is_empty() && !STATES.contains(&state.as_str()) {
+    let state = query.state.as_str();
+    if !state.is_empty() && !STATES.contains(&state) {
         return Err(Error::Bad("invalid moderation state"));
     }
-    let path = selected.map_or_else(|| "/admin".into(), |track| format!("/admin/{}", track.id));
-    let return_to = if state.is_empty() {
-        path.clone()
+    let q = search_query(&query.q)?;
+    let term = q.to_lowercase();
+    let effective_state = if selected.is_some_and(|track| track.kind == TrackKind::LiveFeed) {
+        ""
     } else {
-        format!("{path}?state={state}")
+        state
     };
+    let path = selected.map_or_else(|| CONSOLE.into(), |track| format!("{CONSOLE}/{}", track.id));
+    let pages = [query.reviews_page, query.audits_page, query.principals_page];
+    let dashboard_url = |pages: [u32; 3]| {
+        list_url(
+            &path,
+            effective_state,
+            q,
+            DASHBOARD_CURSORS.into_iter().zip(pages),
+        )
+    };
+    let return_to = dashboard_url(pages);
+    let page_url = |list: usize| {
+        move |page| {
+            let mut pages = pages;
+            pages[list] = page;
+            dashboard_url(pages)
+        }
+    };
+    let clear_search = list_url(&path, effective_state, "", []);
+    let state_links = std::iter::once(("All states", ""))
+        .chain(STATES.iter().map(|&state| (state, state)))
+        .map(|(label, filter)| FilterLink {
+            label,
+            url: list_url(&path, filter, q, []),
+            active: filter == effective_state,
+        })
+        .collect();
+    let track_links = std::iter::once(TrackLink {
+        link: FilterLink {
+            label: "All tracks",
+            url: list_url(CONSOLE, effective_state, q, []),
+            active: selected.is_none(),
+        },
+        live: false,
+    })
+    .chain(tracks.iter().map(|track| {
+        let live = track.kind == TrackKind::LiveFeed;
+        TrackLink {
+            link: FilterLink {
+                label: &track.title,
+                url: list_url(
+                    &format!("{CONSOLE}/{}", track.id),
+                    if live { "" } else { effective_state },
+                    q,
+                    [],
+                ),
+                active: selected.is_some_and(|active| active.id == track.id),
+            },
+            live,
+        }
+    }))
+    .collect();
     let mut reviews = Vec::new();
     let mut audits = Vec::new();
     let mut show_reviews = false;
     let mut show_audits = false;
     let mut disclosure_tracks = Vec::new();
-    let mut live_tracks = Vec::new();
+    let mut show_live = false;
     #[allow(unused_mut)]
     let mut disclosure = Vec::new();
     #[cfg(feature = "brick-disclosure")]
@@ -343,7 +584,7 @@ async fn dashboard(
     {
         match track.kind {
             TrackKind::LiveFeed => {
-                live_tracks.push(track);
+                show_live = true;
                 continue;
             }
             TrackKind::Audit if cfg!(feature = "brick-audit") => show_audits = true,
@@ -351,18 +592,41 @@ async fn dashboard(
             TrackKind::Dandi | TrackKind::SubjectReview => show_reviews = true,
         }
         let entries = app.store.entries(track, false, None).await?;
-        let entries = entries.into_iter().filter(|entry| {
-            state.is_empty()
-                || if entry.published_at.is_some() {
-                    state == "published"
-                } else {
-                    entry.state == state
-                }
-        });
+        let entries = entries
+            .into_iter()
+            .filter(|entry| effective_state.is_empty() || entry_state(entry) == effective_state);
         if track.kind == TrackKind::Audit {
-            audits.extend(entries);
+            audits.extend(
+                entries
+                    .filter(|entry| {
+                        matches_search(
+                            &term,
+                            &[
+                                &entry.id,
+                                &entry.track_id,
+                                entry_state(entry),
+                                audit_label(entry),
+                            ],
+                        )
+                    })
+                    .map(TimedEntry::from),
+            );
         } else {
-            reviews.extend(entries);
+            reviews.extend(
+                entries
+                    .filter(|entry| {
+                        matches_search(
+                            &term,
+                            &[
+                                &entry.id,
+                                &entry.track_id,
+                                entry.dandiset_id.as_deref().unwrap_or_default(),
+                                entry_state(entry),
+                            ],
+                        ) || matches_search(&term, &[&ReviewSummary::label(entry)])
+                    })
+                    .map(TimedEntry::from),
+            );
         }
         if cfg!(feature = "brick-disclosure") && track.disclosure {
             disclosure_tracks.push(track);
@@ -397,13 +661,25 @@ async fn dashboard(
     }
     // Both stores return canonical documents; sort across tracks without changing public lists.
     for entries in [&mut reviews, &mut audits] {
-        entries.sort_by_cached_key(|entry| {
-            let created_at = entry.document["created_at"]
-                .as_str()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-            (std::cmp::Reverse(created_at), entry.id.clone())
+        entries.sort_unstable_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.entry.id.cmp(&b.entry.id))
+                .then_with(|| a.entry.track_id.cmp(&b.entry.track_id))
         });
     }
+    let reviews_pager = paginate(&mut reviews, pages[0], page_url(0));
+    let audits_pager = paginate(&mut audits, pages[1], page_url(1));
+    let mut principals = if browser.admin {
+        app.store.list_principals().await?
+    } else {
+        vec![]
+    };
+    principals
+        .retain(|p| matches_search(&term, &[&p.id, &p.subject, &p.issuer, principal_status(p)]));
+    // Principals have no creation timestamp; use the ID on both stores.
+    principals.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let principals_pager = paginate(&mut principals, pages[2], page_url(2));
     let (live_values, developments) =
         if let Some(track) = selected.filter(|track| track.kind == TrackKind::LiveFeed) {
             let live = app.live()?;
@@ -423,7 +699,7 @@ async fn dashboard(
     }
     ship_states.sort_unstable_by(|a, b| a.target_id.cmp(&b.target_id));
     let mut metadata = BTreeMap::new();
-    for review in &reviews {
+    for TimedEntry { entry: review, .. } in &reviews {
         if let Some(id) = &review.dandiset_id
             && !metadata.contains_key(&(review.track_id.clone(), id.clone()))
         {
@@ -444,7 +720,7 @@ async fn dashboard(
     }
     let reviews = reviews
         .into_iter()
-        .map(|entry| -> Result<_> {
+        .map(|TimedEntry { entry, .. }| -> Result<_> {
             let track = app.track(&entry.track_id)?;
             let metadata_sha = entry
                 .dandiset_id
@@ -480,26 +756,27 @@ async fn dashboard(
             .private(true),
         csrf: browser.session.csrf,
         admin: browser.admin,
-        principals: if browser.admin {
-            app.store.list_principals().await?
-        } else {
-            vec![]
-        },
+        principals,
         principal_id: browser.principal.id,
         reviews,
         audits,
-        tracks,
-        selected,
+        track_links,
+        track_selected: selected.is_some(),
         path,
         return_to,
-        state,
-        states: STATES,
+        state: effective_state,
+        q,
+        clear_search,
+        state_links,
+        reviews_pager,
+        audits_pager,
+        principals_pager,
         show_reviews,
         show_audits,
         show_disclosure: cfg!(feature = "brick-disclosure") && show_reviews,
         disclosure_tracks,
         disclosure,
-        live_tracks,
+        show_live,
         live_values,
         developments,
         ship_states,
@@ -525,13 +802,12 @@ pub(super) struct Moderation {
 
 async fn moderate(
     app: &App,
-    id: String,
-    browser: Browser,
-    form: Moderation,
+    id: &str,
+    browser: &Browser,
+    form: &Moderation,
     track: &TrackConfig,
-) -> Result<Redirect> {
-    browser.csrf(&form.csrf)?;
-    if !valid_sha(&id) {
+) -> Result<()> {
+    if !valid_sha(id) {
         return Err(Error::NotFound);
     }
     let digest = form
@@ -560,7 +836,7 @@ async fn moderate(
         .moderate(
             browser.credential(),
             track,
-            &id,
+            id,
             form.action,
             now(),
             PublicationApproval {
@@ -573,7 +849,22 @@ async fn moderate(
     if matches!(form.action, Action::Publish | Action::Unpublish) {
         app.refresh_highlights_after_write().await;
     }
-    Ok(admin_redirect(form.return_to.as_deref()))
+    Ok(())
+}
+
+async fn moderate_response(
+    app: &App,
+    id: &str,
+    browser: Browser,
+    form: Moderation,
+    track: Result<&TrackConfig>,
+) -> Result<Response> {
+    browser.csrf(&form.csrf)?;
+    let result = match track {
+        Ok(track) => moderate(app, id, &browser, &form, track).await,
+        Err(error) => Err(error),
+    };
+    finish_action(app, &browser, result, CONSOLE, form.return_to.as_deref())
 }
 
 pub async fn review_state(
@@ -581,9 +872,9 @@ pub async fn review_state(
     Path((slug, id)): Path<(String, String)>,
     headers: HeaderMap,
     Form(form): Form<Moderation>,
-) -> Result<Redirect> {
+) -> Result<Response> {
     let browser = reviewer(&app, &headers).await?;
-    moderate(&app, id, browser, form, app.review_track(&slug)?).await
+    moderate_response(&app, &id, browser, form, app.review_track(&slug)).await
 }
 
 pub async fn audit_state(
@@ -591,14 +882,14 @@ pub async fn audit_state(
     Path((slug, id)): Path<(String, String)>,
     headers: HeaderMap,
     Form(form): Form<Moderation>,
-) -> Result<Redirect> {
+) -> Result<Response> {
     let browser = reviewer(&app, &headers).await?;
-    moderate(
+    moderate_response(
         &app,
-        id,
+        &id,
         browser,
         form,
-        app.kind_track(&slug, TrackKind::Audit)?,
+        app.kind_track(&slug, TrackKind::Audit),
     )
     .await
 }
@@ -613,16 +904,20 @@ pub(super) struct FeedbackForm {
 }
 
 #[cfg(feature = "brick-disclosure")]
-pub async fn feedback(
-    State(app): State<App>,
-    Path(slug): Path<String>,
-    headers: HeaderMap,
-    Form(form): Form<FeedbackForm>,
-) -> Result<Redirect> {
-    let browser = reviewer(&app, &headers).await?;
-    let track = app.disclosure_track(&slug)?;
-    browser.csrf(&form.csrf)?;
-    let doc = parse_json(form.record.as_bytes())?;
+#[derive(Template)]
+#[template(path = "feedback-retry.html")]
+struct FeedbackRetry<'a> {
+    page: super::Page<'a>,
+    message: &'static str,
+    path: String,
+    csrf: &'a str,
+    return_to: String,
+    record: &'a str,
+}
+
+#[cfg(feature = "brick-disclosure")]
+async fn save_feedback(app: &App, browser: &Browser, track: &TrackConfig, raw: &str) -> Result<()> {
+    let doc = parse_json(raw.as_bytes())?;
     if track.kind == TrackKind::Dandi && doc.get("dandiset_id").is_none() {
         return Err(Error::Bad("DANDI feedback requires dandiset_id"));
     }
@@ -630,9 +925,57 @@ pub async fn feedback(
     app.store
         .put_feedback(browser.credential(), track, record, timers, doc)
         .await?;
-    app.project_live_track(track).await?;
+    Ok(())
+}
+
+#[cfg(feature = "brick-disclosure")]
+pub async fn feedback(
+    State(app): State<App>,
+    Path(slug): Path<String>,
+    request: Request,
+) -> Result<Response> {
+    let browser = reviewer(&app, request.headers()).await?;
+    let Form(form) = match Form::<FeedbackForm>::from_request(request, &app).await {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let return_to = form.return_to.as_deref();
+    browser.csrf(&form.csrf)?;
+    let track = match app.disclosure_track(&slug) {
+        Ok(track) => track,
+        Err(error) => return admin_action_error(&app, &browser, error, CONSOLE, return_to),
+    };
+    if let Err(error) = save_feedback(&app, &browser, track, &form.record).await {
+        if !matches!(error, Error::Bad(_) | Error::Conflict | Error::TooLarge) {
+            return admin_action_error(&app, &browser, error, CONSOLE, return_to);
+        }
+        let (status, message) = error.status_and_message();
+        let html = render(FeedbackRetry {
+            page: app
+                .page("admin", CONSOLE, "Feedback was not saved", message)
+                .with_session(Some(&browser))
+                .private(true),
+            message,
+            path: format!("{CONSOLE}/{}/feedback", track.id),
+            csrf: &browser.session.csrf,
+            return_to: sanitize_admin_return_to(return_to, CONSOLE),
+            record: &form.record,
+        })?;
+        return Ok((status, html).into_response());
+    }
+    if let Err(error) = app.project_live_track(track).await {
+        let (status, _) = error.status_and_message();
+        return action_error_page(
+            &app,
+            &browser,
+            status,
+            "Feedback was saved, but live track projection failed.",
+            CONSOLE,
+            return_to,
+        );
+    }
     app.refresh_highlights_after_write().await;
-    Ok(admin_redirect(form.return_to.as_deref()))
+    finish_action(&app, &browser, Ok(()), CONSOLE, return_to)
 }
 
 fn principal_id(id: &str) -> Result<()> {
@@ -659,18 +1002,22 @@ async fn disable_principal(
     headers: HeaderMap,
     id: String,
     form: AdminForm,
-) -> Result<Redirect> {
+) -> Result<Response> {
     let browser = session(&app, &headers).await?;
     if !browser.admin {
         return Err(Error::Forbidden);
     }
     browser.csrf(&form.csrf)?;
-    principal_id(&id)?;
-    if browser.principal.id == id {
-        return Err(Error::Bad("cannot disable your own principal"));
+    let result = async {
+        principal_id(&id)?;
+        if browser.principal.id == id {
+            return Err(Error::Bad("cannot disable your own principal"));
+        }
+        app.store.disable(browser.credential(), &id, now()).await?;
+        Ok(())
     }
-    app.store.disable(browser.credential(), &id, now()).await?;
-    Ok(admin_redirect(form.return_to.as_deref()))
+    .await;
+    finish_action(&app, &browser, result, CONSOLE, form.return_to.as_deref())
 }
 
 pub async fn disable(
@@ -678,7 +1025,7 @@ pub async fn disable(
     Path(id): Path<String>,
     headers: HeaderMap,
     Form(form): Form<AdminForm>,
-) -> Result<Redirect> {
+) -> Result<Response> {
     disable_principal(app, headers, id, form).await
 }
 
@@ -686,7 +1033,7 @@ pub async fn disable_form(
     State(app): State<App>,
     headers: HeaderMap,
     Form(form): Form<DisableForm>,
-) -> Result<Redirect> {
+) -> Result<Response> {
     disable_principal(app, headers, form.principal, form.action).await
 }
 
@@ -695,17 +1042,21 @@ pub async fn enable(
     Path(id): Path<String>,
     headers: HeaderMap,
     Form(form): Form<AdminForm>,
-) -> Result<Redirect> {
+) -> Result<Response> {
     let browser = session(&app, &headers).await?;
     if !browser.admin {
         return Err(Error::Forbidden);
     }
     browser.csrf(&form.csrf)?;
-    principal_id(&id)?;
-    app.store
-        .enable_principal(browser.credential(), &id)
-        .await?;
-    Ok(admin_redirect(form.return_to.as_deref()))
+    let result = async {
+        principal_id(&id)?;
+        app.store
+            .enable_principal(browser.credential(), &id)
+            .await?;
+        Ok(())
+    }
+    .await;
+    finish_action(&app, &browser, result, CONSOLE, form.return_to.as_deref())
 }
 
 #[derive(Template)]
@@ -715,10 +1066,15 @@ struct Tokens<'a> {
     csrf: String,
     tokens: Vec<TokenRow>,
     admin: bool,
+    q: &'a str,
+    return_to: String,
+    previous: Option<String>,
+    next: Option<String>,
 }
 
 struct TokenRow {
     id: String,
+    name: Option<String>,
     scope: String,
     allow: String,
     tracks: String,
@@ -743,6 +1099,7 @@ impl From<Token> for TokenRow {
             .unwrap_or_else(|| "Never".to_owned());
         Self {
             id: t.id,
+            name: t.managed_name,
             owner: t.principal_id,
             subject: String::new(),
             managed,
@@ -763,34 +1120,71 @@ impl From<Token> for TokenRow {
     }
 }
 
-pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct TokensQuery {
+    q: String,
+    page: u32,
+}
+
+pub async fn tokens(
+    State(app): State<App>,
+    Query(query): Query<TokensQuery>,
+    headers: HeaderMap,
+) -> Result<Response> {
     let browser = reviewer(&app, &headers).await?;
-    let list = if browser.admin {
+    let q = search_query(&query.q)?;
+    let term = q.to_lowercase();
+    let (list, principals) = if browser.admin {
         let principals: BTreeMap<_, _> = app
             .store
             .list_principals()
             .await?
             .into_iter()
-            .map(|principal| (principal.id, principal.subject))
+            .map(|p| (p.id, p.subject))
             .collect();
-        app.store
-            .all_tokens()
-            .await?
-            .into_iter()
-            .map(|token| {
-                let mut row = TokenRow::from(token);
-                row.subject = principals.get(&row.owner).cloned().unwrap_or_default();
-                row
-            })
-            .collect()
+        (app.store.all_tokens().await?, principals)
     } else {
-        app.store
-            .tokens(&browser.principal.id)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        (
+            app.store.tokens(&browser.principal.id).await?,
+            BTreeMap::new(),
+        )
     };
+    let mut list: Vec<_> = list
+        .into_iter()
+        .filter_map(|token| {
+            let mut row = TokenRow::from(token);
+            let subject = principals.get(&row.owner).map_or("", String::as_str);
+            let matches = matches_search(
+                &term,
+                &[
+                    &row.id,
+                    row.name.as_deref().unwrap_or_default(),
+                    &row.tracks,
+                    &row.allow,
+                    &row.scope,
+                    &row.expires,
+                    row.state,
+                    if row.managed {
+                        "Managed"
+                    } else {
+                        "User-minted"
+                    },
+                    if browser.admin { &row.owner } else { "" },
+                    subject,
+                ],
+            );
+            if matches {
+                row.subject = subject.to_owned();
+                Some(row)
+            } else {
+                None
+            }
+        })
+        .collect();
+    list.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    let page_url = |page| list_url(TOKENS, "", q, [("page", page)]);
+    let Pagination { previous, next } = paginate(&mut list, query.page, page_url);
     Ok(render(Tokens {
         page: app
             .page(
@@ -804,6 +1198,10 @@ pub async fn tokens(State(app): State<App>, headers: HeaderMap) -> Result<Respon
         csrf: browser.session.csrf,
         tokens: list,
         admin: browser.admin,
+        q,
+        return_to: page_url(query.page),
+        previous,
+        next,
     })?
     .into_response())
 }
@@ -818,6 +1216,7 @@ pub(super) struct TokenForm {
     track_scope: String,
     #[serde(default)]
     expiry_days: String,
+    return_to: Option<String>,
 }
 
 #[derive(Template)]
@@ -831,9 +1230,16 @@ pub async fn mint(
     State(app): State<App>,
     headers: HeaderMap,
     Form(form): Form<TokenForm>,
-) -> Result<Html<String>> {
+) -> Result<Response> {
     let browser = reviewer(&app, &headers).await?;
     browser.csrf(&form.csrf)?;
+    match mint_token(&app, &browser, &form).await {
+        Ok(html) => Ok(html.into_response()),
+        Err(error) => admin_action_error(&app, &browser, error, TOKENS, form.return_to.as_deref()),
+    }
+}
+
+async fn mint_token(app: &App, browser: &Browser, form: &TokenForm) -> Result<Html<String>> {
     let parse = |raw: &str| {
         let mut items: Vec<_> = raw
             .split([',', ' ', '\n', '\r', '\t'])
@@ -874,7 +1280,7 @@ pub async fn mint(
                 "New workload token",
                 "Copy a newly issued upload token.",
             )
-            .with_session(Some(&browser))
+            .with_session(Some(browser))
             .private(true),
         token,
     })
@@ -884,15 +1290,19 @@ pub async fn revoke(
     State(app): State<App>,
     Path(id): Path<String>,
     headers: HeaderMap,
-    Form(form): Form<Csrf>,
-) -> Result<Redirect> {
+    Form(form): Form<AdminForm>,
+) -> Result<Response> {
     let browser = reviewer(&app, &headers).await?;
     browser.csrf(&form.csrf)?;
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::NotFound);
+    let result = async {
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::NotFound);
+        }
+        app.store
+            .revoke_token(browser.credential(), &id, now(), browser.admin)
+            .await?;
+        Ok(())
     }
-    app.store
-        .revoke_token(browser.credential(), &id, now(), browser.admin)
-        .await?;
-    Ok(Redirect::to("/admin/tokens"))
+    .await;
+    finish_action(&app, &browser, result, TOKENS, form.return_to.as_deref())
 }
