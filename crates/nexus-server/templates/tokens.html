@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "pagination.html" as pagination %}
 {% block content %}
 <h1>Workload tokens</h1>
 <form method="get" action="/admin/tokens" role="search">
@@ -19,7 +20,7 @@
   <button>Mint upload token</button>
 </form>
 <ul>{% for token in tokens %}
-  <li><code class="hash">{{ token.id }}</code> · <span class="tag">{{ token.state }}</span> · {{ token.scope }} · Tracks: {{ token.tracks }} · Subjects: {{ token.allow }} · Expiry: {{ token.expires }}
+  <li><code class="hash">{{ token.id }}</code> · <span class="tag">{{ token.state }}</span> · {{ token.scope }} · Tracks: {{ token.tracks }} · Subjects: {{ token.allow }} · Expiry: {{ token.expires }} · Last used: {{ token.last_used }}
     {% if let Some(name) = token.name %} · {{ name }}{% endif %}
     {% if admin %} · Owner: {{ token.subject }} (<code class="hash">{{ token.owner }}</code>){% endif %}
     · {% if token.managed %}<span class="tag">Managed</span>{% else %}User-minted{% endif %}
@@ -30,5 +31,5 @@
     </form>{% endif %}
   </li>
 {% else %}<li>No tokens.</li>{% endfor %}</ul>
-{% include "pagination.html" %}
+{{ pagination::pages(previous, next, "Token pages") }}
 {% endblock %}

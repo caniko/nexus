@@ -5,6 +5,8 @@
 ))]
 
 mod common;
+#[path = "http/feedback_projection.rs"]
+mod feedback_projection;
 #[path = "http/highlights.rs"]
 mod highlights;
 #[path = "http/live.rs"]
@@ -22,8 +24,8 @@ use nexus_core::{
     feedback::FeedbackRecord, now, parse_json, sha256,
 };
 use nexus_server::db::{
-    Action, Credential, MemoryStore, NexusStore, Package, PgStore, PublicationApproval, StoreError,
-    Token,
+    Action, AdminEntryQuery, AdminTokenQuery, Credential, MemoryStore, NexusStore, Package,
+    PgStore, PublicationApproval, StoreError, Token,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::Ordering};
@@ -288,6 +290,7 @@ async fn audit_ledger_paginates_filtered_results_without_a_status_dropdown() {
     assert!(!first.contains("Fixture bundle 100"));
     assert!(!first.contains("<select name=\"status\""));
     assert!(!first.contains("Previous results"));
+    assert!(first.contains("aria-label=\"Result pages\""));
     assert!(first.contains("href=\"/audits?q=Fixture&#38;sort=title&#38;page=1\">Next results"));
     let second = text(get(&nexus, "/audits?q=Fixture&sort=title&page=1", None).await).await;
     assert_eq!(second.matches("/audits/bundles/").count(), 1);
@@ -723,10 +726,74 @@ async fn oidc_code_callback_preserves_retry_only_after_consuming_bound_state() {
 }
 
 #[tokio::test]
+async fn full_login_queue_preserves_only_sanitized_retry_links() {
+    let (oidc, server) = mock_oidc().await;
+    let router = app_with(
+        Arc::new(MemoryStore::default()),
+        &oidc,
+        true,
+        nexus_core::NexusConfig::default(),
+        nexus_server::web::RateLimit::new(1_000, 1_100).unwrap(),
+    )
+    .await;
+    for _ in 0..1024 {
+        let response = get(&router, "/auth/login", None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    }
+    for (path, retry) in [
+        (FILTERED_ADMIN_LOGIN, FILTERED_ADMIN_LOGIN),
+        ("/auth/login?next=%2F%2Fexample.test", "/auth/login"),
+    ] {
+        let response = get(&router, path, None).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let page = sign_in_error_html(response, retry).await;
+        assert!(page.contains("content=\"noindex, nofollow\""));
+        assert!(page.contains(&format!("href=\"{retry}\">Try signing in again</a>")));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn oidc_callback_provider_timeout_clears_binding_and_preserves_retry() {
+    let (oidc, server) = mock_oidc().await;
+    let store = Arc::new(MemoryStore::default());
+    let router = app(store.clone(), &oidc, true).await;
+    let (callback, binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
+    let stalled = callback.replace("mock-web-code", "stall-exchange");
+    let stalled_request = get(&router, &stalled, Some(&binding));
+    tokio::pin!(stalled_request);
+    tokio::select! {
+        () = oidc.stalled_exchange.notified() => {}
+        response = &mut stalled_request => panic!("exchange did not stall: {}", response.status()),
+    }
+    tokio::time::pause();
+    let response = stalled_request.await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .count(),
+        1
+    );
+    assert_eq!(response.headers()[header::SET_COOKIE], CLEAR_OIDC_BINDING);
+    sign_in_error_html(response, FILTERED_ADMIN_LOGIN).await;
+    let replay = get(&router, &callback, Some(&binding)).await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    assert!(!replay.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 1);
+    assert!(store.list_principals().await.unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state() {
     let (oidc, server) = mock_oidc().await;
     let router = app(Arc::new(MemoryStore::default()), &oidc, true).await;
     let (_, other_binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
+    let oversize_code = format!("&code={}", "x".repeat(4097));
     for (provider_query, status, message) in [
         (
             "&error=access_denied&error_description=do-not-echo",
@@ -743,17 +810,24 @@ async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state
             StatusCode::UNAUTHORIZED,
             "Sign-in could not be completed.",
         ),
+        (
+            oversize_code.as_str(),
+            StatusCode::UNAUTHORIZED,
+            "Sign-in could not be completed.",
+        ),
     ] {
+        let exchanges_before = oidc.exchange_count.load(Ordering::Relaxed);
         let (callback, binding) = begin_at(&router, &oidc, FILTERED_ADMIN_LOGIN).await;
         let state = callback.split_once("&state=").unwrap().1;
         let bound_query = format!("/auth/callback?state={state}&next=%2Fevil{provider_query}");
         let no_state = format!("/auth/callback?next=%2Fevil{provider_query}");
         for (path, cookie, consumes) in [
-            (bound_query.as_str(), other_binding.as_str(), false),
-            (no_state.as_str(), binding.as_str(), false),
-            (bound_query.as_str(), binding.as_str(), true),
+            (bound_query.as_str(), None, false),
+            (bound_query.as_str(), Some(other_binding.as_str()), false),
+            (no_state.as_str(), Some(binding.as_str()), false),
+            (bound_query.as_str(), Some(binding.as_str()), true),
         ] {
-            let response = get(&router, path, Some(cookie)).await;
+            let response = get(&router, path, cookie).await;
             assert_eq!(response.status(), status);
             let login = if consumes {
                 assert_eq!(response.headers()[header::SET_COOKIE], CLEAR_OIDC_BINDING);
@@ -771,6 +845,10 @@ async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
         assert!(!replay.headers().contains_key(header::SET_COOKIE));
         sign_in_error_html(replay, "/auth/login").await;
+        assert_eq!(
+            oidc.exchange_count.load(Ordering::Relaxed),
+            exchanges_before
+        );
     }
     assert_eq!(oidc.exchange_count.load(Ordering::Relaxed), 0);
     for query in ["", "?error=server_error", "?code=mock-web-code"] {
@@ -783,6 +861,235 @@ async fn oidc_error_callback_clears_the_cookie_only_when_it_consumes_bound_state
                 .contains("Sign-in could not be completed.")
         );
     }
+    server.abort();
+}
+
+#[tokio::test]
+async fn browser_session_self_service() {
+    session_self_service(Arc::new(MemoryStore::default())).await;
+}
+
+async fn session_self_service(store: Arc<dyn NexusStore>) {
+    const PATH: &str = "/auth/sessions";
+    const REVOKE: &str = "/auth/sessions/revoke";
+    const REVOKE_OTHERS: &str = "/auth/sessions/revoke-others";
+    const SELECTOR: &str = "name=\"selector\" value=\"";
+
+    let (oidc, server) = mock_oidc().await;
+    let router = app(store.clone(), &oidc, true).await;
+    assert_action_html(
+        get(&router, PATH, None).await,
+        StatusCode::UNAUTHORIZED,
+        "/auth/login",
+        "Sign in",
+    )
+    .await;
+    oidc.ordinary_browser.store(true, Ordering::Relaxed);
+    let current = login_cookie(&router, &oidc).await;
+    let first = login_cookie(&router, &oidc).await;
+    let second = login_cookie(&router, &oidc).await;
+    oidc.ordinary_browser.store(false, Ordering::Relaxed);
+    let different_user = login_cookie(&router, &oidc).await;
+    let different_user_peer = login_cookie(&router, &oidc).await;
+
+    let now = now();
+    let mut seeded = Vec::new();
+    for (cookie, ttl) in [
+        (&current, 60),
+        (&first, 120),
+        (&second, 120),
+        (&different_user, 180),
+        (&different_user_peer, 240),
+    ] {
+        let raw = cookie.split_once('=').unwrap().1.split_once('.').unwrap().0;
+        let id = sha256(raw.as_bytes());
+        let mut row = store.session(&id).await.unwrap().unwrap();
+        store.delete_session(&id).await.unwrap();
+        row.expires_at = now + ttl;
+        store.create_session(row.clone(), now).await.unwrap();
+        seeded.push(row);
+    }
+    let [caller, first_row, second_row, foreign, foreign_peer] = seeded.as_slice() else {
+        unreachable!();
+    };
+    let expired = nexus_server::db::Session {
+        id: "f".repeat(64),
+        principal_id: caller.principal_id.clone(),
+        csrf: "expired-csrf".into(),
+        reviewer: false,
+        expires_at: now,
+    };
+    store.create_session(expired.clone(), now).await.unwrap();
+
+    let response = get(&router, PATH, Some(&current)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_strict_html(&response);
+    let page = text(response).await;
+    assert!(page.contains("content=\"noindex, nofollow\""));
+    assert!(!page.contains("Reviewer console"));
+    let current_badge = page.find("Current session").unwrap();
+    assert!(current_badge < page.find(SELECTOR).unwrap());
+    assert_eq!(page.matches("<time ").count(), 3);
+    assert_eq!(page.matches("Sign out other sessions").count(), 1);
+    for row in [caller, first_row, second_row] {
+        let expiry = chrono::DateTime::from_timestamp(row.expires_at, 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert!(page.contains(&format!("<time datetime=\"{expiry}\">{expiry}</time>")));
+    }
+    for row in [
+        caller,
+        first_row,
+        second_row,
+        foreign,
+        foreign_peer,
+        &expired,
+    ] {
+        assert!(!page.contains(&row.id));
+        if row.id != caller.id {
+            assert!(!page.contains(&row.csrf));
+        }
+    }
+    for cookie in [
+        &current,
+        &first,
+        &second,
+        &different_user,
+        &different_user_peer,
+    ] {
+        assert!(!page.contains(cookie.split_once('=').unwrap().1));
+    }
+    let other_page = text(get(&router, PATH, Some(&different_user)).await).await;
+    let foreign_selector = hidden(&other_page, SELECTOR, '"');
+    let selectors: Vec<_> = page
+        .split(SELECTOR)
+        .skip(1)
+        .map(|part| part.split_once('"').unwrap().0)
+        .collect();
+    assert_eq!(selectors.len(), 2);
+    let csrf = caller.csrf.as_str();
+    for path in [REVOKE, REVOKE_OTHERS] {
+        for data in [vec![("selector", selectors[0])], vec![("csrf", "wrong")]] {
+            assert_eq!(
+                form(&router, path, &current, &data).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let bearer = send(
+            &router,
+            request(Method::POST, path)
+                .header(header::COOKIE, &current)
+                .header(header::AUTHORIZATION, "Bearer not-a-browser-session"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(bearer.status(), StatusCode::FORBIDDEN);
+    }
+    for selector in ["forged", &foreign_selector] {
+        assert_action_html(
+            form(
+                &router,
+                REVOKE,
+                &current,
+                &[("csrf", csrf), ("selector", selector)],
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            PATH,
+            "Back to sessions",
+        )
+        .await;
+    }
+
+    let revoke = [("csrf", csrf), ("selector", selectors[0])];
+    let invalidate = |store: Arc<dyn NexusStore>, mut row: nexus_server::db::Session, expires| async move {
+        store.delete_session(&row.id).await.unwrap();
+        if expires {
+            row.expires_at = now;
+            store.create_session(row, now).await.unwrap();
+        }
+    };
+    for expires in [false, true] {
+        invalidate(store.clone(), caller.clone(), expires).await;
+        assert!(matches!(
+            store
+                .delete_other_session(&caller.principal_id, &caller.id, &first_row.id, now)
+                .await,
+            Err(StoreError::Unauthorized)
+        ));
+        assert!(matches!(
+            store
+                .delete_other_sessions(&caller.principal_id, &caller.id)
+                .await,
+            Err(StoreError::Unauthorized)
+        ));
+        for path in [REVOKE, REVOKE_OTHERS] {
+            store.delete_session(&caller.id).await.unwrap();
+            store.create_session(caller.clone(), now).await.unwrap();
+            let invalidate = invalidate(store.clone(), caller.clone(), expires);
+            let params = format!("csrf={csrf}&selector={}", selectors[0]);
+            // The handler authenticates the browser before polling the form body.
+            let body = Body::from_stream(futures_util::stream::once(async move {
+                invalidate.await;
+                Ok::<_, std::convert::Infallible>(params)
+            }));
+            let response = send(
+                &router,
+                request(Method::POST, path)
+                    .header(header::COOKIE, &current)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+                body,
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path}, expires={expires}"
+            );
+            for live in [first_row, second_row] {
+                assert!(store.session(&live.id).await.unwrap().is_some());
+            }
+        }
+    }
+    store.delete_session(&caller.id).await.unwrap();
+    store.create_session(caller.clone(), now).await.unwrap();
+    store.create_session(expired.clone(), now).await.unwrap();
+    assert_redirect(&form(&router, REVOKE, &current, &revoke).await, PATH);
+    let (removed, remaining) = if first_row.id < second_row.id {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    assert_eq!(
+        get(&router, PATH, Some(removed)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(&router, PATH, Some(remaining)).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        form(&router, REVOKE, &current, &revoke).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_redirect(
+        &form(&router, REVOKE_OTHERS, &current, &[("csrf", csrf)]).await,
+        PATH,
+    );
+    assert_eq!(
+        get(&router, PATH, Some(remaining)).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(store.session(&expired.id).await.unwrap().is_none());
+    for cookie in [&current, &different_user, &different_user_peer] {
+        assert_eq!(
+            get(&router, PATH, Some(cookie)).await.status(),
+            StatusCode::OK
+        );
+    }
+    let page = text(get(&router, PATH, Some(&current)).await).await;
+    assert_eq!(page.matches("<time ").count(), 1);
+    assert!(!page.contains("Sign out other sessions"));
     server.abort();
 }
 
@@ -1417,6 +1724,7 @@ async fn upload_scope_disclosure_and_rendering() {
                 principal_id: row.principal_id.clone(),
                 expires_at: Some(now() - 1),
                 revoked_at: None,
+                last_used_at: None,
                 managed_name: None,
                 managed_output_path: None,
                 managed_cleaned_at: None,
@@ -1455,6 +1763,70 @@ fn sent_feedback(rid: &str) -> Value {
         "status":"sent","first_notified_at":"2026-01-01T00:00:00Z","publish_eligible_at":"2026-01-31T00:00:00Z",
         "events":[{"at":"2026-01-01T00:00:00Z","status":"sent","actor":"reviewer","subject":subject,
             "channel":"email","recipient":"private@example.test"}]})
+}
+
+#[tokio::test]
+async fn committed_feedback_is_not_offered_for_retry_after_projection_failure() {
+    let (oidc, server) = mock_oidc().await;
+    let store = Arc::new(feedback_projection::FeedbackProjectionStore::default());
+    let sorrel = track("sorrel", nexus_core::TrackKind::Dandi, true);
+    let router = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        nexus_core::NexusConfig {
+            tracks: vec![sorrel.clone()],
+            ..Default::default()
+        },
+        nexus_server::web::RateLimit::default(),
+    )
+    .await;
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let review = review_fixture("000123");
+    let rid = id(&review.doc);
+    store
+        .put(
+            Credential::principal(&principal.id),
+            &sorrel,
+            Package::Review(ReviewBundle::validate(&rid, review).unwrap()),
+        )
+        .await
+        .unwrap();
+    let record = sent_feedback(&rid).to_string();
+    let response = form(
+        &router,
+        "/admin/sorrel/feedback",
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("record", &record),
+            ("return_to", "/admin/sorrel?state=pending&q=example"),
+        ],
+    )
+    .await;
+    let page = assert_action_html(
+        response,
+        StatusCode::CONFLICT,
+        "/admin/sorrel?state=pending&#38;q=example",
+        "Back to reviewer console",
+    )
+    .await;
+    assert!(page.contains("Feedback was saved, but live track projection failed."));
+    for marker in ["<textarea", "<form", "contact-1", "private@example.test"] {
+        assert!(!page.contains(marker), "error page exposed {marker}");
+    }
+
+    let response = get(&router, "/admin/sorrel", Some(&cookie)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let console = text(response).await;
+    assert!(console.contains("<strong>sorrel/contact-1 · "));
+    assert!(console.contains("private@example.test"));
+    server.abort();
 }
 
 #[tokio::test]
@@ -2048,11 +2420,14 @@ async fn admin_track_governance(store: Arc<dyn NexusStore>) {
 
 #[tokio::test]
 async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
+    admin_entry_pagination(Arc::new(MemoryStore::default())).await;
+}
+
+async fn admin_entry_pagination(store: Arc<dyn NexusStore>) {
     use nexus_core::{NexusConfig, TrackKind};
     let (oidc, server) = mock_oidc().await;
-    let store = Arc::new(MemoryStore::default());
-    let reviews = track("reviews", TrackKind::Dandi, false);
-    let audits = track("audits", TrackKind::Audit, false);
+    let reviews = track("reviews", TrackKind::Dandi, true);
+    let audits = track("page-audits", TrackKind::Audit, false);
     let router = app_with(
         store.clone(),
         &oidc,
@@ -2088,8 +2463,41 @@ async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
             .unwrap();
         review_ids.push((rid, subject));
         let mut audit = audit_fixture();
-        audit.doc["title"] = json!(format!("Private audit {index}"));
-        let aid = id(&audit.doc);
+        audit.doc["title"] = if index == 0 {
+            json!("Private STRAẞE 50%_ ΟΣ")
+        } else {
+            json!(format!("Private audit {index}"))
+        };
+        let aid = match index {
+            0 => {
+                audit.doc["created_at"] = json!("2026-10-04T22:00:03+01:00");
+                id(&audit.doc)
+            }
+            1 => {
+                audit.doc["created_at"] = json!("2026-10-04T21:00:02Z");
+                // Force ID order to disagree with UTC time order.
+                (0..256)
+                    .find_map(|variant| {
+                        audit.doc["unique_metadata"] = json!({"variant": variant});
+                        let hash = id(&audit.doc);
+                        (hash < audit_ids[0]).then_some(hash)
+                    })
+                    .unwrap()
+            }
+            _ => id(&audit.doc),
+        };
+        if index == 0 {
+            store
+                .put(
+                    actor,
+                    &track("another-audit", TrackKind::Audit, false),
+                    Package::Audit(
+                        AuditBundle::validate_for_track(&spec, &aid, audit.clone()).unwrap(),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
         store
             .put(
                 actor,
@@ -2101,7 +2509,18 @@ async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
         audit_ids.push(aid);
     }
     review_ids.sort_unstable();
-    audit_ids.sort_unstable();
+    audit_ids[2..].sort_unstable();
+    let mut hold = sent_feedback(&review_ids[50].0);
+    hold["dandiset_id"] = json!(review_ids[50].1);
+    hold["status"] = json!("drafted");
+    hold["events"][0]["status"] = json!("drafted");
+    hold.as_object_mut().unwrap().remove("first_notified_at");
+    hold.as_object_mut().unwrap().remove("publish_eligible_at");
+    let (record, timers) = FeedbackRecord::validate(&hold, now()).unwrap();
+    store
+        .put_feedback(actor, &reviews, record, timers, hold)
+        .await
+        .unwrap();
     let mut revision = metadata(json!({}));
     revision["dandiset_id"] = json!(review_ids[50].1);
     revision["name"] = json!("Second-page metadata");
@@ -2115,8 +2534,19 @@ async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
         .unwrap();
     let filters = "/admin?state=pending&q=PRIVATE";
     let first = text(get(&router, filters, Some(&cookie)).await).await;
+    assert!(first.contains("aria-label=\"Review pages\""));
+    assert!(first.contains("aria-label=\"Audit pages\""));
     assert_eq!(first.matches("href=\"/reviews/reviews/").count(), 50);
-    assert_eq!(first.matches("href=\"/audits/bundles/").count(), 50);
+    assert_eq!(first.matches("href=\"/page-audits/bundles/").count(), 50);
+    let first_audit = first
+        .find(&format!("href=\"/page-audits/bundles/{}\"", audit_ids[0]))
+        .unwrap();
+    let second_audit = first
+        .find(&format!("href=\"/page-audits/bundles/{}\"", audit_ids[1]))
+        .unwrap();
+    assert!(first_audit < second_audit);
+    assert!(first.contains("contact-1"));
+    assert!(!first.contains("Active disclosure hold"));
     assert!(!first.contains("Second-page metadata"));
     assert!(
         first.contains(
@@ -2130,9 +2560,15 @@ async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
     let review_second =
         text(get(&router, &format!("{filters}&reviews_page=1"), Some(&cookie)).await).await;
     assert_eq!(review_second.matches("href=\"/reviews/reviews/").count(), 1);
-    assert_eq!(review_second.matches("href=\"/audits/bundles/").count(), 50);
+    assert_eq!(
+        review_second
+            .matches("href=\"/page-audits/bundles/")
+            .count(),
+        50
+    );
     assert!(review_second.contains(&format!("href=\"/reviews/reviews/{}\"", review_ids[50].0)));
     assert!(!review_second.contains(&format!("href=\"/reviews/reviews/{}\"", review_ids[0].0)));
+    assert!(review_second.contains("Active disclosure hold"));
     assert!(review_second.contains("Second-page metadata"));
     assert!(review_second.contains("href=\"/admin?state=pending&#38;q=PRIVATE&#38;reviews_page=1&#38;audits_page=1\">Next results"));
     assert!(review_second.contains(
@@ -2141,9 +2577,84 @@ async fn admin_review_and_audit_pagination_keeps_cursors_independent() {
     let audit_second =
         text(get(&router, &format!("{filters}&audits_page=1"), Some(&cookie)).await).await;
     assert_eq!(audit_second.matches("href=\"/reviews/reviews/").count(), 50);
-    assert_eq!(audit_second.matches("href=\"/audits/bundles/").count(), 1);
-    assert!(audit_second.contains(&format!("href=\"/audits/bundles/{}\"", audit_ids[50])));
-    assert!(!audit_second.contains(&format!("href=\"/audits/bundles/{}\"", audit_ids[0])));
+    assert_eq!(
+        audit_second.matches("href=\"/page-audits/bundles/").count(),
+        1
+    );
+    assert!(audit_second.contains(&format!("href=\"/page-audits/bundles/{}\"", audit_ids[50])));
+    assert!(!audit_second.contains(&format!("href=\"/page-audits/bundles/{}\"", audit_ids[0])));
+    let high_page = text(
+        get(
+            &router,
+            &format!("{filters}&reviews_page=99"),
+            Some(&cookie),
+        )
+        .await,
+    )
+    .await;
+    assert!(high_page.contains("reviews_page=98\">Previous results"));
+    assert!(high_page.contains("contact-1"));
+    assert!(!high_page.contains("Second-page metadata"));
+
+    let audit_query = AdminEntryQuery {
+        track_ids: &["page-audits", "another-audit"],
+        q: "",
+        state: "pending",
+        page: 0,
+        page_size: 50,
+    };
+    for q in ["straße", "%", "_", "ος"] {
+        let result = store
+            .admin_audit_page(&AdminEntryQuery { q, ..audit_query })
+            .await
+            .unwrap();
+        assert_eq!(
+            result
+                .rows
+                .iter()
+                .map(|e| (e.track_id.as_str(), e.id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("another-audit", audit_ids[0].as_str()),
+                ("page-audits", audit_ids[0].as_str())
+            ]
+        );
+    }
+    let blank = store
+        .admin_audit_page(&AdminEntryQuery {
+            q: "pending private",
+            ..audit_query
+        })
+        .await
+        .unwrap();
+    assert!(blank.rows.is_empty());
+
+    for (track, id, actions) in [
+        (
+            &reviews,
+            &review_ids[0].0,
+            &[Action::Accept, Action::Publish][..],
+        ),
+        (&audits, &audit_ids[0], &[Action::Publish][..]),
+    ] {
+        for &action in actions {
+            store
+                .moderate(actor, track, id, action, now(), Default::default())
+                .await
+                .unwrap();
+        }
+    }
+    let published =
+        text(get(&router, "/admin?state=published&q=PUBLISHED", Some(&cookie)).await).await;
+    assert!(published.contains(&format!("href=\"/reviews/reviews/{}\"", review_ids[0].0)));
+    assert!(published.contains(&format!("href=\"/page-audits/bundles/{}\"", audit_ids[0])));
+    assert_eq!(published.matches("href=\"/reviews/reviews/").count(), 1);
+    assert_eq!(published.matches("href=\"/page-audits/bundles/").count(), 1);
+    assert!(published.contains("contact-1"));
+    let exact = text(get(&router, filters, Some(&cookie)).await).await;
+    assert_eq!(exact.matches("href=\"/reviews/reviews/").count(), 50);
+    assert_eq!(exact.matches("href=\"/page-audits/bundles/").count(), 50);
+    assert!(!exact.contains("Next results"));
     server.abort();
 }
 
@@ -2157,9 +2668,909 @@ async fn admin_principal_and_token_governance() {
 async fn admin_governance_postgres() {
     let url = std::env::var("NEXUS_TEST_DATABASE_URL").unwrap();
     let store = Arc::new(PgStore::connect(&url).await.unwrap());
-    store.migrate().await.unwrap();
+    admin_projection_upgrade(&store).await;
     admin_track_governance(store.clone()).await;
-    admin_identity_governance(store).await;
+    admin_entry_pagination(store.clone()).await;
+    token_last_used_contract(store.clone(), Some(&store.pool)).await;
+    admin_identity_governance(store.clone()).await;
+    session_self_service(store.clone()).await;
+    admin_bulk_moderation(store.clone()).await;
+}
+
+#[tokio::test]
+async fn admin_bulk_moderation_memory() {
+    admin_bulk_moderation(Arc::new(MemoryStore::default())).await;
+}
+
+#[tokio::test]
+async fn admin_bulk_backend_error_takes_precedence() {
+    admin_bulk_terminating_error(feedback_projection::ModerationFault::Backend).await;
+}
+
+#[tokio::test]
+async fn admin_bulk_timeout_reports_uncertain_and_stops() {
+    admin_bulk_terminating_error(feedback_projection::ModerationFault::Stall).await;
+}
+
+#[tokio::test]
+async fn admin_bulk_indeterminate_commit_reports_uncertain_and_stops() {
+    admin_bulk_terminating_error(feedback_projection::ModerationFault::Indeterminate).await;
+}
+
+async fn admin_bulk_terminating_error(fault: feedback_projection::ModerationFault) {
+    use feedback_projection::{FeedbackProjectionStore, ModerationFault};
+
+    let missing = "a".repeat(64);
+    let interrupted_fixture = review_fixture("000202");
+    let interrupted = id(&interrupted_fixture.doc);
+    let store = Arc::new(FeedbackProjectionStore::with_moderation_fault(
+        interrupted.clone(),
+        fault,
+    ));
+    let (oidc, server) = mock_oidc().await;
+    let router = app(store.clone(), &oidc, false).await;
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let track = track("reviews", nexus_core::TrackKind::Dandi, false);
+    let fixture = review_fixture("000203");
+    let remaining = id(&fixture.doc);
+    for (id, fixture) in [(&interrupted, interrupted_fixture), (&remaining, fixture)] {
+        store
+            .put(
+                Credential::principal(&principal.id),
+                &track,
+                Package::Review(ReviewBundle::validate(id, fixture).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+
+    let items = [&missing, &interrupted, &remaining].map(|id| format!("reviews:{id}"));
+    let status = match fault {
+        ModerationFault::Backend | ModerationFault::Indeterminate => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        ModerationFault::Stall => {
+            tokio::time::pause();
+            StatusCode::GATEWAY_TIMEOUT
+        }
+    };
+    let response = form(
+        &router,
+        "/admin/moderation/bulk",
+        &cookie,
+        &[
+            ("csrf", &csrf),
+            ("kind", "review"),
+            ("action", "accept"),
+            ("return_to", "https://evil.example/"),
+            ("item", &items[0]),
+            ("item", &items[1]),
+            ("item", &items[2]),
+        ],
+    )
+    .await;
+    let body = assert_action_html(response, status, "/admin", "Back to reviewer console").await;
+    let section = |heading: &str| {
+        body.split_once(heading)
+            .unwrap()
+            .1
+            .split_once("</ul>")
+            .unwrap()
+            .0
+    };
+    assert!(section("<h2>Failed</h2>").contains(&items[0]));
+    assert_eq!(
+        section("<h2>Failed</h2>").contains(&items[1]),
+        matches!(fault, ModerationFault::Backend)
+    );
+    if !matches!(fault, ModerationFault::Backend) {
+        assert!(section("<h2>Uncertain</h2>").contains(&items[1]));
+    }
+    assert!(section("<h2>Not attempted</h2>").contains(&items[2]));
+    assert_eq!(
+        store
+            .entry(&track, &remaining, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+    assert_eq!(
+        store
+            .entry(&track, &interrupted, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        if matches!(fault, ModerationFault::Indeterminate) {
+            "accepted"
+        } else {
+            "pending"
+        }
+    );
+    server.abort();
+}
+
+async fn admin_bulk_moderation(store: Arc<dyn NexusStore>) {
+    use nexus_core::{NexusConfig, TrackKind};
+
+    let (oidc, _server) = mock_oidc().await;
+    let sorrel = track("sorrel", TrackKind::Dandi, false);
+    let subjects = track("subjects", TrackKind::SubjectReview, false);
+    let audits = track("audits", TrackKind::Audit, false);
+    let router = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        NexusConfig {
+            tracks: vec![sorrel.clone(), subjects.clone(), audits.clone()],
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .await;
+    let (cookie, csrf) = session(&router, &oidc).await;
+    let principal = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = Credential::principal(&principal.id);
+
+    let r1 = review_fixture("000201");
+    let r1_id = id(&r1.doc);
+    let mut r2 = review_fixture("000202");
+    r2.doc["unique_metadata"] = json!({"variant": 1});
+    let r2_id = id(&r2.doc);
+    let mut r3 = review_fixture("000203");
+    r3.doc["unique_metadata"] = json!({"variant": 2});
+    let r3_id = id(&r3.doc);
+
+    for (rid, upload) in [(&r1_id, r1), (&r2_id, r2)] {
+        store
+            .put(
+                actor,
+                &sorrel,
+                Package::Review(ReviewBundle::validate(rid, upload).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .put(
+            actor,
+            &subjects,
+            Package::Review(ReviewBundle::validate(&r3_id, r3).unwrap()),
+        )
+        .await
+        .unwrap();
+
+    let a1 = audit_fixture();
+    let a1_id = id(&a1.doc);
+    store
+        .put(
+            actor,
+            &audits,
+            Package::Audit(
+                AuditBundle::validate_for_track(&audits.audit_spec().unwrap(), &a1_id, a1).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let console = text(get(&router, "/admin", Some(&cookie)).await).await;
+    for (kind, track, id) in [
+        ("review", "sorrel", &r1_id),
+        ("review", "sorrel", &r2_id),
+        ("review", "subjects", &r3_id),
+        ("audit", "audits", &a1_id),
+    ] {
+        assert_eq!(
+            console
+                .matches(&format!("aria-label=\"Select {kind} {track}:{id}\""))
+                .count(),
+            1
+        );
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    for input in console.split("name=\"item\"").skip(1) {
+        let attributes = input.split_once('>').unwrap().0;
+        let label = attributes.split_once("aria-label=\"").unwrap().1;
+        assert!(labels.insert(label.split_once('"').unwrap().0));
+    }
+    assert_eq!(console.matches(">Accept selected</button>").count(), 1);
+    assert_eq!(console.matches(">Reject selected</button>").count(), 1);
+    assert_eq!(console.matches(">Unpublish selected</button>").count(), 2);
+
+    // 1. Unauthenticated -> 401 with /auth/login
+    let unauth = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=accept&item=sorrel:{r1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let unauth_body = text(unauth).await;
+    assert!(unauth_body.contains("/auth/login"));
+
+    // 2. Bad CSRF -> 403, zero mutations
+    let bad_csrf = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf=wrong&kind=review&action=accept&item=sorrel:{r1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        store
+            .entry(&sorrel, &r1_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+
+    // 3. Forged action=publish -> 400, zero mutations
+    let forged_publish = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=publish&item=sorrel:{r1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged_publish.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Forged kind=audit&action=accept / reject -> 400, zero mutations
+    for bad_action in ["accept", "reject"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/moderation/bulk")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "csrf={csrf}&kind=audit&action={bad_action}&item=audits:{a1_id}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // 5. Empty selection, malformed item, wrong track kind, >50 items -> 400
+    let empty = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("csrf={csrf}&kind=review&action=accept")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+    let malformed = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=accept&item=badformat"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+    let wrong_kind = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=accept&item=audits:{a1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_kind.status(), StatusCode::BAD_REQUEST);
+
+    let mut oversized_body = format!("csrf={csrf}&kind=review&action=accept");
+    for _ in 0..51 {
+        oversized_body.push_str(&format!("&item=sorrel:{r1_id}"));
+    }
+    let oversized = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(oversized_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Bulk accept across mixed tracks with duplicate item deduplicated -> 303 redirect
+    let bulk_accept = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&return_to=%2Fadmin%2Fsorrel&kind=review&action=accept&item=sorrel:{r1_id}&item=sorrel:{r1_id}&item=subjects:{r3_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_accept.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        bulk_accept.headers().get("location").unwrap(),
+        "/admin/sorrel"
+    );
+    assert_eq!(
+        store
+            .entry(&sorrel, &r1_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "accepted"
+    );
+    assert_eq!(
+        store
+            .entry(&subjects, &r3_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "accepted"
+    );
+
+    // 7. Publish r1 and a1 individually, then bulk unpublish both reviews/audits
+    store
+        .moderate(
+            actor,
+            &sorrel,
+            &r1_id,
+            Action::Publish,
+            now(),
+            PublicationApproval::default(),
+        )
+        .await
+        .unwrap();
+    store
+        .moderate(
+            actor,
+            &audits,
+            &a1_id,
+            Action::Publish,
+            now(),
+            PublicationApproval::default(),
+        )
+        .await
+        .unwrap();
+
+    // Partial completion: r2 (pending) + r1 (published) with action=accept, plus unsafe return_to
+    let partial = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&return_to=https://evil.example&kind=review&action=accept&item=sorrel:{r2_id}&item=sorrel:{r1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(partial.status(), StatusCode::OK);
+    let partial_body = text(partial).await;
+    assert!(partial_body.contains("Succeeded: 1 · Uncertain: 0 · Failed: 1 · Not attempted: 0"));
+    assert!(partial_body.contains(&format!("sorrel:{r2_id}")));
+    assert!(partial_body.contains(&format!("sorrel:{r1_id}")));
+    assert!(partial_body.contains("href=\"/admin\""));
+    assert_eq!(
+        store
+            .entry(&sorrel, &r2_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "accepted"
+    );
+    assert!(
+        store
+            .entry(&sorrel, &r1_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .published_at
+            .is_some()
+    );
+
+    // Bulk unpublish reviews and audits
+    let unpub_rev = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=unpublish&item=sorrel:{r1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unpub_rev.status(), StatusCode::SEE_OTHER);
+    assert!(
+        store
+            .entry(&sorrel, &r1_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .published_at
+            .is_none()
+    );
+
+    let unpub_aud = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=audit&action=unpublish&item=audits:{a1_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unpub_aud.status(), StatusCode::SEE_OTHER);
+    assert!(
+        store
+            .entry(&audits, &a1_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .published_at
+            .is_none()
+    );
+
+    // Bulk reject
+    let bulk_reject = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/moderation/bulk")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf={csrf}&kind=review&action=reject&item=sorrel:{r2_id}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk_reject.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        store
+            .entry(&sorrel, &r2_id, false)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "rejected"
+    );
+}
+
+async fn admin_projection_upgrade(store: &PgStore) {
+    use sqlx::migrate::Migrate;
+
+    let migrations = sqlx::migrate!("../../migrations");
+    let mut conn = store.pool.acquire().await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    conn.apply(migrations.iter().next().unwrap()).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO principals (id, issuer, subject) VALUES ('legacy-p', 'legacy', 'Legacy STRAẞE');
+         INSERT INTO api_tokens (id, principal_id, digest, scopes)
+             VALUES ('legacy-t', 'legacy-p', repeat('a',64), ARRAY['legacy%_STRAẞE']);
+         INSERT INTO dandisets (id,track_id) VALUES ('000123','legacy-review');
+         INSERT INTO reviews (id,dandiset_id,owner,document,created_at,track_id)
+             VALUES (repeat('b',64),'000123','legacy-p',
+             '{\"dandiset\":{\"version\":\"Legacy STRAẞE\"},\"created_at\":\"2026-10-04T22:00:02.000000002+01:00\"}',
+             '2026-10-04T21:00:02Z','legacy-review');
+         INSERT INTO audit_bundles (id,owner,document,created_at,track_id)
+             VALUES (repeat('c',64),'legacy-p',
+             '{\"title\":\"Legacy STRAẞE\",\"created_at\":\"2026-10-04T21:00:02.000000001Z\"}',
+             '2026-10-04T21:00:02Z','legacy-audit'),
+             (repeat('d',64),'legacy-p',
+             '{\"title\":\"Legacy STRAẞE\",\"created_at\":\"2026-10-04T22:00:02.000000002+01:00\"}',
+             '2026-10-04T21:00:02Z','legacy-audit');"
+    ).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    migrations.run(&store.pool).await.unwrap();
+    store.ready().await.unwrap();
+    assert_legacy_admin_pages(store).await;
+    sqlx::raw_sql(
+        "UPDATE principals SET admin_search = NULL;
+         UPDATE api_tokens SET admin_search = NULL;
+         UPDATE reviews SET admin_search = NULL;
+         UPDATE audit_bundles SET admin_search = NULL;
+         INSERT INTO audit_bundles (id,owner,document,created_at,track_id)
+             SELECT lpad(i::text,64,'0'), 'legacy-p', '{\"title\":\"Older writer\"}',
+                    '2026-10-04T21:00:02Z', 'rollback-audit'
+             FROM generate_series(1,33) AS i;
+         CREATE FUNCTION test_fail_projection_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.track_id = 'rollback-audit' AND NEW.id = lpad('31',64,'0') THEN
+                 RAISE EXCEPTION 'test backfill interruption';
+             END IF;
+             RETURN NEW;
+         END; $$;
+         CREATE TRIGGER test_fail_projection_batch BEFORE UPDATE OF admin_search ON audit_bundles
+             FOR EACH ROW EXECUTE FUNCTION test_fail_projection_batch();",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    // The failed batch is rolled back, but the previously committed batch survives.
+    assert!(
+        store
+            .migrate()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("test backfill interruption")
+    );
+    let projected: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_bundles WHERE admin_search IS NOT NULL")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(projected, 32);
+    sqlx::raw_sql(
+        "DROP TRIGGER test_fail_projection_batch ON audit_bundles;
+         DROP FUNCTION test_fail_projection_batch();",
+    )
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+    store.ready().await.unwrap();
+    store.migrate().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM audit_bundles WHERE admin_search IS NULL)
+                  + (SELECT count(*) FROM reviews WHERE admin_search IS NULL)
+                  + (SELECT count(*) FROM principals WHERE admin_search IS NULL)
+                  + (SELECT count(*) FROM api_tokens WHERE admin_search IS NULL)"
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap(),
+        0
+    );
+    assert_legacy_admin_pages(store).await;
+    let older = store
+        .admin_audit_page(&AdminEntryQuery {
+            track_ids: &["rollback-audit"],
+            q: "older writer",
+            state: "pending",
+            page: 0,
+            page_size: 50,
+        })
+        .await
+        .unwrap();
+    assert_eq!(older.rows.len(), 33);
+}
+
+async fn assert_legacy_admin_pages(store: &PgStore) {
+    assert_eq!(
+        store
+            .admin_principal_page("legacy straße", 0, 50)
+            .await
+            .unwrap()
+            .rows[0]
+            .id,
+        "legacy-p"
+    );
+    let by_scope = AdminTokenQuery {
+        q: "%_straße",
+        owner_filter: Some("legacy-p"),
+        now: now(),
+        page: 0,
+        page_size: 50,
+    };
+    let tokens = store.admin_token_page(&by_scope).await.unwrap();
+    assert_eq!(tokens.rows[0].0.id, "legacy-t");
+    assert_eq!(tokens.rows[0].0.last_used_at, None);
+    let tokens = store
+        .admin_token_page(&AdminTokenQuery {
+            q: "legacy straße",
+            owner_filter: None,
+            ..by_scope
+        })
+        .await
+        .unwrap();
+    assert_eq!(tokens.rows[0].0.id, "legacy-t");
+    assert_eq!(tokens.rows[0].1.as_deref(), Some("Legacy STRAẞE"));
+    let query = AdminEntryQuery {
+        track_ids: &["legacy-review", "legacy-audit"],
+        q: "legacy straße",
+        state: "pending",
+        page: 0,
+        page_size: 50,
+    };
+    assert_eq!(
+        store.admin_review_page(&query).await.unwrap().rows[0].id,
+        "b".repeat(64)
+    );
+    let audits = store.admin_audit_page(&query).await.unwrap();
+    assert_eq!(
+        audits
+            .rows
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        ["d".repeat(64), "c".repeat(64)]
+    );
+}
+
+#[tokio::test]
+async fn token_last_used_memory() {
+    token_last_used_contract(Arc::new(MemoryStore::default()), None).await;
+}
+
+async fn token_last_used_contract(store: Arc<dyn NexusStore>, pool: Option<&sqlx::PgPool>) {
+    let (oidc, server) = mock_oidc().await;
+    let router = app(store.clone(), &oidc, false).await;
+    let (admin, csrf) = session(&router, &oidc).await;
+    let owner = store
+        .principal_by_subject(&oidc.issuer, "test-person")
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = Credential::principal(&owner.id);
+    let minted = form(
+        &router,
+        "/admin/tokens",
+        &admin,
+        &[("csrf", &csrf), ("expiry_days", "1")],
+    )
+    .await;
+    assert_eq!(minted.status(), 200);
+    let bearer = hidden(&text(minted).await, "id=\"new-token\">", '<');
+    let (id, _) = bearer
+        .strip_prefix("nxs_")
+        .unwrap()
+        .split_once('_')
+        .unwrap();
+    let last_used = async |id: &str| store.token(id).await.unwrap().unwrap().last_used_at;
+    assert_eq!(last_used(id).await, None);
+    if let Some(pool) = pool {
+        let bound = std::time::Duration::from_secs(1);
+        let mut locked = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM api_tokens WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *locked)
+            .await
+            .unwrap();
+        // Check the SQL skips the lock independently of the auth timeout.
+        tokio::time::timeout(bound, store.touch_token_last_used(id, now(), 60))
+            .await
+            .expect("telemetry waited on the locked row")
+            .unwrap();
+        let response = tokio::time::timeout(bound, whoami(&router, &bearer))
+            .await
+            .expect("authentication waited on telemetry");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(last_used(id).await, None);
+        locked.rollback().await.unwrap();
+    }
+    let never = text(get(&router, "/admin/tokens?q=Never", Some(&admin)).await).await;
+    assert!(never.contains(id));
+    assert!(never.contains("Last used: Never"));
+    let before = now();
+    assert_eq!(whoami(&router, &bearer).await.status(), 200);
+    let first = last_used(id).await.unwrap();
+    assert!((before..=now()).contains(&first));
+    assert_eq!(whoami(&router, &bearer).await.status(), 200);
+    assert_eq!(last_used(id).await, Some(first));
+    let displayed = chrono::DateTime::from_timestamp(first, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    params.append_pair("q", &displayed);
+    let path = format!("/admin/tokens?{}", params.finish());
+    let matched = text(get(&router, &path, Some(&admin)).await).await;
+    assert!(matched.contains(id));
+    assert!(matched.contains(&format!("Last used: {displayed}")));
+    assert!(
+        !text(get(&router, "/admin/tokens?q=Never", Some(&admin)).await)
+            .await
+            .contains(id)
+    );
+
+    let expiry = now() + 3600;
+    for (index, reject) in [
+        "bad-digest",
+        "expired",
+        "revoked",
+        "disabled",
+        "wrong-scope",
+        "stale",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let principal = if reject == "disabled" {
+            store
+                .provision_principal("last-used-disabled", &oidc.issuer, "Last-use disabled")
+                .await
+                .unwrap()
+                .id
+        } else {
+            owner.id.clone()
+        };
+        let id = format!("{:032x}", 1000 + index);
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([index as u8; 32]);
+        let mut token = credential_cases(
+            &id,
+            &principal,
+            Some(if reject == "expired" {
+                now() - 1
+            } else {
+                expiry
+            }),
+        );
+        if reject != "bad-digest" {
+            token.digest = sha256(secret.as_bytes());
+        }
+        if reject == "wrong-scope" {
+            token.scopes = vec!["read".into()];
+        }
+        store
+            .create_token(Credential::principal(&principal), token)
+            .await
+            .unwrap();
+        if reject == "revoked" {
+            store.revoke(actor, &id, now()).await.unwrap();
+        }
+        if reject == "disabled" {
+            store.disable(actor, &principal, now()).await.unwrap();
+        }
+        let at = now();
+        if reject == "stale" {
+            store.touch_token_last_used(&id, at - 60, 60).await.unwrap();
+        }
+        let status = whoami(&router, &format!("nxs_{id}_{secret}"))
+            .await
+            .status();
+        if reject == "stale" {
+            assert_eq!(status, 200);
+            assert!((at..=now()).contains(&last_used(&id).await.unwrap()));
+        } else {
+            assert_eq!(
+                status,
+                if reject == "wrong-scope" { 403 } else { 401 },
+                "{reject}"
+            );
+            assert_eq!(last_used(&id).await, None, "{reject}");
+            if reject == "revoked" {
+                store.touch_token_last_used(&id, now(), 60).await.unwrap();
+                assert_eq!(last_used(&id).await, None);
+            }
+        }
+    }
+
+    let id = "last-use-boundary";
+    let token = credential_cases(id, &owner.id, Some(161));
+    store.create_token(actor, token).await.unwrap();
+    for (at, expected) in [(100, 100), (159, 100), (160, 160), (161, 160), (220, 160)] {
+        store.touch_token_last_used(id, at, 60).await.unwrap();
+        assert_eq!(last_used(id).await, Some(expected));
+    }
+    for (index, epoch) in [
+        i64::MIN,
+        chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp(),
+        -62167219200, // Year 0000.
+        253402300800, // Year +10000.
+        chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp(),
+        i64::MAX,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("last-use-epoch-{index}");
+        store
+            .create_token(actor, credential_cases(&id, &owner.id, Some(epoch)))
+            .await
+            .unwrap();
+        let q = chrono::DateTime::from_timestamp(epoch, 0)
+            .map(|t| {
+                t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    .to_lowercase()
+            })
+            .unwrap_or_else(|| epoch.to_string());
+        let page = store
+            .admin_token_page(&AdminTokenQuery {
+                q: &q,
+                owner_filter: Some(&owner.id),
+                now: now(),
+                page: 0,
+                page_size: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1, "{q}");
+        assert_eq!(page.rows[0].0.id, id, "{q}");
+        assert_eq!(page.rows[0].1, None);
+    }
+    server.abort();
 }
 
 async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
@@ -2292,11 +3703,11 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
     let user_token = hidden(&text(mint).await, "id=\"new-token\">", '<');
     let user_id = user_token.split('_').nth(1).unwrap();
     let admin_token = "a".repeat(32);
+    let mut control = credential_cases(&admin_token, &admin_id, None);
+    control.track_scope = Some(vec!["all".into()]);
+    control.subject_allowlist = Some(vec!["control-subject".into()]);
     store
-        .create_token(
-            Credential::principal(&admin_id),
-            credential_cases(&admin_token, &admin_id, None),
-        )
+        .create_token(Credential::principal(&admin_id), control)
         .await
         .unwrap();
     let managed_id = "b".repeat(32);
@@ -2309,6 +3720,8 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
         .await
         .unwrap();
     let mut managed = credential_cases(&managed_id, &workload.id, None);
+    managed.track_scope = Some(vec!["all".into()]);
+    managed.subject_allowlist = Some(vec!["managed-only-subject".into()]);
     managed.managed_name = Some("managed-test".into());
     managed.managed_output_path = Some("/run/nexus/managed-test".into());
     store
@@ -2392,8 +3805,17 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
         text(get(&router, "/admin/tokens?q=MANAGED-TEST", Some(&admin)).await).await;
     assert!(managed_search.contains(&managed_id));
     assert!(!managed_search.contains(user_id));
-    let allow_search = text(get(&router, "/admin/tokens?q=all", Some(&admin)).await).await;
+    let allow_search = text(
+        get(
+            &router,
+            "/admin/tokens?q=managed-only-subject",
+            Some(&admin),
+        )
+        .await,
+    )
+    .await;
     assert!(allow_search.contains(&managed_id));
+    assert!(!allow_search.contains(&admin_token));
     let unauthenticated_feedback = send(
         &router,
         request(Method::POST, "/admin/sorrel/feedback"),
@@ -2418,17 +3840,41 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
     }
 
     for index in 0..51 {
+        if index == 50 {
+            let principals = store
+                .admin_principal_page("queue operator", 0, 50)
+                .await
+                .unwrap();
+            assert_eq!(principals.rows.len(), 50);
+            assert!(!principals.has_next);
+            let tokens = store
+                .admin_token_page(&AdminTokenQuery {
+                    q: "queue-list",
+                    owner_filter: None,
+                    now: now(),
+                    page: 0,
+                    page_size: 50,
+                })
+                .await
+                .unwrap();
+            assert_eq!(tokens.rows.len(), 50);
+            assert!(!tokens.has_next);
+        }
+        let suffix = if index == 50 { " STRAẞE%_ ΟΣ" } else { "" };
         store
             .provision_principal(
                 &format!("{index:043}"),
                 &oidc.issuer,
-                &format!("Queue operator {index:02}"),
+                &format!("Queue operator {index:02}{suffix}"),
             )
             .await
             .unwrap();
         let token_id = format!("{index:032x}");
         let mut token = credential_cases(&token_id, &admin_id, None);
         token.scopes.push("queue-list:read".into());
+        if index == 50 {
+            token.scopes.push("STRAẞE%_ ΟΣ".into());
+        }
         token.digest = sha256(token_id.as_bytes());
         store
             .create_token(Credential::principal(&admin_id), token)
@@ -2436,6 +3882,7 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
             .unwrap();
     }
     let first = text(get(&router, "/admin?q=Queue+operator", Some(&admin)).await).await;
+    assert!(first.contains("aria-label=\"Principal pages\""));
     assert!(first.contains("Queue operator 00"));
     assert!(!first.contains("Queue operator 50"));
     assert!(first.contains("href=\"/admin?q=Queue+operator&#38;principals_page=1\">Next results"));
@@ -2455,12 +3902,60 @@ async fn admin_identity_governance(store: Arc<dyn NexusStore>) {
             .contains("name=\"return_to\" value=\"/admin?q=Queue+operator&#38;principals_page=1\"")
     );
     let first = text(get(&router, "/admin/tokens?q=QUEUE-LIST", Some(&admin)).await).await;
+    assert!(first.contains("aria-label=\"Token pages\""));
     assert!(first.contains("href=\"/admin/tokens?q=QUEUE-LIST&#38;page=1\">Next results"));
     assert_eq!(first.matches("queue-list:read").count(), 50);
     let second = text(get(&router, "/admin/tokens?q=QUEUE-LIST&page=1", Some(&admin)).await).await;
     assert!(second.contains(&revoke(&format!("{:032x}", 50))));
     assert_eq!(second.matches("queue-list:read").count(), 1);
     assert!(second.contains("name=\"return_to\" value=\"/admin/tokens?q=QUEUE-LIST&#38;page=1\""));
+    for (q, expected) in [
+        ("operator 50 straße", 1),
+        ("operator 50 straße%", 1),
+        ("operator 50 straße%_", 1),
+        ("%_ ος", 1),
+        ("operator 50 straße__", 0),
+    ] {
+        let principals = store.admin_principal_page(q, 0, 50).await.unwrap();
+        assert_eq!(principals.rows.len(), expected, "{q}");
+        if let Some(principal) = principals.rows.first() {
+            assert!(principal.subject.starts_with("Queue operator 50"));
+        }
+    }
+    for q in ["straße", "%", "%_", "ος"] {
+        let tokens = store
+            .admin_token_page(&AdminTokenQuery {
+                q,
+                owner_filter: Some(&admin_id),
+                now: now(),
+                page: 0,
+                page_size: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tokens.rows.len(), 1);
+        assert_eq!(tokens.rows[0].0.id, format!("{:032x}", 50));
+    }
+    let reviewer_query = reviewer_id.to_lowercase();
+    let admin_query = admin_id.to_lowercase();
+    for (filter, q) in [
+        (Some(reviewer_id.as_str()), reviewer_query.as_str()),
+        (Some(reviewer_id.as_str()), "alternate-reviewer"),
+        (Some(reviewer_id.as_str()), admin_query.as_str()),
+        (None, "queue-list:read active"),
+    ] {
+        let tokens = store
+            .admin_token_page(&AdminTokenQuery {
+                q,
+                owner_filter: filter,
+                now: now(),
+                page: 0,
+                page_size: 50,
+            })
+            .await
+            .unwrap();
+        assert!(tokens.rows.is_empty(), "{q}");
+    }
     server.abort();
 }
 
@@ -3157,6 +4652,7 @@ fn credential_cases(id: &str, principal: &str, expiry: Option<i64>) -> Token {
         track_scope: None,
         expires_at: expiry,
         revoked_at: None,
+        last_used_at: None,
         managed_name: None,
         managed_output_path: None,
         managed_cleaned_at: None,
@@ -4435,6 +5931,7 @@ async fn workload_rotation_window_ttl_and_builtin_tracks() {
             subject_allowlist: None,
             expires_at: Some(now() + 12 * 3600),
             revoked_at: None,
+            last_used_at: None,
             managed_name: Some("processor".into()),
             managed_output_path: Some(path.to_str().unwrap().into()),
             managed_cleaned_at: None,

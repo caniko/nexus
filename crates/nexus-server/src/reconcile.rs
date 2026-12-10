@@ -811,6 +811,7 @@ async fn cutover(
             subject_allowlist: decl.subjects.clone(),
             expires_at: Some(at + decl.ttl),
             revoked_at: None,
+            last_used_at: None,
             managed_name: Some(decl.name.clone()),
             managed_output_path: Some(path.to_owned()),
             managed_cleaned_at: None,
@@ -893,6 +894,7 @@ fn cleanup_distinguishes_failed_reads_from_nonmatching_contents() {
         subject_allowlist: None,
         expires_at: None,
         revoked_at: None,
+        last_used_at: None,
         managed_name: None,
         managed_output_path: None,
         managed_cleaned_at: None,
@@ -903,6 +905,39 @@ fn cleanup_distinguishes_failed_reads_from_nonmatching_contents() {
     assert!(!read_needs_cleanup(&Ok(Some(other)), &row));
     assert!(!read_needs_cleanup(&Ok(None), &row));
     assert!(read_needs_cleanup(&Err(rustix::io::Errno::IO.into()), &row));
+}
+
+#[cfg(all(target_os = "linux", feature = "brick-audit"))]
+#[tokio::test]
+async fn unchanged_managed_workload_token_keeps_last_used_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let output_path = dir.path().canonicalize().unwrap().join("token");
+    let spec = ReconcileSpec {
+        tokens: vec![ManagedTokenSpec {
+            name: "test".into(),
+            tracks: vec!["audits".into()],
+            scope: None,
+            subjects: vec![],
+            ttl_days: 1,
+            rotate_before_days: None,
+            output_path: output_path.clone(),
+            group: None,
+            mode: Some("0400".into()),
+        }],
+    };
+    let store = crate::db::MemoryStore::default();
+    let config = NexusConfig::default();
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().minted, 1);
+    let raw = fs::read_to_string(&output_path).unwrap();
+    let (id, _) = crate::auth::token_claim(&config.site.token_prefix, &raw).unwrap();
+    let at = now();
+    store.touch_token_last_used(id, at, 60).await.unwrap();
+    assert_eq!(reconcile(&store, &config, &spec).await.unwrap().kept, 1);
+    assert_eq!(
+        store.token(id).await.unwrap().unwrap().last_used_at,
+        Some(at)
+    );
+    assert_eq!(fs::read_to_string(output_path).unwrap(), raw);
 }
 
 #[test]

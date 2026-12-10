@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "pagination.html" as pagination %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Review ledger</p>
 <h1>{{ track.title }}</h1>
@@ -31,5 +32,5 @@
 {% else %}<tr><td colspan="7">No published results match this view.</td></tr>{% endfor %}</tbody>
 </table>
 </div>
-{% include "pagination.html" %}
+{{ pagination::pages(previous, next) }}
 {% endblock %}

@@ -355,11 +355,29 @@ impl Oidc {
         Ok(claims)
     }
 
-    pub async fn begin(&self, config: &AuthConfig, return_to: String) -> Result<(Url, String)> {
+    pub async fn begin(
+        &self,
+        config: &AuthConfig,
+        existing_binding: Option<&str>,
+        return_to: String,
+    ) -> Result<(Url, String)> {
+        let mut pending = self.pending.lock().await;
+        let now = Instant::now();
+        pending.retain(|_, p| now < p.expires);
         let state = random()?;
         let nonce = random()?;
         let verifier = random()?;
-        let binding = random()?;
+        let prior = existing_binding.and_then(|existing| {
+            pending
+                .extract_if(|_, p| bool::from(p.binding.as_bytes().ct_eq(existing.as_bytes())))
+                .next()
+        });
+        let binding = if let Some((_, prior)) = prior {
+            prior.binding
+        } else {
+            ensure!(pending.len() < 1024, "OIDC login queue full");
+            random()?
+        };
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let mut url = self.authorize.clone();
         url.query_pairs_mut().extend_pairs([
@@ -372,10 +390,6 @@ impl Oidc {
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
-        let mut pending = self.pending.lock().await;
-        let now = Instant::now();
-        pending.retain(|_, p| now < p.expires);
-        ensure!(pending.len() < 1024, "OIDC login queue full");
         pending.insert(
             state,
             Pending {
@@ -454,6 +468,78 @@ impl Oidc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_login_queue_replaces_a_live_binding_and_rotates_credentials() {
+        let now = Instant::now();
+        let endpoint = Url::parse("https://oidc.example").unwrap();
+        let config = AuthConfig {
+            token_prefix: "nexus".into(),
+            issuer: endpoint.to_string(),
+            web_client_id: "web".into(),
+            upload_client_id: "upload".into(),
+            upload_scope: "upload".into(),
+            web_client_secret: None,
+            redirect: endpoint.join("auth/callback").unwrap(),
+            session_key: Vec::new(),
+            insecure_cookies: false,
+            reviewer_group: "reviewers".into(),
+            admin_subjects: Default::default(),
+        };
+        let entry = |i, expires| Pending {
+            nonce: "old-nonce".into(),
+            verifier: "old-verifier".into(),
+            binding: format!("binding-{i}"),
+            expires,
+            return_to: "/".into(),
+        };
+        let oidc = Oidc {
+            client: reqwest::Client::new(),
+            authorize: endpoint.clone(),
+            token: endpoint.clone(),
+            jwks: endpoint,
+            keys: Mutex::new(KeyCache {
+                keys: HashMap::new(),
+                fetched: now,
+                attempted: None,
+            }),
+            pending: Mutex::new(
+                (0..1024)
+                    .map(|i| (format!("state-{i}"), entry(i, now + STATE_TTL / 2)))
+                    .chain([("expired".into(), entry(1024, now))])
+                    .collect(),
+            ),
+        };
+
+        for binding in [None, Some("unknown"), Some("binding-1024")] {
+            let error = oidc.begin(&config, binding, "/".into()).await.unwrap_err();
+            assert_eq!(error.to_string(), "OIDC login queue full");
+        }
+        let (url, binding) = oidc
+            .begin(&config, Some("binding-0"), "/admin/sorrel".into())
+            .await
+            .unwrap();
+        assert_eq!(binding, "binding-0");
+        assert_eq!(oidc.pending.lock().await.len(), 1024);
+        assert!(matches!(
+            oidc.take_pending("state-0", &binding).await,
+            TakenPending::Missing
+        ));
+        let query: HashMap<_, _> = url.query_pairs().collect();
+        let TakenPending::Live(replacement) = oidc.take_pending(&query["state"], &binding).await
+        else {
+            panic!("expected replacement state");
+        };
+        assert_ne!(replacement.nonce, "old-nonce");
+        assert_eq!(replacement.nonce, query["nonce"]);
+        assert_ne!(replacement.verifier, "old-verifier");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(replacement.verifier.as_bytes())),
+            query["code_challenge"]
+        );
+        assert!(replacement.expires >= now + STATE_TTL);
+        assert_eq!(replacement.return_to(), "/admin/sorrel");
+    }
 
     #[tokio::test]
     async fn take_pending_consumes_only_matching_bindings_and_distinguishes_expiry() {

@@ -529,6 +529,7 @@ pub enum Error {
     TooLarge,
     Unavailable,
     Internal,
+    Indeterminate,
 }
 
 impl Error {
@@ -547,6 +548,10 @@ impl Error {
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload exceeds size limits"),
             Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "temporarily unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            Self::Indeterminate => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Commit outcome is unknown; refresh the console before retrying.",
+            ),
         }
     }
 }
@@ -572,6 +577,10 @@ impl From<StoreError> for Error {
             StoreError::Forbidden => Self::Forbidden,
             StoreError::Invalid(err) => err.into(),
             StoreError::Backend(err) => Self::internal(err),
+            StoreError::Indeterminate(error) => {
+                tracing::error!(?error, "moderation commit outcome is unknown");
+                Self::Indeterminate
+            }
         }
     }
 }
@@ -659,7 +668,7 @@ async fn browser_errors(
             .map_or(title, |error| error.status_and_message().1)
     };
     // Not Found can conceal private records, and sign-in can only return by GET.
-    let page_path = if status == StatusCode::NOT_FOUND || !is_get {
+    let page_path = if status == StatusCode::NOT_FOUND || !is_get || path == "/auth/sessions" {
         "/"
     } else {
         path
@@ -787,6 +796,12 @@ pub fn router(app: App) -> Router {
         .route("/auth/login", get(admin::login))
         .route("/auth/callback", get(admin::callback))
         .route("/auth/logout", get(admin::logout_page).post(admin::logout))
+        .route("/auth/sessions", get(admin::sessions_page))
+        .route("/auth/sessions/revoke", post(admin::revoke_session))
+        .route(
+            "/auth/sessions/revoke-others",
+            post(admin::revoke_other_sessions),
+        )
         .route("/admin", get(admin::index))
         .route("/admin/{track}", get(admin::track_index))
         .route(
@@ -797,6 +812,7 @@ pub fn router(app: App) -> Router {
             "/admin/{track}/bundles/{id}/publish",
             post(admin::audit_state),
         )
+        .route("/admin/moderation/bulk", post(admin::moderation_bulk))
         .route("/admin/principals/disable", post(admin::disable_form))
         .route("/admin/principals/{id}/disable", post(admin::disable))
         .route("/admin/principals/{id}/enable", post(admin::enable))
