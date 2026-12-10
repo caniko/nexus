@@ -13,11 +13,14 @@ use nexus_core::{now, sha256};
 pub(crate) use oidc::TakenPending;
 use serde::Serialize;
 use sha2::Sha256;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use url::Url;
 
 const SESSION_TTL: i64 = 8 * 3600;
+const OIDC_CALLBACK_TIMEOUT: Duration = Duration::from_secs(7);
+const TOKEN_TOUCH_INTERVAL: i64 = 60;
+const TOKEN_TOUCH_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) fn sanitize_return_to(raw: Option<&str>) -> String {
     let auth_route = |path: &str| {
@@ -287,10 +290,14 @@ impl Auth {
             })
     }
 
-    pub async fn begin(&self, return_to: String) -> Result<(Url, HeaderValue), Error> {
+    pub async fn begin(
+        &self,
+        headers: &HeaderMap,
+        return_to: String,
+    ) -> Result<(Url, HeaderValue), Error> {
         let (url, binding) = self
             .oidc
-            .begin(&self.config, return_to)
+            .begin(&self.config, self.binding(headers), return_to)
             .await
             .map_err(|err| {
                 tracing::error!(error = ?err, "could not start OIDC login");
@@ -331,14 +338,19 @@ impl Auth {
         code: &str,
         pending: &oidc::Pending,
     ) -> Result<HeaderValue, Error> {
-        let claims = self
-            .oidc
-            .callback(&self.config, code, pending)
-            .await
-            .map_err(|err| {
-                tracing::debug!(error = ?err, "OIDC callback failed");
-                Error::Unauthorized
-            })?;
+        let claims = tokio::time::timeout(
+            OIDC_CALLBACK_TIMEOUT,
+            self.oidc.callback(&self.config, code, pending),
+        )
+        .await
+        .map_err(|_| {
+            tracing::warn!("OIDC callback exceeded provider deadline");
+            Error::Unavailable
+        })?
+        .map_err(|err| {
+            tracing::debug!(error = ?err, "OIDC callback failed");
+            Error::Unauthorized
+        })?;
         let principal = self
             .store
             .provision_principal(
@@ -389,6 +401,19 @@ impl Auth {
         Some(sha256(raw.as_bytes()))
     }
 
+    pub(crate) fn session_selector(
+        &self,
+        current_session_id: &str,
+        target_session_id: &str,
+    ) -> String {
+        let mut mac = self.mac.clone();
+        mac.update(b"session-selector\0");
+        mac.update(current_session_id.as_bytes());
+        mac.update(b"\0");
+        mac.update(target_session_id.as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
     pub async fn browser(&self, headers: &HeaderMap) -> Result<Option<Browser>, Error> {
         if headers.contains_key(header::AUTHORIZATION) {
             return Err(Error::Forbidden);
@@ -437,27 +462,32 @@ impl Auth {
         if headers.next().is_some() {
             return Err(Error::Unauthorized);
         }
-        let actor = if raw.starts_with(&self.config.token_prefix) {
+        let (actor, local_use) = if raw.starts_with(&self.config.token_prefix) {
             let (id, candidate) =
                 token_claim(&self.config.token_prefix, raw).ok_or(Error::Unauthorized)?;
             let token = self.store.token(id).await?.ok_or(Error::Unauthorized)?;
+            let checked_at = now();
             if !token_matches(&token.digest, &candidate)
                 || token.revoked_at.is_some()
-                || token.expires_at.is_some_and(|t| t <= now())
+                || token.expires_at.is_some_and(|t| t <= checked_at)
             {
                 return Err(Error::Unauthorized);
             }
             let principal = self.store.principal(&token.principal_id).await?;
             let principal = active(principal)?;
-            Actor {
-                principal_id: principal.id,
-                token_id: Some(token.id),
-                token_expires_at: None,
-                auth_kind: "workload",
-                scopes: token.scopes,
-                track_scope: token.track_scope,
-                subject_allowlist: token.subject_allowlist,
-            }
+            let local_use = Some((checked_at, token.last_used_at));
+            (
+                Actor {
+                    principal_id: principal.id,
+                    token_id: Some(token.id),
+                    token_expires_at: None,
+                    auth_kind: "workload",
+                    scopes: token.scopes,
+                    track_scope: token.track_scope,
+                    subject_allowlist: token.subject_allowlist,
+                },
+                local_use,
+            )
         } else {
             let claims = self.oidc.access(&self.config, raw).await.map_err(|err| {
                 tracing::debug!(error = ?err, "OIDC access token validation failed");
@@ -488,25 +518,43 @@ impl Auth {
             if principal.disabled_at.is_some() {
                 return Err(Error::Unauthorized);
             }
-            Actor {
-                principal_id: principal.id,
-                token_id: None,
-                token_expires_at: Some(expires_at),
-                auth_kind: "oidc",
-                scopes: claims
-                    .scope
-                    .as_deref()
-                    .unwrap_or("")
-                    .split(' ')
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                track_scope: None,
-                subject_allowlist: None,
-            }
+            (
+                Actor {
+                    principal_id: principal.id,
+                    token_id: None,
+                    token_expires_at: Some(expires_at),
+                    auth_kind: "oidc",
+                    scopes: claims
+                        .scope
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(' ')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    track_scope: None,
+                    subject_allowlist: None,
+                },
+                None,
+            )
         };
         if !actor.scopes.contains(&self.config.upload_scope) {
             return Err(Error::Forbidden);
+        }
+        if let (Some(id), Some((now, last_used))) = (&actor.token_id, local_use)
+            && last_used.is_none_or(|ts| ts <= now - TOKEN_TOUCH_INTERVAL)
+        {
+            match tokio::time::timeout(
+                TOKEN_TOUCH_TIMEOUT,
+                self.store
+                    .touch_token_last_used(id, now, TOKEN_TOUCH_INTERVAL),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "could not record workload token use"),
+                Err(_) => tracing::warn!("timed out recording workload token use"),
+            }
         }
         Ok(actor)
     }
@@ -537,6 +585,7 @@ impl Auth {
                     subject_allowlist,
                     expires_at,
                     revoked_at: None,
+                    last_used_at: None,
                     managed_name: None,
                     managed_output_path: None,
                     managed_cleaned_at: None,

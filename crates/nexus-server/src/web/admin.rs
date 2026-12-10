@@ -4,8 +4,12 @@ use super::{
     render,
 };
 use crate::{
-    auth::{Browser, TakenPending, sanitize_return_to},
-    db::{Action, Entry, Principal, PublicationApproval, Token},
+    auth::{Browser, TakenPending, sanitize_return_to, token_matches},
+    db::{
+        Action, AdminEntryQuery, AdminPage, AdminTokenQuery, Entry, Principal, PublicationApproval,
+        Token,
+        admin::{timestamp, token_list, token_state, token_timestamp},
+    },
     live::{Development, LiveValue, ShipState},
 };
 use askama::Template;
@@ -23,6 +27,8 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 #[cfg(feature = "brick-disclosure")]
 use std::collections::BTreeSet;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 async fn session(app: &App, headers: &HeaderMap) -> Result<Browser> {
     app.auth()?
@@ -61,21 +67,27 @@ pub async fn login(
     if let Ok(Some(_)) = auth.browser(&headers).await {
         return Ok(Redirect::to(&return_to).into_response());
     }
-    let (url, binding) = auth.begin(return_to).await?;
+    let (url, binding) = match auth.begin(&headers, return_to.clone()).await {
+        Ok(login) => login,
+        Err(Error::Unavailable) => {
+            let (status, message) = Error::Unavailable.status_and_message();
+            return sign_in_error(&app, "/auth/login", status, message, &return_to);
+        }
+        Err(error) => return Err(error),
+    };
     Ok(([(header::SET_COOKIE, binding)], Redirect::to(url.as_str())).into_response())
 }
 
-fn callback_error(
+fn sign_in_error(
     app: &App,
+    path: &str,
     status: StatusCode,
     message: &'static str,
-    return_to: Option<&str>,
+    return_to: &str,
 ) -> Result<Response> {
-    let retry_url = login_url(&sanitize_return_to(return_to));
+    let retry_url = login_url(return_to);
     let title = "Sign-in failed";
-    let mut page = app
-        .page("error", "/auth/callback", title, message)
-        .private(true);
+    let mut page = app.page("error", path, title, message).private(true);
     page.sign_in_url = retry_url.clone();
     let html = render(ErrorPage {
         page,
@@ -113,7 +125,7 @@ pub async fn callback(
                         }
                         _ => error.status_and_message(),
                     };
-                    callback_error(&app, status, message, Some(pending.return_to()))?
+                    sign_in_error(&app, "/auth/callback", status, message, pending.return_to())?
                 }
             };
             (true, response)
@@ -125,13 +137,13 @@ pub async fn callback(
                 (StatusCode::UNAUTHORIZED, "Sign-in could not be completed.")
             };
             let (clear_binding, return_to) = match &taken {
-                TakenPending::Live(pending) => (true, Some(pending.return_to())),
-                TakenPending::Expired => (true, None),
-                TakenPending::Missing => (false, None),
+                TakenPending::Live(pending) => (true, pending.return_to()),
+                TakenPending::Expired => (true, "/"),
+                TakenPending::Missing => (false, "/"),
             };
             (
                 clear_binding,
-                callback_error(&app, status, message, return_to)?,
+                sign_in_error(&app, "/auth/callback", status, message, return_to)?,
             )
         }
     };
@@ -205,6 +217,101 @@ pub async fn logout(State(app): State<App>, request: Request) -> Result<Response
     Ok(response)
 }
 
+const SESSIONS: &str = "/auth/sessions";
+
+#[derive(Template)]
+#[template(path = "sessions.html")]
+struct Sessions<'a> {
+    page: super::Page<'a>,
+    csrf: &'a str,
+    rows: Vec<SessionRow>,
+    has_others: bool,
+}
+
+struct SessionRow {
+    expires: String,
+    selector: Option<String>,
+}
+
+pub async fn sessions_page(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    let browser = session(&app, &headers).await?;
+    let auth = app.auth()?;
+    let current = &browser.session.id;
+    let mut sessions = app
+        .store
+        .list_sessions(&browser.principal.id, now())
+        .await?;
+    if let Some(position) = sessions.iter().position(|s| s.id == *current) {
+        sessions[..=position].rotate_right(1);
+    }
+    let rows: Vec<_> = sessions
+        .into_iter()
+        .map(|s| SessionRow {
+            expires: timestamp(s.expires_at),
+            selector: (s.id != *current).then(|| auth.session_selector(current, &s.id)),
+        })
+        .collect();
+    let has_others = rows.iter().any(|row| row.selector.is_some());
+    Ok(render(Sessions {
+        page: app
+            .page(
+                "sessions",
+                SESSIONS,
+                "Sessions",
+                "Manage your browser sessions.",
+            )
+            .with_session(Some(&browser))
+            .private(true),
+        csrf: &browser.session.csrf,
+        rows,
+        has_others,
+    })?
+    .into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(super) struct RevokeSession {
+    csrf: String,
+    selector: String,
+}
+
+pub async fn revoke_session(State(app): State<App>, request: Request) -> Result<Response> {
+    let browser = session(&app, request.headers()).await?;
+    let Form(form) = match Form::<RevokeSession>::from_request(request, &app).await {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    browser.csrf(&form.csrf)?;
+    let auth = app.auth()?;
+    let principal = &browser.principal.id;
+    let current = &browser.session.id;
+    let sessions = app.store.list_sessions(principal, now()).await?;
+    if let Some(target) = sessions.iter().find(|s| {
+        s.id != *current && token_matches(&form.selector, &auth.session_selector(current, &s.id))
+    }) && app
+        .store
+        .delete_other_session(principal, current, &target.id, now())
+        .await?
+    {
+        return Ok(Redirect::to(SESSIONS).into_response());
+    }
+    admin_action_error(&app, &browser, Error::NotFound, SESSIONS, None)
+}
+
+pub async fn revoke_other_sessions(State(app): State<App>, request: Request) -> Result<Response> {
+    let browser = session(&app, request.headers()).await?;
+    let Form(form) = match Form::<Csrf>::from_request(request, &app).await {
+        Ok(form) => form,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    browser.csrf(&form.csrf)?;
+    app.store
+        .delete_other_sessions(&browser.principal.id, &browser.session.id)
+        .await?;
+    Ok(Redirect::to(SESSIONS).into_response())
+}
+
 #[derive(Template)]
 #[template(path = "admin.html")]
 struct Dashboard<'a> {
@@ -213,7 +320,7 @@ struct Dashboard<'a> {
     admin: bool,
     principal_id: String,
     reviews: Vec<ReviewRow>,
-    audits: Vec<TimedEntry>,
+    audits: Vec<Entry>,
     track_links: Vec<TrackLink<'a>>,
     track_selected: bool,
     path: String,
@@ -247,20 +354,6 @@ struct FilterLink<'a> {
 struct TrackLink<'a> {
     link: FilterLink<'a>,
     live: bool,
-}
-
-struct TimedEntry {
-    created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    entry: Entry,
-}
-
-impl From<Entry> for TimedEntry {
-    fn from(entry: Entry) -> Self {
-        let created_at = entry.document["created_at"]
-            .as_str()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
-        Self { created_at, entry }
-    }
 }
 
 struct ReviewRow {
@@ -305,13 +398,6 @@ fn search_query(raw: &str) -> Result<&str> {
     Ok(q)
 }
 
-fn matches_search(term: &str, fields: &[&str]) -> bool {
-    term.is_empty()
-        || fields
-            .iter()
-            .any(|field| field.to_lowercase().contains(term))
-}
-
 fn list_url(
     path: &str,
     state: &str,
@@ -342,37 +428,10 @@ struct Pagination {
     next: Option<String>,
 }
 
-fn paginate<T>(rows: &mut Vec<T>, page: u32, url: impl Fn(u32) -> String) -> Pagination {
-    let start = (page as usize)
-        .saturating_mul(ADMIN_PAGE_SIZE)
-        .min(rows.len());
-    let end = start.saturating_add(ADMIN_PAGE_SIZE);
-    let has_next = rows.len() > end;
-    rows.truncate(end);
-    rows.drain(..start);
+fn pagination(has_next: bool, page: u32, url: impl Fn(u32) -> String) -> Pagination {
     let previous = page.checked_sub(1).map(&url);
     let next = has_next.then(|| page.checked_add(1).map(url)).flatten();
     Pagination { previous, next }
-}
-
-fn entry_state(entry: &Entry) -> &str {
-    if entry.published_at.is_some() {
-        "published"
-    } else {
-        &entry.state
-    }
-}
-
-fn audit_label(entry: &Entry) -> &str {
-    entry.document["title"].as_str().unwrap_or("Audit bundle")
-}
-
-fn principal_status(principal: &Principal) -> &'static str {
-    if principal.disabled_at.is_some() {
-        "Disabled"
-    } else {
-        "Active"
-    }
 }
 
 fn sanitize_admin_return_to(raw: Option<&str>, fallback: &str) -> String {
@@ -406,10 +465,10 @@ fn action_error_page(
     return_to: Option<&str>,
 ) -> Result<Response> {
     let title = status.canonical_reason().unwrap_or("Request failed");
-    let action = if fallback == TOKENS {
-        "Back to workload tokens"
-    } else {
-        "Back to reviewer console"
+    let action = match fallback {
+        TOKENS => "Back to workload tokens",
+        SESSIONS => "Back to sessions",
+        _ => "Back to reviewer console",
     };
     let html = render(ErrorPage {
         page: app
@@ -565,10 +624,8 @@ async fn dashboard(
         }
     }))
     .collect();
-    let mut reviews = Vec::new();
-    let mut audits = Vec::new();
-    let mut show_reviews = false;
-    let mut show_audits = false;
+    let mut review_tracks = Vec::new();
+    let mut audit_tracks = Vec::new();
     let mut disclosure_tracks = Vec::new();
     let mut show_live = false;
     #[allow(unused_mut)]
@@ -587,46 +644,11 @@ async fn dashboard(
                 show_live = true;
                 continue;
             }
-            TrackKind::Audit if cfg!(feature = "brick-audit") => show_audits = true,
+            TrackKind::Audit if cfg!(feature = "brick-audit") => {
+                audit_tracks.push(track.id.as_str())
+            }
             TrackKind::Audit => continue,
-            TrackKind::Dandi | TrackKind::SubjectReview => show_reviews = true,
-        }
-        let entries = app.store.entries(track, false, None).await?;
-        let entries = entries
-            .into_iter()
-            .filter(|entry| effective_state.is_empty() || entry_state(entry) == effective_state);
-        if track.kind == TrackKind::Audit {
-            audits.extend(
-                entries
-                    .filter(|entry| {
-                        matches_search(
-                            &term,
-                            &[
-                                &entry.id,
-                                &entry.track_id,
-                                entry_state(entry),
-                                audit_label(entry),
-                            ],
-                        )
-                    })
-                    .map(TimedEntry::from),
-            );
-        } else {
-            reviews.extend(
-                entries
-                    .filter(|entry| {
-                        matches_search(
-                            &term,
-                            &[
-                                &entry.id,
-                                &entry.track_id,
-                                entry.dandiset_id.as_deref().unwrap_or_default(),
-                                entry_state(entry),
-                            ],
-                        ) || matches_search(&term, &[&ReviewSummary::label(entry)])
-                    })
-                    .map(TimedEntry::from),
-            );
+            TrackKind::Dandi | TrackKind::SubjectReview => review_tracks.push(track.id.as_str()),
         }
         if cfg!(feature = "brick-disclosure") && track.disclosure {
             disclosure_tracks.push(track);
@@ -659,27 +681,39 @@ async fn dashboard(
             }
         }
     }
-    // Both stores return canonical documents; sort across tracks without changing public lists.
-    for entries in [&mut reviews, &mut audits] {
-        entries.sort_unstable_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.entry.id.cmp(&b.entry.id))
-                .then_with(|| a.entry.track_id.cmp(&b.entry.track_id))
-        });
-    }
-    let reviews_pager = paginate(&mut reviews, pages[0], page_url(0));
-    let audits_pager = paginate(&mut audits, pages[1], page_url(1));
-    let mut principals = if browser.admin {
-        app.store.list_principals().await?
-    } else {
-        vec![]
+    let entry_query = |track_ids, page| AdminEntryQuery {
+        track_ids,
+        q: &term,
+        state: effective_state,
+        page,
+        page_size: ADMIN_PAGE_SIZE,
     };
-    principals
-        .retain(|p| matches_search(&term, &[&p.id, &p.subject, &p.issuer, principal_status(p)]));
-    // Principals have no creation timestamp; use the ID on both stores.
-    principals.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    let principals_pager = paginate(&mut principals, pages[2], page_url(2));
+    let show_reviews = !review_tracks.is_empty();
+    let show_audits = !audit_tracks.is_empty();
+    let reviews = if show_reviews {
+        app.store
+            .admin_review_page(&entry_query(&review_tracks, pages[0]))
+            .await?
+    } else {
+        AdminPage::default()
+    };
+    let audits = if show_audits {
+        app.store
+            .admin_audit_page(&entry_query(&audit_tracks, pages[1]))
+            .await?
+    } else {
+        AdminPage::default()
+    };
+    let principals = if browser.admin {
+        app.store
+            .admin_principal_page(&term, pages[2], ADMIN_PAGE_SIZE)
+            .await?
+    } else {
+        AdminPage::default()
+    };
+    let reviews_pager = pagination(reviews.has_next, pages[0], page_url(0));
+    let audits_pager = pagination(audits.has_next, pages[1], page_url(1));
+    let principals_pager = pagination(principals.has_next, pages[2], page_url(2));
     let (live_values, developments) =
         if let Some(track) = selected.filter(|track| track.kind == TrackKind::LiveFeed) {
             let live = app.live()?;
@@ -699,7 +733,7 @@ async fn dashboard(
     }
     ship_states.sort_unstable_by(|a, b| a.target_id.cmp(&b.target_id));
     let mut metadata = BTreeMap::new();
-    for TimedEntry { entry: review, .. } in &reviews {
+    for review in &reviews.rows {
         if let Some(id) = &review.dandiset_id
             && !metadata.contains_key(&(review.track_id.clone(), id.clone()))
         {
@@ -719,8 +753,9 @@ async fn dashboard(
         }
     }
     let reviews = reviews
+        .rows
         .into_iter()
-        .map(|TimedEntry { entry, .. }| -> Result<_> {
+        .map(|entry| -> Result<_> {
             let track = app.track(&entry.track_id)?;
             let metadata_sha = entry
                 .dandiset_id
@@ -756,10 +791,10 @@ async fn dashboard(
             .private(true),
         csrf: browser.session.csrf,
         admin: browser.admin,
-        principals,
+        principals: principals.rows,
         principal_id: browser.principal.id,
         reviews,
-        audits,
+        audits: audits.rows,
         track_links,
         track_selected: selected.is_some(),
         path,
@@ -892,6 +927,289 @@ pub async fn audit_state(
         app.kind_track(&slug, TrackKind::Audit),
     )
     .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkKind {
+    Review,
+    Audit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BulkAction {
+    Accept,
+    Reject,
+    Unpublish,
+}
+
+struct BulkFailure {
+    item: String,
+    reason: &'static str,
+}
+
+const BULK_DEADLINE: Duration = Duration::from_secs(60);
+const BULK_REFRESH_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Template)]
+#[template(path = "bulk-result.html")]
+struct BulkResult<'a> {
+    page: super::Page<'a>,
+    succeeded: Vec<String>,
+    uncertain: Option<BulkFailure>,
+    failed: Vec<BulkFailure>,
+    not_attempted: Vec<String>,
+    return_to: String,
+}
+
+pub async fn moderation_bulk(State(app): State<App>, request: Request) -> Result<Response> {
+    let batch_deadline = Instant::now() + BULK_DEADLINE;
+    let browser = reviewer(&app, request.headers()).await?;
+    let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| Error::TooLarge)?;
+
+    let mut csrf: Option<String> = None;
+    let mut return_to: Option<String> = None;
+    let mut kind_raw: Option<String> = None;
+    let mut action_raw: Option<String> = None;
+    let mut raw_items: Vec<String> = Vec::new();
+
+    for (key, value) in url::form_urlencoded::parse(&body) {
+        match key.as_ref() {
+            "csrf" => csrf = Some(value.into_owned()),
+            "return_to" => return_to = Some(value.into_owned()),
+            "kind" => kind_raw = Some(value.into_owned()),
+            "action" => action_raw = Some(value.into_owned()),
+            "item" => raw_items.push(value.into_owned()),
+            _ => {}
+        }
+    }
+
+    browser.csrf(csrf.as_deref().unwrap_or(""))?;
+    let return_to_ref = return_to.as_deref();
+
+    let kind = match kind_raw.as_deref() {
+        Some("review") => BulkKind::Review,
+        Some("audit") => BulkKind::Audit,
+        _ => {
+            return admin_action_error(
+                &app,
+                &browser,
+                Error::Bad("invalid bulk moderation kind"),
+                CONSOLE,
+                return_to_ref,
+            );
+        }
+    };
+
+    let action = match action_raw.as_deref() {
+        Some("accept") => BulkAction::Accept,
+        Some("reject") => BulkAction::Reject,
+        Some("unpublish") => BulkAction::Unpublish,
+        _ => {
+            return admin_action_error(
+                &app,
+                &browser,
+                Error::Bad("invalid bulk moderation action"),
+                CONSOLE,
+                return_to_ref,
+            );
+        }
+    };
+
+    if kind == BulkKind::Audit && action != BulkAction::Unpublish {
+        return admin_action_error(
+            &app,
+            &browser,
+            Error::Bad("audits only support bulk unpublish"),
+            CONSOLE,
+            return_to_ref,
+        );
+    }
+
+    if raw_items.is_empty() {
+        return admin_action_error(
+            &app,
+            &browser,
+            Error::Bad("select at least one item"),
+            CONSOLE,
+            return_to_ref,
+        );
+    }
+    if raw_items.len() > ADMIN_PAGE_SIZE {
+        return admin_action_error(
+            &app,
+            &browser,
+            Error::Bad("too many items selected"),
+            CONSOLE,
+            return_to_ref,
+        );
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut targets: Vec<(&TrackConfig, String)> = Vec::with_capacity(raw_items.len());
+    for raw in &raw_items {
+        let Some((track_id, id)) = raw.split_once(':') else {
+            return admin_action_error(
+                &app,
+                &browser,
+                Error::Bad("malformed bulk item"),
+                CONSOLE,
+                return_to_ref,
+            );
+        };
+        if !valid_sha(id) {
+            return admin_action_error(
+                &app,
+                &browser,
+                Error::Bad("invalid item digest"),
+                CONSOLE,
+                return_to_ref,
+            );
+        }
+        let track = match kind {
+            BulkKind::Review => app.review_track(track_id),
+            BulkKind::Audit => app.kind_track(track_id, TrackKind::Audit),
+        };
+        let Ok(track) = track else {
+            return admin_action_error(
+                &app,
+                &browser,
+                Error::Bad("invalid track for bulk moderation"),
+                CONSOLE,
+                return_to_ref,
+            );
+        };
+        if seen.insert((track.id.as_str(), id)) {
+            targets.push((track, id.to_owned()));
+        }
+    }
+
+    let store_action = match action {
+        BulkAction::Accept => Action::Accept,
+        BulkAction::Reject => Action::Reject,
+        BulkAction::Unpublish => Action::Unpublish,
+    };
+    let origin = crate::live::origin(&app.config().site.public_origin).expect("validated origin");
+
+    let mut succeeded = Vec::new();
+    let mut uncertain = None;
+    let mut failed = Vec::new();
+    let mut not_attempted = Vec::new();
+    let mut any_unpublish_succeeded = false;
+    let mut first_error_status: Option<StatusCode> = None;
+    let mut terminating_status = None;
+
+    for (idx, (track, id)) in targets.iter().enumerate() {
+        if Instant::now() >= batch_deadline {
+            terminating_status = Some(StatusCode::GATEWAY_TIMEOUT);
+            not_attempted.extend(
+                targets[idx..]
+                    .iter()
+                    .map(|(track, id)| format!("{}:{id}", track.id)),
+            );
+            break;
+        }
+        let label = format!("{}:{}", track.id, id);
+        let result = timeout_at(
+            batch_deadline,
+            app.store.moderate(
+                browser.credential(),
+                track,
+                id,
+                store_action,
+                now(),
+                PublicationApproval {
+                    dandiset_meta_sha256: None,
+                    hold_override: None,
+                    live_origin: Some(&origin),
+                },
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                succeeded.push(label);
+                if matches!(store_action, Action::Unpublish) {
+                    any_unpublish_succeeded = true;
+                }
+            }
+            Ok(Err(store_err)) => {
+                let err: Error = store_err.into();
+                let (status, reason) = err.status_and_message();
+                if matches!(err, Error::Indeterminate) {
+                    uncertain = Some(BulkFailure {
+                        item: label,
+                        reason,
+                    });
+                    terminating_status = Some(status);
+                } else {
+                    first_error_status.get_or_insert(status);
+                    failed.push(BulkFailure {
+                        item: label,
+                        reason,
+                    });
+                    if status.is_server_error() {
+                        terminating_status = Some(status);
+                    }
+                }
+            }
+            Err(_) => {
+                uncertain = Some(BulkFailure {
+                    item: label,
+                    reason: "Timed out while waiting for the store; refresh the console before retrying.",
+                });
+                terminating_status = Some(StatusCode::GATEWAY_TIMEOUT);
+            }
+        }
+        if terminating_status.is_some() {
+            not_attempted.extend(
+                targets[idx + 1..]
+                    .iter()
+                    .map(|(track, id)| format!("{}:{id}", track.id)),
+            );
+            break;
+        }
+    }
+
+    if any_unpublish_succeeded {
+        // The refresh task continues even if we stop waiting for it.
+        let _ = timeout_at(
+            batch_deadline + BULK_REFRESH_GRACE,
+            app.refresh_highlights_after_write(),
+        )
+        .await;
+    }
+
+    let sanitized_return_to = sanitize_admin_return_to(return_to_ref, CONSOLE);
+    if failed.is_empty() && terminating_status.is_none() {
+        return Ok(Redirect::to(&sanitized_return_to).into_response());
+    }
+
+    let status = terminating_status.unwrap_or_else(|| {
+        if succeeded.is_empty() {
+            first_error_status.unwrap_or(StatusCode::CONFLICT)
+        } else {
+            StatusCode::OK
+        }
+    });
+    let html = render(BulkResult {
+        page: app
+            .page(
+                CONSOLE,
+                "/admin/moderation/bulk",
+                "Bulk moderation results",
+                "Bulk moderation results",
+            )
+            .with_session(Some(&browser))
+            .private(true),
+        succeeded,
+        uncertain,
+        failed,
+        not_attempted,
+        return_to: sanitized_return_to,
+    })?;
+    Ok((status, html).into_response())
 }
 
 #[cfg(feature = "brick-disclosure")]
@@ -1079,43 +1397,29 @@ struct TokenRow {
     allow: String,
     tracks: String,
     expires: String,
+    last_used: String,
     state: &'static str,
     owner: String,
     subject: String,
     managed: bool,
 }
 
-fn timestamp(epoch: i64) -> String {
-    chrono::DateTime::from_timestamp(epoch, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_else(|| epoch.to_string())
-}
-impl From<Token> for TokenRow {
-    fn from(t: Token) -> Self {
+impl TokenRow {
+    fn new(t: Token, owner_subject: Option<String>, now: i64) -> Self {
         let managed = t.is_managed();
-        let expires = t
-            .expires_at
-            .map(timestamp)
-            .unwrap_or_else(|| "Never".to_owned());
+        let state = token_state(&t, now);
         Self {
             id: t.id,
             name: t.managed_name,
             owner: t.principal_id,
-            subject: String::new(),
+            subject: owner_subject.unwrap_or_default(),
             managed,
-            scope: t.scopes.join(" "),
-            allow: t
-                .subject_allowlist
-                .map_or_else(|| "All".into(), |v| v.join(", ")),
-            tracks: t.track_scope.map_or_else(|| "All".into(), |v| v.join(", ")),
-            expires,
-            state: if t.revoked_at.is_some() {
-                "Revoked"
-            } else if t.expires_at.is_some_and(|epoch| epoch <= now()) {
-                "Expired"
-            } else {
-                "Active"
-            },
+            scope: token_list(Some(&t.scopes), " ").into_owned(),
+            allow: token_list(t.subject_allowlist.as_deref(), ", ").into_owned(),
+            tracks: token_list(t.track_scope.as_deref(), ", ").into_owned(),
+            expires: token_timestamp(t.expires_at).into_owned(),
+            last_used: token_timestamp(t.last_used_at).into_owned(),
+            state,
         }
     }
 }
@@ -1135,56 +1439,19 @@ pub async fn tokens(
     let browser = reviewer(&app, &headers).await?;
     let q = search_query(&query.q)?;
     let term = q.to_lowercase();
-    let (list, principals) = if browser.admin {
-        let principals: BTreeMap<_, _> = app
-            .store
-            .list_principals()
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p.subject))
-            .collect();
-        (app.store.all_tokens().await?, principals)
-    } else {
-        (
-            app.store.tokens(&browser.principal.id).await?,
-            BTreeMap::new(),
-        )
-    };
-    let mut list: Vec<_> = list
-        .into_iter()
-        .filter_map(|token| {
-            let mut row = TokenRow::from(token);
-            let subject = principals.get(&row.owner).map_or("", String::as_str);
-            let matches = matches_search(
-                &term,
-                &[
-                    &row.id,
-                    row.name.as_deref().unwrap_or_default(),
-                    &row.tracks,
-                    &row.allow,
-                    &row.scope,
-                    &row.expires,
-                    row.state,
-                    if row.managed {
-                        "Managed"
-                    } else {
-                        "User-minted"
-                    },
-                    if browser.admin { &row.owner } else { "" },
-                    subject,
-                ],
-            );
-            if matches {
-                row.subject = subject.to_owned();
-                Some(row)
-            } else {
-                None
-            }
+    let now = now();
+    let list = app
+        .store
+        .admin_token_page(&AdminTokenQuery {
+            owner_filter: (!browser.admin).then_some(browser.principal.id.as_str()),
+            q: &term,
+            now,
+            page: query.page,
+            page_size: ADMIN_PAGE_SIZE,
         })
-        .collect();
-    list.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        .await?;
     let page_url = |page| list_url(TOKENS, "", q, [("page", page)]);
-    let Pagination { previous, next } = paginate(&mut list, query.page, page_url);
+    let Pagination { previous, next } = pagination(list.has_next, query.page, page_url);
     Ok(render(Tokens {
         page: app
             .page(
@@ -1196,7 +1463,11 @@ pub async fn tokens(
             .with_session(Some(&browser))
             .private(true),
         csrf: browser.session.csrf,
-        tokens: list,
+        tokens: list
+            .rows
+            .into_iter()
+            .map(|(token, subject)| TokenRow::new(token, subject, now))
+            .collect(),
         admin: browser.admin,
         q,
         return_to: page_url(query.page),

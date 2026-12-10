@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod highlights;
 mod impact;
 mod live;
@@ -5,6 +6,7 @@ mod memory;
 mod pg;
 mod projection;
 
+pub use admin::{AdminEntryQuery, AdminPage, AdminTokenQuery};
 pub use live::{LiveStore, LiveWrite};
 pub use memory::MemoryStore;
 pub use pg::PgStore;
@@ -128,6 +130,8 @@ pub enum StoreError {
     Invalid(nexus_core::Error),
     #[error(transparent)]
     Backend(anyhow::Error),
+    #[error("commit outcome is unknown")]
+    Indeterminate(#[source] anyhow::Error),
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -201,6 +205,12 @@ pub struct Session {
     pub expires_at: i64,
 }
 
+#[derive(sqlx::FromRow)]
+pub struct SessionInfo {
+    pub id: String,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Token {
     pub id: String,
@@ -211,6 +221,7 @@ pub struct Token {
     pub subject_allowlist: Option<Vec<String>>,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
+    pub last_used_at: Option<i64>,
     pub managed_name: Option<String>,
     pub managed_output_path: Option<String>,
     pub managed_cleaned_at: Option<i64>,
@@ -436,13 +447,44 @@ pub trait NexusStore: Send + Sync {
     async fn disable(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()>;
     async fn enable_principal(&self, actor: Credential<'_>, id: &str) -> Result<()>;
     async fn list_principals(&self) -> Result<Vec<Principal>>;
+    async fn admin_principal_page(
+        &self,
+        q: &str,
+        page: u32,
+        page_size: usize,
+    ) -> Result<AdminPage<Principal>>;
     async fn create_session(&self, value: Session, now: i64) -> Result<()>;
     async fn session(&self, id: &str) -> Result<Option<Session>>;
     async fn delete_session(&self, id: &str) -> Result<()>;
+    async fn list_sessions(&self, principal_id: &str, now: i64) -> Result<Vec<SessionInfo>>;
+    async fn delete_other_session(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+        target_session_id: &str,
+        now: i64,
+    ) -> Result<bool>;
+    async fn delete_other_sessions(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+    ) -> Result<u64>;
     async fn create_token(&self, actor: Credential<'_>, token: Token) -> Result<()>;
     async fn token(&self, id: &str) -> Result<Option<Token>>;
+    async fn touch_token_last_used(
+        &self,
+        token_id: &str,
+        now: i64,
+        min_interval_secs: i64,
+    ) -> Result<()>;
     async fn tokens(&self, principal: &str) -> Result<Vec<Token>>;
     async fn all_tokens(&self) -> Result<Vec<Token>>;
+    async fn admin_token_page(
+        &self,
+        query: &AdminTokenQuery<'_>,
+    ) -> Result<AdminPage<(Token, Option<String>)>>;
+    async fn admin_review_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>>;
+    async fn admin_audit_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>>;
     async fn revoke(&self, actor: Credential<'_>, id: &str, now: i64) -> Result<()> {
         self.revoke_token(actor, id, now, false).await
     }

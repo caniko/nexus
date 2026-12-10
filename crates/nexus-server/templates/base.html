@@ -31,6 +31,7 @@
     {% if !page.static_mode %}
     {% if page.signed_in %}
     {% if page.reviewer %}<a href="/admin"{% if page.active == "admin" %} aria-current="location"{% endif %}>Reviewer console</a>{% endif %}
+    <a href="/auth/sessions"{% if page.active == "sessions" %} aria-current="page"{% endif %}>Sessions</a>
     <a href="/auth/logout">Sign out</a>
     {% else %}
     <a href="{{ page.sign_in_url }}">Sign in</a>

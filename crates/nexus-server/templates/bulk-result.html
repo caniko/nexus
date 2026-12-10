@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Bulk moderation results</h1>
+<p>Changes may already have taken effect. Refresh the console before retrying.</p>
+<p>Succeeded: {{ succeeded.len() }} · Uncertain: {% if uncertain.is_some() %}1{% else %}0{% endif %} · Failed: {{ failed.len() }} · Not attempted: {{ not_attempted.len() }}</p>
+{% if !succeeded.is_empty() %}
+<h2>Succeeded</h2>
+<ul>{% for item in succeeded %}<li><code class="hash">{{ item }}</code></li>{% endfor %}</ul>
+{% endif %}
+{% if let Some(entry) = uncertain %}
+<h2>Uncertain</h2>
+<ul><li><code class="hash">{{ entry.item }}</code> — {{ entry.reason }}</li></ul>
+{% endif %}
+{% if !failed.is_empty() %}
+<h2>Failed</h2>
+<ul>{% for entry in failed %}<li><code class="hash">{{ entry.item }}</code> — {{ entry.reason }}</li>{% endfor %}</ul>
+{% endif %}
+{% if !not_attempted.is_empty() %}
+<h2>Not attempted</h2>
+<ul>{% for item in not_attempted %}<li><code class="hash">{{ item }}</code></li>{% endfor %}</ul>
+{% endif %}
+<p><a href="{{ return_to }}">Back to reviewer console</a></p>
+{% endblock %}

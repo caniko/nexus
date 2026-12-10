@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Sessions</h1>
+<p>Manage the browsers signed in to your account.</p>
+<ol>
+{% for row in rows %}
+  <li>Expires <time datetime="{{ row.expires }}">{{ row.expires }}</time>
+    {% if let Some(selector) = row.selector %}
+    <form method="post" action="/auth/sessions/revoke">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="selector" value="{{ selector }}">
+      <button aria-label="Sign out session {{ loop.index }}">Sign out this session</button>
+    </form>
+    {% else %}
+    <span class="tag">Current session</span> · <a href="/auth/logout">Sign out of this browser</a>
+    {% endif %}
+  </li>
+{% endfor %}
+</ol>
+{% if has_others %}
+<form method="post" action="/auth/sessions/revoke-others">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button>Sign out other sessions</button>
+</form>
+{% endif %}
+{% endblock %}

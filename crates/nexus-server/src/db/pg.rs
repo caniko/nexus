@@ -1,4 +1,5 @@
 use super::*;
+mod admin;
 mod live;
 #[cfg(feature = "brick-dandi")]
 use nexus_core::bundle::merge_unique_metadata;
@@ -146,6 +147,7 @@ impl PgStore {
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
         sqlx::migrate!("../../migrations").run(&self.pool).await?;
+        admin::backfill(&self.pool).await?;
         Ok(())
     }
 }
@@ -172,7 +174,7 @@ fn found(rows: sqlx::postgres::PgQueryResult) -> Result<()> {
 const REVIEW_COLS: &str =
     "track_id,id::text, owner, dandiset_id::text, state, published_at, document::text";
 const AUDIT_COLS: &str = "track_id,id::text, owner, NULL::text AS dandiset_id, 'pending'::text AS state, published_at, document::text";
-const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid";
+const TOKEN_COLS: &str = "id,principal_id,digest::text,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid,last_used_at";
 
 async fn principal_by_subject(
     db: impl sqlx::PgExecutor<'_>,
@@ -195,13 +197,14 @@ async fn provision_principal(
     subject: &str,
 ) -> Result<Principal> {
     Ok(sqlx::query_as(
-        "INSERT INTO principals (id,issuer,subject) VALUES ($1,$2,$3)
+        "INSERT INTO principals (id,issuer,subject,admin_search) VALUES ($1,$2,$3,$4)
         ON CONFLICT (issuer,subject) DO UPDATE SET subject=EXCLUDED.subject
         RETURNING id,issuer,subject,disabled_at",
     )
     .bind(id)
     .bind(issuer)
     .bind(subject)
+    .bind(&admin::principal_search(id, issuer, subject)[..])
     .fetch_one(db)
     .await?)
 }
@@ -216,11 +219,13 @@ async fn token(db: impl sqlx::PgExecutor<'_>, id: &str) -> Result<Option<Token>>
 }
 
 async fn insert_token(tx: &mut PgConnection, v: Token) -> Result<()> {
-    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)")
+    let search = admin::token_search(&v);
+    sqlx::query("INSERT INTO api_tokens (id,principal_id,digest,scopes,subject_allowlist,expires_at,revoked_at,track_scope,managed_name,managed_output_path,managed_cleaned_at,managed_reader_gid,last_used_at,admin_search)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
         .bind(v.id).bind(v.principal_id).bind(v.digest).bind(v.scopes).bind(v.subject_allowlist)
         .bind(v.expires_at).bind(v.revoked_at).bind(v.track_scope)
-        .bind(v.managed_name).bind(v.managed_output_path).bind(v.managed_cleaned_at).bind(v.managed_reader_gid).execute(tx).await?;
+        .bind(v.managed_name).bind(v.managed_output_path).bind(v.managed_cleaned_at).bind(v.managed_reader_gid)
+        .bind(v.last_used_at).bind(&search[..]).execute(tx).await?;
     Ok(())
 }
 
@@ -262,16 +267,7 @@ async fn check_credential(
         return Err(StoreError::Unauthorized);
     }
     if let Some(id) = credential.session_id {
-        let expiry: Option<i64> = sqlx::query_scalar(
-            "SELECT expires_at FROM web_sessions WHERE id=$1 AND principal_id=$2 FOR SHARE",
-        )
-        .bind(id)
-        .bind(credential.principal_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if expiry.is_none_or(|at| at <= nexus_core::now()) {
-            return Err(StoreError::Unauthorized);
-        }
+        check_session(tx, credential.principal_id, id).await?;
     }
     let token = if let Some(id) = credential.token_id {
         let token: Token = sqlx::query_as(&format!(
@@ -291,6 +287,39 @@ async fn check_credential(
     };
     credential.check_expiry()?;
     Ok(token)
+}
+
+async fn check_session(
+    tx: &mut Transaction<'_, Postgres>,
+    principal_id: &str,
+    session_id: &str,
+) -> Result<()> {
+    let expiry: Option<i64> = sqlx::query_scalar(
+        "SELECT expires_at FROM web_sessions WHERE id=$1 AND principal_id=$2 FOR SHARE",
+    )
+    .bind(session_id)
+    .bind(principal_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if expiry.is_none_or(|at| at <= nexus_core::now()) {
+        return Err(StoreError::Unauthorized);
+    }
+    Ok(())
+}
+
+async fn lock_session_revoker(
+    tx: &mut Transaction<'_, Postgres>,
+    principal_id: &str,
+    session_id: &str,
+) -> Result<()> {
+    // Serialize revocations by owner before locking their caller sessions:
+    // otherwise two callers could each lock the session the other deletes.
+    sqlx::query("SELECT 1 FROM principals WHERE id=$1 AND disabled_at IS NULL FOR NO KEY UPDATE")
+        .bind(principal_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::Unauthorized)?;
+    check_session(tx, principal_id, session_id).await
 }
 
 #[cfg(any(
@@ -368,6 +397,53 @@ async fn set_statement_timeout(
 
 #[async_trait]
 impl NexusStore for PgStore {
+    async fn admin_review_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
+        self.admin_entry_page(query, false).await
+    }
+
+    async fn admin_audit_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
+        self.admin_entry_page(query, true).await
+    }
+
+    async fn admin_principal_page(
+        &self,
+        q: &str,
+        page: u32,
+        page_size: usize,
+    ) -> Result<AdminPage<Principal>> {
+        admin::principal_page(&self.pool, q, page, page_size).await
+    }
+
+    async fn admin_token_page(
+        &self,
+        query: &AdminTokenQuery<'_>,
+    ) -> Result<AdminPage<(Token, Option<String>)>> {
+        admin::token_page(&self.pool, query).await
+    }
+
+    async fn touch_token_last_used(
+        &self,
+        token_id: &str,
+        now: i64,
+        min_interval_secs: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "WITH target AS (
+            SELECT id FROM api_tokens
+            WHERE id=$1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
+            AND (last_used_at IS NULL OR last_used_at <= $2::bigint::numeric - $3::bigint::numeric)
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE api_tokens SET last_used_at=$2 FROM target WHERE api_tokens.id=target.id",
+        )
+        .bind(token_id)
+        .bind(now)
+        .bind(min_interval_secs)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     fn live(&self) -> Option<&dyn LiveStore> {
         Some(self)
     }
@@ -582,6 +658,11 @@ impl NexusStore for PgStore {
                 AND to_regclass('public.live_values') IS NOT NULL
                 AND NOT EXISTS (
                     SELECT 1 FROM (VALUES
+                        ('public.api_tokens', 'last_used_at'),
+                        ('public.api_tokens', 'admin_search'),
+                        ('public.principals', 'admin_search'),
+                        ('public.reviews', 'admin_search'),
+                        ('public.audit_bundles', 'admin_search'),
                         ('public.ship_state', 'routing_fingerprint'),
                         ('public.live_values', 'payload_within_budget'),
                         ('public.live_value_history', 'payload_within_budget'),
@@ -721,6 +802,56 @@ impl NexusStore for PgStore {
         Ok(())
     }
 
+    async fn list_sessions(&self, principal_id: &str, now: i64) -> Result<Vec<SessionInfo>> {
+        Ok(sqlx::query_as(
+            r#"SELECT id::text, expires_at FROM web_sessions
+               WHERE principal_id=$1 AND expires_at>$2
+               ORDER BY expires_at DESC, id COLLATE "C" ASC"#,
+        )
+        .bind(principal_id)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn delete_other_session(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+        target_session_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_session_revoker(&mut tx, principal_id, current_session_id).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM web_sessions WHERE principal_id=$1 AND id<>$2 AND id=$3 AND expires_at>$4",
+        )
+        .bind(principal_id)
+        .bind(current_session_id)
+        .bind(target_session_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected() != 0)
+    }
+
+    async fn delete_other_sessions(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        lock_session_revoker(&mut tx, principal_id, current_session_id).await?;
+        let deleted = sqlx::query("DELETE FROM web_sessions WHERE principal_id=$1 AND id<>$2")
+            .bind(principal_id)
+            .bind(current_session_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected())
+    }
+
     async fn create_token(&self, actor: Credential<'_>, mut v: Token) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         check_credential(&mut tx, actor).await?;
@@ -833,6 +964,7 @@ impl NexusStore for PgStore {
             disclosure_lock(&mut tx, track).await?;
         }
         check_write(&mut tx, credential, track, value.subject()).await?;
+        let admin = admin::EntryProjection::new(id, &track.id, value.subject(), &upload.doc, audit);
         let inserted = match &value {
             #[cfg(feature = "brick-subject-review")]
             Package::Review(r) => {
@@ -873,8 +1005,8 @@ impl NexusStore for PgStore {
                 }
                 }
                 sqlx::query(
-                    "INSERT INTO reviews (id,dandiset_id,owner,document,supersedes,created_at,track_id)
-                    VALUES ($1,$2,$3,$4::text::json,$5,$6::text::timestamptz,$7) ON CONFLICT (track_id,id) DO NOTHING",
+                    "INSERT INTO reviews (id,dandiset_id,owner,document,supersedes,created_at,track_id,admin_search,admin_created_at,admin_label)
+                    VALUES ($1,$2,$3,$4::text::json,$5,$6::text::timestamptz,$7,$8,$9,$10) ON CONFLICT (track_id,id) DO NOTHING",
                 )
                 .bind(id)
                 .bind(ident)
@@ -883,20 +1015,26 @@ impl NexusStore for PgStore {
                 .bind(&r.review.supersedes)
                 .bind(upload.doc["created_at"].as_str())
                 .bind(&track.id)
+                .bind(&admin.fields[..])
+                .bind(admin.sort_key.as_ref().map(|key| &key[..]))
+                .bind(&admin.label)
                 .execute(&mut *tx)
                 .await?
             }
             #[cfg(feature = "brick-audit")]
             Package::Audit(p) => {
                 sqlx::query(
-                    "INSERT INTO audit_bundles (id,owner,document,created_at,track_id)
-                VALUES ($1,$2,$3::text::json,$4::text::timestamptz,$5) ON CONFLICT (track_id,id) DO NOTHING",
+                    "INSERT INTO audit_bundles (id,owner,document,created_at,track_id,admin_search,admin_created_at,admin_label)
+                VALUES ($1,$2,$3::text::json,$4::text::timestamptz,$5,$6,$7,$8) ON CONFLICT (track_id,id) DO NOTHING",
                 )
                 .bind(id)
                 .bind(credential.principal_id)
                 .bind(canonical)
                 .bind(&p.manifest.created_at)
                 .bind(&track.id)
+                .bind(&admin.fields[..])
+                .bind(admin.sort_key.as_ref().map(|key| &key[..]))
+                .bind(&admin.label)
                 .execute(&mut *tx)
                 .await?
             }
@@ -1169,7 +1307,9 @@ impl NexusStore for PgStore {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(|error| StoreError::Indeterminate(error.into()))?;
         Ok(())
     }
 

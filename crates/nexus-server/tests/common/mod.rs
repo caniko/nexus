@@ -36,6 +36,7 @@ pub struct Mock {
     pub ordinary_browser: AtomicBool,
     pub alternate_reviewer: AtomicBool,
     pub nonce: Mutex<Option<(String, String)>>,
+    pub stalled_exchange: tokio::sync::Notify,
 }
 
 impl Mock {
@@ -94,6 +95,10 @@ async fn exchange(
     assert_eq!(form["grant_type"], "authorization_code");
     assert_eq!(form["client_id"], "nexus-web");
     s.exchange_count.fetch_add(1, Ordering::Relaxed);
+    if form["code"] == "stall-exchange" {
+        s.stalled_exchange.notify_one();
+        std::future::pending::<()>().await;
+    }
     let guard = s.nonce.lock().unwrap();
     let (nonce, challenge) = guard.as_ref().unwrap();
     assert_eq!(
@@ -147,6 +152,7 @@ pub async fn mock_oidc() -> (Arc<Mock>, JoinHandle<()>) {
         ordinary_browser: AtomicBool::new(false),
         alternate_reviewer: AtomicBool::new(false),
         nonce: Mutex::new(None),
+        stalled_exchange: tokio::sync::Notify::new(),
     });
     let handler = Router::new()
         .route("/auth/v1/.well-known/openid-configuration", get(discovery))

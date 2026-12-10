@@ -7,6 +7,11 @@ use tokio::sync::{Mutex, RwLock};
 
 mod live;
 
+use super::admin::{
+    Bounds, audit_title, entry_sort_key, entry_state, matches, principal_fields, principal_status,
+    review_label, review_version, token_fields, token_state, token_timestamp,
+};
+
 pub struct MemoryStore(
     RwLock<Data>,
     Mutex<()>,
@@ -280,8 +285,141 @@ impl TrackData {
     }
 }
 
+impl MemoryStore {
+    async fn admin_entry_page(&self, query: &AdminEntryQuery<'_>, audit: bool) -> AdminPage<Entry> {
+        let data = self.0.read().await;
+        // A SQL ANY filter also treats repeated track IDs as one.
+        let track_ids: HashSet<_> = query.track_ids.iter().copied().collect();
+        let mut rows: Vec<_> = track_ids
+            .into_iter()
+            .filter_map(|id| data.tracks.get(id))
+            .flat_map(|track| track.reviews.values())
+            .filter(|entry| entry.dandiset_id.is_none() == audit)
+            .filter(|entry| {
+                let state = entry_state(entry);
+                (query.state.is_empty() || query.state == state)
+                    && (matches(
+                        query.q,
+                        [
+                            &entry.id,
+                            &entry.track_id,
+                            state,
+                            entry.dandiset_id.as_deref().unwrap_or_default(),
+                        ],
+                    ) || if audit {
+                        matches(query.q, [audit_title(&entry.document)])
+                    } else {
+                        matches(
+                            query.q,
+                            [review_label(
+                                &entry.document,
+                                &review_version(&entry.document),
+                                entry.published_at.is_some(),
+                            )],
+                        )
+                    })
+            })
+            .map(|entry| (entry_sort_key(&entry.document), entry))
+            .collect();
+        rows.sort_unstable_by(|(a, left), (b, right)| {
+            b.cmp(a)
+                .then_with(|| left.id.cmp(&right.id))
+                .then_with(|| left.track_id.cmp(&right.track_id))
+        });
+        Bounds::new(query.page, query.page_size)
+            .select(rows.into_iter(), |(_, entry)| entry.clone())
+    }
+}
+
 #[async_trait]
 impl NexusStore for MemoryStore {
+    async fn admin_review_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
+        Ok(self.admin_entry_page(query, false).await)
+    }
+
+    async fn admin_audit_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
+        Ok(self.admin_entry_page(query, true).await)
+    }
+
+    async fn admin_principal_page(
+        &self,
+        q: &str,
+        page: u32,
+        page_size: usize,
+    ) -> Result<AdminPage<Principal>> {
+        let data = self.0.read().await;
+        let mut rows: Vec<_> = data
+            .principals
+            .values()
+            .filter(|p| {
+                matches(q, principal_fields(&p.id, &p.issuer, &p.subject))
+                    || matches(q, [principal_status(p)])
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(Bounds::new(page, page_size).select(rows.into_iter(), Principal::clone))
+    }
+
+    async fn admin_token_page(
+        &self,
+        query: &AdminTokenQuery<'_>,
+    ) -> Result<AdminPage<(Token, Option<String>)>> {
+        let data = self.0.read().await;
+        // The token BTreeMap already iterates in ID order.
+        let rows = data.tokens.values().filter_map(|token| {
+            if query
+                .owner_filter
+                .is_some_and(|owner| owner != token.principal_id)
+            {
+                return None;
+            }
+            let subject = if query.owner_filter.is_none() {
+                data.principals.get(&token.principal_id).map(|p| &p.subject)
+            } else {
+                None
+            };
+            (query.q.is_empty()
+                || matches(query.q, token_fields(token))
+                || matches(
+                    query.q,
+                    [
+                        token_timestamp(token.expires_at),
+                        token_timestamp(token.last_used_at),
+                    ],
+                )
+                || matches(query.q, [token_state(token, query.now)])
+                || (query.owner_filter.is_none()
+                    && matches(
+                        query.q,
+                        [
+                            token.principal_id.as_str(),
+                            subject.map_or("", String::as_str),
+                        ],
+                    )))
+            .then_some((token, subject))
+        });
+        Ok(Bounds::new(query.page, query.page_size)
+            .select(rows, |(token, subject)| (token.clone(), subject.cloned())))
+    }
+
+    async fn touch_token_last_used(
+        &self,
+        token_id: &str,
+        now: i64,
+        min_interval_secs: i64,
+    ) -> Result<()> {
+        if let Some(token) = self.0.write().await.tokens.get_mut(token_id)
+            && token.revoked_at.is_none()
+            && token.expires_at.is_none_or(|ts| ts > now)
+            && token
+                .last_used_at
+                .is_none_or(|ts| i128::from(ts) <= i128::from(now) - i128::from(min_interval_secs))
+        {
+            token.last_used_at = Some(now);
+        }
+        Ok(())
+    }
+
     fn live(&self) -> Option<&dyn LiveStore> {
         Some(self)
     }
@@ -507,6 +645,67 @@ impl NexusStore for MemoryStore {
     async fn delete_session(&self, id: &str) -> Result<()> {
         self.0.write().await.sessions.remove(id);
         Ok(())
+    }
+
+    async fn list_sessions(&self, principal_id: &str, now: i64) -> Result<Vec<SessionInfo>> {
+        let mut sessions: Vec<_> = self
+            .0
+            .read()
+            .await
+            .sessions
+            .values()
+            .filter(|s| s.principal_id == principal_id && s.expires_at > now)
+            .map(|s| SessionInfo {
+                id: s.id.clone(),
+                expires_at: s.expires_at,
+            })
+            .collect();
+        sessions.sort_unstable_by(|a, b| {
+            b.expires_at
+                .cmp(&a.expires_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
+    }
+
+    async fn delete_other_session(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+        target_session_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let mut data = self.0.write().await;
+        data.check_credential(Credential {
+            session_id: Some(current_session_id),
+            ..Credential::principal(principal_id)
+        })?;
+        if target_session_id != current_session_id
+            && data
+                .sessions
+                .get(target_session_id)
+                .is_some_and(|s| s.principal_id == principal_id && s.expires_at > now)
+        {
+            data.sessions.remove(target_session_id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn delete_other_sessions(
+        &self,
+        principal_id: &str,
+        current_session_id: &str,
+    ) -> Result<u64> {
+        let mut data = self.0.write().await;
+        data.check_credential(Credential {
+            session_id: Some(current_session_id),
+            ..Credential::principal(principal_id)
+        })?;
+        let before = data.sessions.len();
+        data.sessions
+            .retain(|id, s| id == current_session_id || s.principal_id != principal_id);
+        Ok((before - data.sessions.len()) as u64)
     }
 
     async fn create_token(&self, actor: Credential<'_>, mut token: Token) -> Result<()> {
@@ -975,4 +1174,80 @@ impl NexusStore for MemoryStore {
 pub(super) fn is_html(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+#[tokio::test]
+async fn token_touch_respects_the_interval_boundary() {
+    let store = MemoryStore::default();
+    store
+        .provision_principal("principal", "test", "reviewer")
+        .await
+        .unwrap();
+    store
+        .create_token(
+            Credential::principal("principal"),
+            Token {
+                id: "token".into(),
+                principal_id: "principal".into(),
+                digest: "a".repeat(64),
+                scopes: vec!["reviews:write".into()],
+                track_scope: None,
+                subject_allowlist: None,
+                expires_at: None,
+                revoked_at: None,
+                last_used_at: None,
+                managed_name: None,
+                managed_output_path: None,
+                managed_cleaned_at: None,
+                managed_reader_gid: None,
+            },
+        )
+        .await
+        .unwrap();
+    for (now, expected) in [(100, 100), (159, 100), (160, 160)] {
+        store.touch_token_last_used("token", now, 60).await.unwrap();
+        assert_eq!(
+            store.token("token").await.unwrap().unwrap().last_used_at,
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn admin_audit_page_orders_fractional_legacy_timestamps_in_utc() {
+    let store = MemoryStore::default();
+    let mut track = TrackData::default();
+    // Ingest requires whole seconds, but admin ordering reads stored documents.
+    for (id, created) in [
+        ("c", "2026-10-04T21:00:02.000000001Z"),
+        ("d", "2026-10-04T22:00:02.000000002+01:00"),
+    ] {
+        track.reviews.insert(
+            id.into(),
+            Entry {
+                id: id.into(),
+                track_id: "audit".into(),
+                owner: "owner".into(),
+                dandiset_id: None,
+                state: "pending".into(),
+                published_at: None,
+                document: serde_json::json!({ "created_at": created, "title": "Legacy STRAẞE" }),
+            },
+        );
+    }
+    store.0.write().await.tracks.insert("audit".into(), track);
+    let page = store
+        .admin_audit_page(&AdminEntryQuery {
+            track_ids: &["audit"],
+            q: "legacy straße",
+            state: "pending",
+            page: 0,
+            page_size: 50,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        page.rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        ["d", "c"]
+    );
 }

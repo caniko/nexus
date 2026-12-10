@@ -77,6 +77,7 @@ async fn token(store: &dyn NexusStore, name: &str, target: &str) -> String {
                 subject_allowlist: None,
                 expires_at: None,
                 revoked_at: None,
+                last_used_at: None,
                 managed_name: None,
                 managed_output_path: None,
                 managed_cleaned_at: None,
