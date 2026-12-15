@@ -3,7 +3,6 @@
 {% if page.beloda_public() %}
 <div class="folio frontispiece">
   <div class="opening">
-    <p class="reference">{{ page.site.badge }}</p>
     <h1>{{ page.site.title }}</h1>
     <p class="lede">{{ page.site.tagline }}</p>
     {% if !page.navigation.is_empty() %}
@@ -32,7 +31,6 @@
     {% for track in page.navigation %}
     <details class="leaf"{% if loop.first %} open{% endif %}>
       <summary>
-        <span class="number" aria-hidden="true">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
         <span>{{ track.title }}</span>
       </summary>
       <div class="entry">

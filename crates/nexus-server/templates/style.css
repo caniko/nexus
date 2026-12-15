@@ -197,15 +197,7 @@ figure.plot { margin: 1rem 0; max-width: 42rem; padding: .8rem 1rem; border: 1px
 .beloda-public .folio { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 24px; }
 .beloda-public .folio > * { grid-column: span 6; }
 .beloda-public .frontispiece { padding-block: 32px 64px; align-items: center; }
-.beloda-public .opening .reference { display: flex; align-items: center; gap: 12px; }
-.beloda-public .opening .reference::before {
-  content: "";
-  width: 52px;
-  height: 12px;
-  background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 8px) left center / 36px 8px no-repeat,
-              radial-gradient(circle, currentColor 4px, transparent 4.5px) right center / 12px 12px no-repeat;
-}
-.beloda-public .opening h1 { font-size: clamp(3rem, 6.6vw, 5.5rem); margin-top: 16px; line-height: 1; }
+.beloda-public .opening h1 { font-size: clamp(3rem, 6.6vw, 5.5rem); margin-top: 0; line-height: 1; }
 .beloda-public .opening .lede { margin-block: 24px 32px; }
 .beloda-public .read, .beloda-public button {
   display: inline-flex;
@@ -244,7 +236,7 @@ figure.plot { margin: 1rem 0; max-width: 42rem; padding: .8rem 1rem; border: 1px
 .beloda-public .leaf { border-bottom: 1px solid var(--rule); }
 .beloda-public .leaf summary {
   display: grid;
-  grid-template-columns: 64px 1fr auto;
+  grid-template-columns: auto 1fr auto;
   align-items: center;
   gap: 16px;
   list-style: none;
@@ -257,17 +249,14 @@ figure.plot { margin: 1rem 0; max-width: 42rem; padding: .8rem 1rem; border: 1px
 .beloda-public .leaf[open] summary { color: var(--blue); }
 .beloda-public .leaf summary::after { content: ""; width: 10px; height: 10px; margin-right: 8px; border: solid var(--blue); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .beloda-public .leaf[open] summary::after { transform: rotate(225deg); }
-.beloda-public .number { display: flex; gap: 12px; align-items: center; color: var(--blue); font: 500 14px var(--mono); }
-.beloda-public .number::before { content: ""; width: 8px; height: 8px; border: 1px solid; border-radius: 50%; }
-.beloda-public .leaf[open] .number::before { background: currentColor; }
-.beloda-public .entry { margin: 8px 0 32px 80px; }
+.beloda-public .leaf summary::before { content: ""; width: 8px; height: 8px; border: 1px solid var(--blue); border-radius: 50%; }
+.beloda-public .leaf[open] summary::before { background: currentColor; }
+.beloda-public .entry { margin: 8px 0 32px 26px; }
 .beloda-public .entry p { margin: 0 0 8px; }
 .beloda-public .entry-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 24px; margin-top: 24px; font: 500 13px var(--mono); }
 .beloda-public .entry-links a:not(.read) { line-height: 44px; }
 @media (prefers-reduced-motion: no-preference) {
-  .beloda-public .opening .reference::before { animation: register-tab 720ms var(--ease); }
-  .beloda-public:focus-within .opening .reference::before { animation: none; }
-  .beloda-public .leaf[open] .number::before { animation: register-tab 280ms var(--ease); }
+  .beloda-public .leaf[open] summary::before { animation: register-tab 280ms var(--ease); }
   .beloda-public .leaf[open] .entry { animation: register-tab 220ms var(--ease); }
   .beloda-public .leaf summary::after { transition: transform 160ms var(--ease); }
   .beloda-public .read span { transition: transform 160ms var(--ease); }
@@ -328,8 +317,7 @@ figure.plot { margin: 1rem 0; max-width: 42rem; padding: .8rem 1rem; border: 1px
   .beloda-public .wordmark svg { width: 24px; }
   .beloda-public .publisher { font-size: 11px; gap: 4px; }
   .beloda-public .method-link { display: none; }
-  .beloda-public .leaf summary { grid-template-columns: 44px 1fr auto; gap: 8px; }
-  .beloda-public .number { gap: 6px; font-size: 12px; }
+  .beloda-public .leaf summary { gap: 8px; }
   .beloda-public .entry { margin-left: 0; }
   .beloda-public .entry-links { gap: 0 16px; }
   .beloda-public .entry-links .read { flex-basis: 100%; justify-content: space-between; }
