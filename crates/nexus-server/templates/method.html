@@ -1,11 +1,20 @@
 {% extends "base.html" %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Method</p>
+{% if page.beloda_public() %}
+<div class="folio">
+  <nav class="margin" aria-label="Method sections">
+    <p class="reference">Contents</p>
+    {% if has_packages %}<a href="#method:verify">Verify a record</a>{% endif %}
+    {% for (track, _) in methods %}<a href="#{{ track.id }}">{{ track.title }}</a>{% endfor %}
+    <a href="#method:cite">Discover and cite</a>
+  </nav>
+{% endif %}
 <article class="prose">
   <h1>How the ledger works</h1>
   {% if let Some(intro) = page.site.method_intro %}<p class="lede">{{ intro }}</p>{% endif %}
   {% if has_packages %}
-  <h2>Verify a record</h2>
+  <h2{% if page.beloda_public() %} id="method:verify"{% endif %}>Verify a record</h2>
   <p>The record ID is the SHA-256 digest of its canonical JSON. Use the canonical JSON from the review or audit page as UTF-8, including its final newline. If you regenerate it, use the client’s canonicalizer: it sorts object keys, preserves array order, normalizes numbers, and uses two-space indentation. Compare the lowercase hex digest with the record ID. Check each downloaded artifact independently against the SHA-256 in the manifest.</p>
   <p class="aside">A matching digest checks integrity, not scientific validity. Read the report, the evidence identified by each finding, and the scope of the checks before reusing a result.</p>
   {% endif %}
@@ -39,7 +48,8 @@
   <p>Contributors can pack and validate bundles offline without server credentials and share the verified bundle directory directly. Reviewers with an authorized account can sign in from any connected machine with <code>nexus-upload login --remote {{ page.site.public_origin }}</code> (and confirm with <code>nexus-upload whoami --remote {{ page.site.public_origin }}</code>) or pass a provisioned <code>NEXUS_TOKEN</code>.</p>
   <p class="aside">Uploads default to private and never publish a record or send disclosure correspondence without separate administrator moderation.</p>
   {% endif %}
-  <h2>Discover and cite</h2>
+  <h2{% if page.beloda_public() %} id="method:cite"{% endif %}>Discover and cite</h2>
   <p>Use the <a href="/llms.txt">machine index</a>, <a href="/sitemap.xml">sitemap</a>, or <a href="/feed.xml">site-wide Atom feed</a> to find published records.{% if has_packages %} Each published review and audit bundle has a <code>CITATION.cff</code> and BibTeX download.{% endif %}</p>
 </article>
+{% if page.beloda_public() %}</div>{% endif %}
 {% endblock %}

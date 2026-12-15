@@ -20,10 +20,30 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="alternate" type="application/atom+xml" href="/feed.xml" title="{{ page.site.title }}">
 </head>
-<body>
+<body{% if page.beloda_public() %} class="beloda-public"{% endif %}>
 <a class="skip" href="#main">Skip to content</a>
 <header class="wrap">
+  {% if page.beloda_public() %}
+  <div class="imprint">
+    <a class="wordmark" href="/">
+      <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+        <path d="M2 7l14 5 14-5v17l-14 5-14-5zM16 12v17M6 4l10 4 10-4M7 13l5 2m-5 3 5 2m8-5 5-2m-5 7 5-2"/>
+      </svg>Nexus
+    </a>
+    <a class="publisher" href="https://beloda.co/">
+      <svg width="22" height="22" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect width="32" height="32" rx="2" fill="#F2F3EB"/>
+        <path d="M9.5 7.5H17.2C20.4 7.5 22.3 9.0 22.3 11.6C22.3 13.4 21.3 14.7 19.6 15.3C21.8 15.8 23.1 17.4 23.1 19.6C23.1 22.6 20.9 24.5 17.3 24.5H9.5V7.5ZM13.1 14.2H16.6C18.0 14.2 18.8 13.4 18.8 12.2C18.8 11.0 18.0 10.3 16.6 10.3H13.1V14.2ZM13.1 21.6H17.0C18.6 21.6 19.5 20.8 19.5 19.4C19.5 18.0 18.6 17.1 17.0 17.1H13.1V21.6Z" fill="#0E3022"/>
+        <circle cx="24.2" cy="8.2" r="1.5" fill="#7AC74F"/>
+      </svg>by Beloda
+    </a>
+  </div>
+  <a class="index-link" href="/#ledgers">Ledgers</a>
+  <a class="method-link" href="/method">Method</a>
+  <details class="contents"><summary>Menu</summary>
+  {% else %}
   <div class="brandline"><a href="/">{{ page.site.title }}</a><span class="chip">{{ page.site.badge }}</span></div>
+  {% endif %}
   <nav aria-label="Main">
     <a href="/"{% if page.active == "" %} aria-current="page"{% endif %}>Overview</a>
     {% for item in page.navigation %}<a href="/{{ item.id }}"{% if page.active == item.id.as_str() %} aria-current="location"{% endif %}>{{ item.short_title }}</a>{% endfor %}
@@ -38,9 +58,22 @@
     {% endif %}
     {% endif %}
   </nav>
+  {% if page.beloda_public() %}</details>{% endif %}
 </header>
 <main id="main" class="wrap">{% block content %}{% endblock %}</main>
-<footer class="wrap">{% if let Some(url) = page.site.org_url %}<a href="{{ url }}">{{ page.site.org_name }}</a>{% else %}{{ page.site.org_name }}{% endif %}
+<footer class="wrap">
+  {% if page.beloda_public() %}
+  <nav aria-label="Explore Beloda" class="family">
+    <strong>Explore Beloda</strong>
+    <a href="https://beloda.co/projects/">Projects</a>
+    <a href="https://sorrel.beloda.co">Sorrel</a>
+    <a href="https://phemus.beloda.co">Phemus</a>
+    <a href="https://bekiper.tartanoglu.com">Bekiper</a>
+    <a href="https://raven.beloda.co">Pink Raven</a>
+    <a aria-current="page" href="https://nexus.beloda.co">Nexus</a>
+  </nav>
+  {% endif %}
+  {% if let Some(url) = page.site.org_url %}<a href="{{ url }}">{{ page.site.org_name }}</a>{% else %}{{ page.site.org_name }}{% endif %}
   · {{ page.site.footer_note }} · <a href="/llms.txt">Machine index</a> · <a href="/feed.xml">Atom</a>
 </footer>
 </body>

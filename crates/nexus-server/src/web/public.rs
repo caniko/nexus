@@ -29,6 +29,12 @@ struct Home<'a> {
     plot: String,
 }
 
+impl Home<'_> {
+    fn has_records(&self) -> bool {
+        self.counts.iter().any(|&(_, count)| count > 0)
+    }
+}
+
 #[derive(Template)]
 #[template(path = "live-feed.html")]
 struct LiveFeed<'a> {
@@ -397,6 +403,10 @@ pub(super) struct TrackerQuery {
 const PAGE_SIZE: u32 = 100;
 
 impl TrackerQuery {
+    fn has_filters(&self) -> bool {
+        !self.q.trim().is_empty() || !self.status.is_empty() || !self.sort.is_empty()
+    }
+
     fn matches(&self, status: &str, fields: &[&str], term: &str) -> bool {
         (self.status.is_empty() || self.status.eq_ignore_ascii_case(status))
             && (term.is_empty()
@@ -502,10 +512,7 @@ pub async fn track_index(
     }
     // ponytail: scan the public projection for filtered/sorted requests until
     // ledger size warrants pushing predicates and ordering into the store.
-    let scan = app.is_static()
-        || !query.q.trim().is_empty()
-        || !query.status.is_empty()
-        || !query.sort.is_empty();
+    let scan = app.is_static() || query.has_filters();
     let (rows, impact, entries) = tokio::try_join!(
         async {
             if scan {
@@ -1463,7 +1470,35 @@ async fn results_export(app: &App, track: &TrackConfig, spreadsheet: bool) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::tsv;
+    use super::{App, Home, tsv};
+    use crate::db::MemoryStore;
+    use askama::Template;
+    use nexus_core::NexusConfig;
+    use std::sync::Arc;
+
+    #[test]
+    fn family_navigation_is_only_for_public_pages_of_the_exact_publisher() {
+        for (org, private, family) in [
+            (None, false, false),
+            (Some("https://beloda.co.example"), false, false),
+            (Some("https://beloda.co"), true, false),
+            (Some("https://beloda.co"), false, true),
+        ] {
+            let mut config = NexusConfig::default();
+            config.site.org_url = org.map(str::to_owned);
+            let app = App::new_static(Arc::new(MemoryStore::default()), config).unwrap();
+            let html = Home {
+                page: app.page("", "/", "", "").private(private),
+                counts: [("Subjects", 0), ("Assets", 0), ("Bundles", 0)],
+                plot: String::new(),
+            }
+            .render()
+            .unwrap();
+            assert_eq!(html.contains("Explore Beloda"), family);
+            assert_eq!(html.contains("https://beloda.co/projects/"), family);
+            assert!(!html.contains("Narrow the results with Search"));
+        }
+    }
 
     #[test]
     fn spreadsheet_prefixes_do_not_change_raw_tsv() {

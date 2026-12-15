@@ -1,9 +1,21 @@
 {% extends "base.html" %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Live feed</p>
+{% if page.beloda_public() %}<div class="folio ledger-intro"><div>{% endif %}
 <h1>{{ track.title }}</h1>
 <p class="lede">{{ track.description }}</p>
 <p class="links"><a href="/{{ track.id }}/method">Method</a> · {% if !page.static_mode %}<a href="/api/public/v1/values?track={{ track.id }}">Values JSON</a> · <a href="/api/public/v1/developments?track={{ track.id }}">Developments JSON</a> · <a href="/api/public/v1/stream?tracks={{ track.id }}">Event stream</a> · {% endif %}<a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+{% if page.beloda_public() %}
+</div>
+<section class="coverage">
+  <h2>In this view</h2>
+  <dl class="counts">
+    <div><dt>Live values</dt><dd>{{ values.len() }}</dd></div>
+    <div><dt>Developments</dt><dd>{{ developments.len() }}</dd></div>
+  </dl>
+  <p>Check each timestamp against its source. {% if page.static_mode %}This export is a snapshot.{% else %}Reload for updates.{% endif %}</p>
+</section></div>
+{% endif %}
 <h2>Live values</h2>
 <div class="scroll" tabindex="0" role="region" aria-label="Public live values">
   <table class="ledger">
@@ -13,11 +25,11 @@
       <td><code>{{ item.data.value }}</code>{% if let Some(unit) = item.data.unit %} {{ unit }}{% endif %}</td>
       <td><time datetime="{{ item.data.as_of.to_rfc3339() }}">{{ item.data.as_of.to_rfc3339() }}</time></td>
       <td>{% if let Some(url) = item.data.source_url %}<a href="{{ url }}">{{ item.source_origin }}</a>{% else %}{{ item.source_origin }}{% endif %}</td></tr>
-    {% else %}<tr><td colspan="4">No public values yet.</td></tr>{% endfor %}</tbody>
+    {% else %}<tr><td colspan="4">No public values yet.{% if page.beloda_public() %} <a href="/{{ track.id }}/method">Track methodology</a>{% endif %}</td></tr>{% endfor %}
   </table>
 </div>
 <h2>Recent developments</h2>
 <ul>{% for item in developments %}
   <li><a href="{{ item.data.canonical_url }}">{{ item.data.title }}</a> · <time datetime="{{ item.data.occurred_at.to_rfc3339() }}">{{ item.data.occurred_at.to_rfc3339() }}</time> · {{ item.source_origin }}{% if !item.data.summary.is_empty() %}<p>{{ item.data.summary }}</p>{% endif %}</li>
-{% else %}<li>No public developments yet.</li>{% endfor %}</ul>
+{% else %}<li>No public developments yet.{% if page.beloda_public() %} <a href="/{{ track.id }}/method">Track methodology</a>{% endif %}</li>{% endfor %}</ul>
 {% endblock %}

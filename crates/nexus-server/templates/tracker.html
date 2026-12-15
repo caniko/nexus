@@ -2,12 +2,18 @@
 {% import "pagination.html" as pagination %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Review ledger</p>
+{% if page.beloda_public() %}<div class="folio ledger-intro"><div>{% endif %}
 <h1>{{ track.title }}</h1>
 <p class="lede">{{ track.description }}</p>
 <p class="links"><a href="/{{ track.id }}/method">Method</a> · <a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+{% if page.beloda_public() %}</div><section class="coverage"><h2>Ledger totals</h2>{% endif %}
 {% include "counts.html" %}
-<h2>Scientific impact</h2>
-<figure class="plot">{{ plot|safe }}<figcaption>Published findings and verification{% if track.disclosure %}, with disclosure notifications shown separately{% endif %}. <span class="leg">● Recorded count</span></figcaption></figure>
+{% if page.beloda_public() %}<h3>Scientific impact</h3>{% else %}<h2>Scientific impact</h2>{% endif %}
+<figure class="plot">
+  {% if page.beloda_public() %}<div class="chart" role="region" aria-label="Impact chart" tabindex="0">{{ plot|safe }}</div>{% else %}{{ plot|safe }}{% endif %}
+  <figcaption>Published findings and verification{% if track.disclosure %}, with disclosure notifications shown separately{% endif %}. <span class="leg">● Recorded count</span></figcaption>
+</figure>
+{% if page.beloda_public() %}</section></div>{% endif %}
 <p class="aside">Each refractory metric uses only good units from assets that reported that measurement. Unmeasured values are N/A.</p>
 <details class="fullnote"><summary>Full impact scorecard</summary>
   <dl class="kv">{% for (label, value) in score %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
@@ -29,7 +35,11 @@
   <details><summary>Review SHA-256</summary><code class="hash">{{ row.review }}</code></details></td>
 <td>{{ row.path }}</td><td>{{ row.evidence }}</td>
 <td><span class="tag {{ row.open }}">{{ row.open }}</span></td><td class="num">{{ row.units }}</td><td class="num">{{ row.good }}</td></tr>
-{% else %}<tr><td colspan="7">No published results match this view.</td></tr>{% endfor %}</tbody>
+{% else %}<tr><td colspan="7">No published results match this view.
+{% if page.beloda_public() %}
+  {% if !page.static_mode && (query.has_filters() || query.page > 0) %}<a href="/{{ track.id }}">Clear</a>
+  {% else %}<a href="/{{ track.id }}/method">Track methodology</a>{% endif %}
+{% endif %}</td></tr>{% endfor %}</tbody>
 </table>
 </div>
 {{ pagination::pages(previous, next) }}

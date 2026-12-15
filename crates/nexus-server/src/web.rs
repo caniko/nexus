@@ -426,6 +426,10 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
+    fn beloda_public(&self) -> bool {
+        !self.private && self.site.org_url.as_deref() == Some("https://beloda.co")
+    }
+
     fn with_session(mut self, browser: Option<&Browser>) -> Self {
         self.signed_in = browser.is_some();
         self.reviewer = browser.is_some_and(Browser::reviewer);

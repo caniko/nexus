@@ -1,5 +1,60 @@
 {% extends "base.html" %}
 {% block content %}
+{% if page.beloda_public() %}
+<div class="folio frontispiece">
+  <div class="opening">
+    <p class="reference">{{ page.site.badge }}</p>
+    <h1>{{ page.site.title }}</h1>
+    <p class="lede">{{ page.site.tagline }}</p>
+    {% if !page.navigation.is_empty() %}
+    <a class="read" href="#ledgers">{% if self.has_records() %}Read a record{% else %}Browse ledgers{% endif %} <span aria-hidden="true">↓</span></a>
+    {% else %}
+    <a class="read" href="/method">Read the method</a>
+    {% endif %}
+  </div>
+  <section class="coverage" aria-labelledby="coverage-title">
+    <h2 id="coverage-title">Published coverage</h2>
+    {% include "counts.html" %}
+    <figure class="plot">
+      <div class="chart" role="region" aria-label="Coverage chart" tabindex="0">{{ plot|safe }}</div>
+      <figcaption>Totals across all ledgers. A subject reviewed in two ledgers counts once in each.</figcaption>
+    </figure>
+  </section>
+</div>
+<section id="ledgers" class="folio" aria-labelledby="ledgers-title">
+  <div class="margin">
+    <h2 id="ledgers-title">Ledgers</h2>
+    {% if !page.navigation.is_empty() %}
+    <p>Choose a ledger to see what it covers.</p>
+    {% endif %}
+  </div>
+  <div class="register">
+    {% for track in page.navigation %}
+    <details class="leaf"{% if loop.first %} open{% endif %}>
+      <summary>
+        <span class="number" aria-hidden="true">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
+        <span>{{ track.title }}</span>
+      </summary>
+      <div class="entry">
+        <p>{{ track.description }}</p>
+        {% if track.kind == nexus_core::TrackKind::LiveFeed %}
+        <p class="hint">Check the source and date of each value before using it.</p>
+        {% else %}
+        <p class="hint">{% if !page.static_mode %}Narrow the results with Search. {% endif %}Open a {% if track.kind == nexus_core::TrackKind::Audit %}bundle{% else %}review{% endif %} and expand Provenance to check its origin and files.</p>
+        {% endif %}
+        <div class="entry-links">
+          <a class="read" href="/{{ track.id }}">Open ledger <span aria-hidden="true">→</span></a>
+          <a href="/{{ track.id }}/method">Track methodology</a>
+          {% if let Some(url) = track.project_url %}<a href="{{ url }}">Project</a>{% endif %}
+        </div>
+      </div>
+    </details>
+    {% else %}
+    <p>No ledgers are enabled.</p>
+    {% endfor %}
+  </div>
+</section>
+{% else %}
 <p class="eyebrow">Published evidence · Overview</p>
 <h1>{{ page.site.title }}</h1>
 <p class="lede">{{ page.site.tagline }}</p>
@@ -13,4 +68,5 @@
   <p>No ledgers are enabled.</p>
   {% endfor %}
 </div>
+{% endif %}
 {% endblock %}

@@ -123,3 +123,219 @@ figure.plot { margin: 1rem 0; max-width: 42rem; padding: .8rem 1rem; border: 1px
 .plot .point { stroke: var(--green); fill: var(--card); }
 .plot figcaption, .counts + p { color: var(--muted); font-style: italic; }
 .plot .leg { display: inline-block; font: 11px var(--mono); color: var(--green); }
+
+/* Beloda's public reading room. Other publishers and private views use the
+   original paper and charcoal themes above. */
+.beloda-public {
+  --blue: #164c78;
+  --muted: #595b55;
+  --rule: color-mix(in srgb, var(--blue) 32%, var(--bg));
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  font-size: 17px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+:root[data-theme="dark"] .beloda-public { --blue: #99d4fa; --muted: #b5b7ad; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) .beloda-public { --blue: #99d4fa; --muted: #b5b7ad; }
+}
+.beloda-public .wrap { width: calc(100% - 40px); max-width: 1200px; }
+.beloda-public a, .beloda-public summary { color: var(--blue); }
+.beloda-public a { text-decoration-thickness: 1px; }
+.beloda-public a:hover { text-decoration-thickness: 2px; }
+.beloda-public :focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
+.beloda-public :target { scroll-margin-block: 24px; }
+.beloda-public h1, .beloda-public h2, .beloda-public h3 {
+  font: 600 clamp(2.4rem, 4vw, 3.75rem)/1.07 var(--serif);
+  letter-spacing: -.04em;
+  text-wrap: balance;
+}
+.beloda-public h2 { font-size: clamp(1.75rem, 3vw, 2.5rem); margin-block: 40px 16px; }
+.beloda-public h3, .beloda-public .report h1 { font-size: 1.5rem; letter-spacing: -.02em; }
+.beloda-public .lede { max-width: 44ch; font-size: 1.125rem; }
+.beloda-public .reference, .beloda-public .coverage h2 {
+  color: var(--blue);
+  margin: 0;
+  font: 500 13px/1.5 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .1em;
+}
+.beloda-public header.wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 24px;
+  padding-block: 16px;
+  border-color: var(--blue);
+  font: 500 14px/1.4 var(--mono);
+}
+.beloda-public header a { display: inline-flex; gap: 8px; align-items: center; min-height: 44px; text-decoration: none; }
+.beloda-public header a:hover, .beloda-public summary:hover { text-decoration: underline; text-underline-offset: .2em; }
+.beloda-public .imprint { display: flex; align-items: center; gap: 16px; margin-right: auto; }
+.beloda-public .wordmark { font: 600 30px/1 var(--serif); letter-spacing: -.055em; }
+.beloda-public .publisher { font: 400 12px var(--mono); color: var(--ink); }
+.beloda-public .publisher svg { border: 1px solid var(--line2); }
+.beloda-public .method-link { margin-right: calc(6ch + 24px); }
+.beloda-public .contents { flex-basis: 100%; }
+.beloda-public .contents summary { position: absolute; right: 0; top: 16px; line-height: 44px; }
+.beloda-public .contents nav {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  gap: 0 24px;
+  border-top: 1px solid var(--rule);
+}
+.beloda-public .contents a { border: 0; }
+.beloda-public .contents a[aria-current] { text-decoration: underline; color: var(--blue); }
+.beloda-public .family { padding-bottom: 16px; gap: 0 24px; }
+.beloda-public .family strong { color: var(--ink); margin-right: auto; }
+.beloda-public .family a { line-height: 44px; padding: 0; }
+.beloda-public .family [aria-current] { color: var(--ink); text-decoration: none; }
+
+/* Folio: an opening spread above a bound index. */
+.beloda-public .folio { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 24px; }
+.beloda-public .folio > * { grid-column: span 6; }
+.beloda-public .frontispiece { padding-block: 32px 64px; align-items: center; }
+.beloda-public .opening .reference { display: flex; align-items: center; gap: 12px; }
+.beloda-public .opening .reference::before {
+  content: "";
+  width: 52px;
+  height: 12px;
+  background: repeating-linear-gradient(90deg, currentColor 0 1px, transparent 1px 8px) left center / 36px 8px no-repeat,
+              radial-gradient(circle, currentColor 4px, transparent 4.5px) right center / 12px 12px no-repeat;
+}
+.beloda-public .opening h1 { font-size: clamp(3rem, 6.6vw, 5.5rem); margin-top: 16px; line-height: 1; }
+.beloda-public .opening .lede { margin-block: 24px 32px; }
+.beloda-public .read, .beloda-public button {
+  display: inline-flex;
+  align-items: center;
+  gap: 24px;
+  padding: 12px 20px;
+  min-height: 48px;
+  text-decoration: none;
+  font: 500 14px/1.4 var(--mono);
+  background: var(--blue);
+  color: var(--bg);
+  border: none;
+}
+.beloda-public .read span { font-size: 20px; line-height: 1; }
+.beloda-public .read:hover, .beloda-public button:hover { background: var(--ink); }
+.beloda-public .coverage { border-left: 1px solid var(--rule); padding-left: 32px; }
+.beloda-public .counts { margin-block: 16px; border-color: var(--rule); }
+.beloda-public .counts div { padding: 16px 8px; flex: 1 1 0; min-width: 0; border: 0; }
+.beloda-public .counts div:first-child { padding-left: 0; }
+.beloda-public .counts dd { font: 400 2rem/1.2 var(--mono); margin-top: 8px; color: var(--blue); }
+.beloda-public .counts dt { letter-spacing: .025em; text-wrap: balance; }
+.beloda-public .plot { --green: var(--blue); margin-block: 8px 0; background: none; padding: 0; border: 0; }
+.beloda-public .plot text { fill: var(--ink); font-size: 13px; }
+.beloda-public .chart { overflow-x: auto; margin-bottom: 8px; }
+.beloda-public .chart svg:has(.axis) { min-width: 410px; }
+.beloda-public .chart .point + text { font-size: 15px; }
+.beloda-public .frontispiece .chart text:not(:only-child) { font-size: 16px; }
+.beloda-public .chart svg:not(:has(.axis)) { max-width: 420px; }
+.beloda-public .chart text:only-child { font-size: 20px; }
+.beloda-public .plot figcaption, .beloda-public .hint { font: italic 16px/1.5 var(--serif); color: var(--muted); }
+.beloda-public .folio > .margin { grid-column: span 4; }
+.beloda-public .register, .beloda-public .folio > .prose { grid-column: span 8; }
+.beloda-public #ledgers { border-top: 3px double var(--blue); padding-bottom: 32px; }
+.beloda-public .margin h2 { margin: 24px 0 8px; }
+.beloda-public .margin p { margin: 0; color: var(--muted); }
+.beloda-public .leaf { border-bottom: 1px solid var(--rule); }
+.beloda-public .leaf summary {
+  display: grid;
+  grid-template-columns: 64px 1fr auto;
+  align-items: center;
+  gap: 16px;
+  list-style: none;
+  padding-block: 24px;
+  color: var(--ink);
+  font: 600 clamp(1.4rem, 2.4vw, 2rem)/1.2 var(--serif);
+  letter-spacing: -.025em;
+}
+.beloda-public .leaf summary::-webkit-details-marker { display: none; }
+.beloda-public .leaf[open] summary { color: var(--blue); }
+.beloda-public .leaf summary::after { content: ""; width: 10px; height: 10px; margin-right: 8px; border: solid var(--blue); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.beloda-public .leaf[open] summary::after { transform: rotate(225deg); }
+.beloda-public .number { display: flex; gap: 12px; align-items: center; color: var(--blue); font: 500 14px var(--mono); }
+.beloda-public .number::before { content: ""; width: 8px; height: 8px; border: 1px solid; border-radius: 50%; }
+.beloda-public .leaf[open] .number::before { background: currentColor; }
+.beloda-public .entry { margin: 8px 0 32px 80px; }
+.beloda-public .entry p { margin: 0 0 8px; }
+.beloda-public .entry-links { display: flex; align-items: center; flex-wrap: wrap; gap: 0 24px; margin-top: 24px; font: 500 13px var(--mono); }
+.beloda-public .entry-links a:not(.read) { line-height: 44px; }
+@media (prefers-reduced-motion: no-preference) {
+  .beloda-public .opening .reference::before { animation: register-tab 720ms var(--ease); }
+  .beloda-public:focus-within .opening .reference::before { animation: none; }
+  .beloda-public .leaf[open] .number::before { animation: register-tab 280ms var(--ease); }
+  .beloda-public .leaf[open] .entry { animation: register-tab 220ms var(--ease); }
+  .beloda-public .leaf summary::after { transition: transform 160ms var(--ease); }
+  .beloda-public .read span { transition: transform 160ms var(--ease); }
+  .beloda-public .read:hover span { transform: translateX(4px); }
+  .beloda-public .opening .read:hover span { transform: translateY(4px); }
+  @keyframes register-tab { from { transform: translateX(-8px); opacity: .65; } }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Reset the property, not just the duration: a running transition otherwise finishes. */
+  .beloda-public .leaf summary::after, .beloda-public .read span { transition-property: none; }
+}
+
+/* Record pages retain the complete, keyboard-scrollable source tables. */
+.beloda-public .crumb { margin: 0 0 24px; }
+.beloda-public .ledger-intro { padding-block: 8px 24px; border-bottom: 1px solid var(--rule); }
+.beloda-public .links { line-height: 2; font-size: 13px; }
+.beloda-public nav.margin { flex-direction: column; align-items: start; gap: 8px; }
+.beloda-public nav.margin a { padding-block: 8px; }
+.beloda-public .prose section { border-top: 1px solid var(--rule); }
+.beloda-public .aside { border-color: var(--blue); background: transparent; padding-block: 0; }
+.beloda-public .aside h2 { margin-top: 0; }
+.beloda-public .fullnote { padding: 0 16px; border-color: var(--rule); background: transparent; }
+.beloda-public .fullnote summary { padding-block: 12px; line-height: 24px; }
+.beloda-public .provenance summary { font: 600 24px/1.4 var(--serif); }
+.beloda-public .kv { grid-template-columns: fit-content(36%) minmax(0, 1fr); gap: 8px 24px; font-size: 14px; }
+.beloda-public .report table { display: block; overflow-x: auto; }
+.beloda-public .tag { font-size: 13px; vertical-align: middle; }
+.beloda-public .tag:is(.pass, .ok, .marginal) { color: var(--ink); }
+.beloda-public .filters { border-color: var(--rule); padding: 16px 0; gap: 16px; }
+.beloda-public .filters label { flex: 1 1 12rem; min-width: 0; gap: 8px; }
+.beloda-public .filters :is(input, select) { min-width: 0; width: 100%; font-size: 16px; min-height: 48px; }
+.beloda-public .filters a { align-self: end; line-height: 48px; font-size: 14px; }
+.beloda-public .scroll { padding-block: 8px; }
+.beloda-public .ledger { font-size: 14px; background: transparent; border-color: var(--blue); overflow-wrap: normal; }
+.beloda-public .ledger :is(th, td) { padding: 16px 12px; }
+.beloda-public .ledger thead th { background: var(--card); }
+.beloda-public .ledger tbody th { font-weight: 500; }
+.beloda-public .ledger summary { min-width: 18ch; padding-block: 4px; font-size: 13px; }
+.beloda-public .ledger .hash { display: block; max-width: 32ch; }
+.beloda-public .ledger td[colspan] a { display: block; width: fit-content; padding-block: 8px; }
+@media (max-width: 899px) {
+  .beloda-public .folio { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+  .beloda-public .folio > *, .beloda-public .folio > .prose { grid-column: span 4; }
+  .beloda-public .frontispiece { padding-block: 0 32px; }
+  .beloda-public .opening .lede { margin-block: 16px 24px; }
+  .beloda-public .coverage { padding: 16px 0 0; border: none; }
+  .beloda-public .register { border-top: 1px solid var(--rule); }
+  .beloda-public .family strong { flex-basis: 100%; }
+  .beloda-public nav.margin { flex-direction: row; gap: 0 16px; }
+  .beloda-public nav.margin p { flex-basis: 100%; }
+}
+@media (max-width: 600px) {
+  .beloda-public header.wrap { gap: 0 12px; padding-block: 8px; font-size: 12px; }
+  .beloda-public .index-link { margin-right: calc(6ch + 12px); }
+  .beloda-public .contents summary { top: 8px; }
+  .beloda-public .imprint { gap: 8px; }
+  .beloda-public .wordmark { font-size: 24px; gap: 4px; }
+  .beloda-public .wordmark svg { width: 24px; }
+  .beloda-public .publisher { font-size: 11px; gap: 4px; }
+  .beloda-public .method-link { display: none; }
+  .beloda-public .leaf summary { grid-template-columns: 44px 1fr auto; gap: 8px; }
+  .beloda-public .number { gap: 6px; font-size: 12px; }
+  .beloda-public .entry { margin-left: 0; }
+  .beloda-public .entry-links { gap: 0 16px; }
+  .beloda-public .entry-links .read { flex-basis: 100%; justify-content: space-between; }
+  .beloda-public .counts div { padding-block: 12px; }
+  .beloda-public .counts dd { font-size: 1.5rem; }
+  .beloda-public .counts dt { min-height: 2.8em; }
+  .beloda-public .kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .beloda-public .filters label { flex-basis: 100%; }
+}

@@ -9,17 +9,26 @@
 {% if page.reviewer %}
 <p class="aside" aria-label="Reviewer status">Moderation: <span class="tag">{{ moderation_state }}</span> · <a href="/admin/{{ track.id }}">Back to reviewer console</a></p>
 {% endif %}
+{% if page.beloda_public() %}
+<dl class="counts">
+  <div><dt>Publication</dt><dd><span class="tag {% if status == "Published" %}pass{% else %}marginal{% endif %}">{{ status }}</span></dd></div>
+  <div><dt>Artifacts</dt><dd><a href="#artifacts">{{ artifacts.len() }}</a></dd></div>
+  {% if !assets.is_empty() %}<div><dt>Reviewed assets</dt><dd>{{ assets.len() }}</dd></div>{% endif %}
+</dl>
+{% else %}
 <div class="cardrow tartan-responsive-grid">
   <div class="mini tartan-surface"><span class="eyebrow">Publication</span><br><span class="tag {% if status == "Published" %}pass{% else %}marginal{% endif %}">{{ status }}</span></div>
   <div class="mini tartan-surface"><span class="eyebrow">Artifacts</span><br><span class="num">{{ artifacts.len() }}</span></div>
   {% if !assets.is_empty() %}<div class="mini tartan-surface"><span class="eyebrow">Reviewed assets</span><br><span class="num">{{ assets.len() }}</span></div>{% endif %}
 </div>
+{% endif %}
 {% if let Some(summary) = summary %}
 <h2>Verification and coverage</h2>
 <p class="aside">Published does not mean human-verified. Verification applies to individual findings, not the whole review.</p>
 {% include "review-summary.html" %}
 {% endif %}
-<h2>Provenance</h2>
+{% if page.beloda_public() %}<details class="fullnote provenance"><summary>Provenance</summary>
+{% else %}<h2>Provenance</h2>{% endif %}
 <dl class="kv"><dt>SHA-256</dt><dd><code class="hash">{{ id }}</code></dd>
   {% for (label, value) in provenance %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
   {% if let Some((review, visible)) = supersedes %}<dt>Supersedes</dt><dd>{% if *visible %}<a class="hash" href="/{{ track.id }}/reviews/{{ review }}">{{ review }}</a>{% else %}<code class="hash">{{ review }}</code>{% endif %}</dd>{% endif %}
@@ -29,6 +38,7 @@
 <dl class="kv">{% for (label, value) in contributor %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
 {% endif %}
 <p class="aside">To verify the manifest or its artifacts, follow the <a href="/{{ track.id }}/method">track methodology</a>. The digest identifies this record; it is not an endorsement of every result.</p>
+{% if page.beloda_public() %}</details>{% endif %}
 <section aria-label="Report" class="report">{{ report|safe }}</section>
 {% if !findings.is_empty() || !assets.is_empty() %}
 <h2>QC findings</h2>
@@ -71,7 +81,7 @@
   </table>
 </div>
 {% endfor %}
-<h2>Artifacts</h2><ul>{% for (path, hash) in artifacts %}<li><a download="{{ path }}" href="/{{ track.id }}/artifacts/{{ hash }}">{{ path }}</a> · <code class="hash">{{ hash }}</code></li>{% endfor %}</ul>
+<h2{% if page.beloda_public() %} id="artifacts"{% endif %}>Artifacts</h2><ul>{% for (path, hash) in artifacts %}<li><a download="{{ path }}" href="/{{ track.id }}/artifacts/{{ hash }}">{{ path }}</a> · <code class="hash">{{ hash }}</code></li>{% endfor %}</ul>
 {% include "citation.html" %}
 <details class="fullnote"><summary>Raw canonical JSON</summary><pre>{{ raw }}</pre></details>
 {% endblock %}

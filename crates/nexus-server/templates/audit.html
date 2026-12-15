@@ -2,12 +2,19 @@
 {% import "pagination.html" as pagination %}
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / Audit ledger</p>
+{% if page.beloda_public() %}<div class="folio ledger-intro"><div>{% endif %}
 <h1>{{ track.title }}</h1>
 <p class="lede">{{ track.description }}</p>
 <p class="links"><a href="/{{ track.id }}/method">Method</a> · <a href="/{{ track.id }}/feed.xml">Atom</a> · <a href="/{{ track.id }}/rss.xml">RSS</a>{% if let Some(url) = track.project_url %} · <a href="{{ url }}">Project</a>{% endif %}</p>
+{% if page.beloda_public() %}</div><section class="coverage"><h2>Ledger totals</h2>{% endif %}
 {% include "counts.html" %}
-<figure class="plot">{{ plot|safe }}<figcaption>Published bundles and configured metric tables. <span class="leg">● Recorded count</span></figcaption></figure>
+<figure class="plot">
+  {% if page.beloda_public() %}<div class="chart" role="region" aria-label="Bundle chart" tabindex="0">{{ plot|safe }}</div>{% else %}{{ plot|safe }}{% endif %}
+  <figcaption>Published bundles and configured metric tables. <span class="leg">● Recorded count</span></figcaption>
+</figure>
+{% if page.beloda_public() %}</section></div>{% endif %}
 <h2>Published bundles</h2>
+{% if page.beloda_public() %}<p class="aside">Publication identifies a specific bundle. Check its report and the files listed in its manifest before comparing results.</p>{% endif %}
 {% include "filters.html" %}
 <div class="scroll" tabindex="0" role="region" aria-label="Published audit bundles">
   <table class="ledger">
@@ -15,7 +22,11 @@
     <tbody>{% for (id, title, date, files) in bundles %}
       <tr><th scope="row"><a href="/{{ track.id }}/bundles/{{ id }}">{{ title }}</a><details><summary>Record ID</summary><code class="hash">{{ id }}</code></details></th>
       <td><time datetime="{{ date }}">{{ date }}</time></td><td><span class="tag pass">Published</span></td><td class="num">{{ files }}</td></tr>
-    {% else %}<tr><td colspan="4">No published bundles match this view.</td></tr>{% endfor %}</tbody>
+    {% else %}<tr><td colspan="4">No published bundles match this view.
+    {% if page.beloda_public() %}
+      {% if !page.static_mode && (query.has_filters() || query.page > 0) %}<a href="/{{ track.id }}">Clear</a>
+      {% else %}<a href="/{{ track.id }}/method">Track methodology</a>{% endif %}
+    {% endif %}</td></tr>{% endfor %}</tbody>
   </table>
 </div>
 {{ pagination::pages(previous, next) }}

@@ -2,10 +2,18 @@
 {% block content %}
 <p class="crumb"><a href="/">Overview</a> / <a href="/{{ track.id }}">{{ track.short_title }}</a> / {{ label }} {{ id }}</p>
 <h1>{{ title }}</h1>
+{% if page.beloda_public() %}
+<dl class="counts">
+  <div><dt>{{ label }} ID</dt><dd><code class="hash">{{ id }}</code></dd></div>
+  <div><dt>Review records</dt><dd>{{ entries.len() }}</dd></div>
+</dl>
+<p class="aside">Published does not mean human-verified. Verification applies to individual findings. See the <a href="/{{ track.id }}/method">track methodology</a>.</p>
+{% else %}
 <div class="cardrow tartan-responsive-grid">
   <div class="mini tartan-surface"><span class="eyebrow">{{ label }} ID</span><br><code class="hash">{{ id }}</code></div>
   <div class="mini tartan-surface"><span class="eyebrow">Review records</span><br><span class="num">{{ entries.len() }}</span></div>
 </div>
+{% endif %}
 <h2>Metadata highlights</h2>
 {% if raw.is_empty() %}<p class="aside">No separate metadata is available.</p>{% else %}
 <dl class="kv">{% for (key, value) in metadata %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}
@@ -13,7 +21,7 @@
 </dl>
 {% endif %}
 <h2>Reviews</h2>
-<p>Published does not mean human-verified. Verification applies to individual findings.</p>
+{% if !page.beloda_public() %}<p>Published does not mean human-verified. Verification applies to individual findings.</p>{% endif %}
 <ul class="clauses">{% for (entry, summary) in entries %}<li class="ok"><a href="/{{ track.id }}/reviews/{{ entry.id }}">{{ summary.label }}</a>
 {% include "review-summary.html" %}
 <details><summary>Review SHA-256</summary><code class="hash">{{ entry.id }}</code></details></li>{% endfor %}</ul>
