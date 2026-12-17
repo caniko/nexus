@@ -1,6 +1,7 @@
 use super::*;
 mod admin;
 mod live;
+mod pilots;
 #[cfg(feature = "brick-dandi")]
 use nexus_core::bundle::merge_unique_metadata;
 use nexus_core::parse_json;
@@ -397,6 +398,10 @@ async fn set_statement_timeout(
 
 #[async_trait]
 impl NexusStore for PgStore {
+    fn pilots(&self) -> Option<&dyn PilotStore> {
+        Some(self)
+    }
+
     async fn admin_review_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
         self.admin_entry_page(query, false).await
     }
@@ -775,13 +780,16 @@ impl NexusStore for PgStore {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO web_sessions (id,principal_id,csrf,reviewer,expires_at)
-             VALUES ($1,$2,$3,$4,$5)",
+            "INSERT INTO web_sessions (id,principal_id,csrf,reviewer,pilot,phemus_user,verified_email,expires_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
         )
         .bind(v.id)
         .bind(v.principal_id)
         .bind(v.csrf)
         .bind(v.reviewer)
+        .bind(v.pilot)
+        .bind(v.phemus_user)
+        .bind(v.verified_email)
         .bind(v.expires_at)
         .execute(&mut *tx)
         .await?;
@@ -790,7 +798,7 @@ impl NexusStore for PgStore {
     }
 
     async fn session(&self, id: &str) -> Result<Option<Session>> {
-        Ok(sqlx::query_as("SELECT id::text, principal_id, csrf, reviewer, expires_at FROM web_sessions WHERE id=$1")
+        Ok(sqlx::query_as("SELECT id::text, principal_id, csrf, reviewer, pilot, phemus_user, verified_email, expires_at FROM web_sessions WHERE id=$1")
             .bind(id).fetch_optional(&self.pool).await?)
     }
 

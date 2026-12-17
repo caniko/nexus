@@ -3,6 +3,7 @@ mod api;
 pub(crate) mod feeds;
 mod highlights;
 mod live;
+mod pilots;
 mod public;
 mod svg;
 
@@ -381,6 +382,7 @@ impl App {
             description: description.to_owned(),
             signed_in: false,
             reviewer: false,
+            pilot_workspace: false,
             private: false,
         }
     }
@@ -422,6 +424,7 @@ struct Page<'a> {
     description: String,
     signed_in: bool,
     reviewer: bool,
+    pilot_workspace: bool,
     private: bool,
 }
 
@@ -433,6 +436,7 @@ impl Page<'_> {
     fn with_session(mut self, browser: Option<&Browser>) -> Self {
         self.signed_in = browser.is_some();
         self.reviewer = browser.is_some_and(Browser::reviewer);
+        self.pilot_workspace = browser.is_some_and(Browser::pilot_workspace_access);
         self
     }
 
@@ -471,6 +475,7 @@ pub(crate) fn validated_effective_tracks(config: &NexusConfig) -> anyhow::Result
                     | "tokens"
                     | "method"
                     | "fonts"
+                    | "pilots"
             ),
             "track '{}' uses a reserved route",
             track.id
@@ -661,10 +666,25 @@ async fn browser_errors(
     };
     let title = status.canonical_reason().unwrap_or("Request failed");
     let message = if status == StatusCode::FORBIDDEN
+        && (path == "/admin/pilots" || path.starts_with("/admin/pilots/"))
+        && browser.as_ref().is_some_and(|b| !b.admin)
+    {
+        "Administrator permissions are required to manage pilot workspaces."
+    } else if status == StatusCode::FORBIDDEN
         && (path == "/admin" || path.starts_with("/admin/"))
         && browser.as_ref().is_some_and(|b| !b.reviewer())
     {
         "Your account does not have reviewer or administrator permissions."
+    } else if status == StatusCode::FORBIDDEN
+        && (path == "/pilots"
+            || path.starts_with("/pilots/")
+            || path == "/phemus/pilot"
+            || path.starts_with("/phemus/pilot/"))
+        && browser
+            .as_ref()
+            .is_some_and(|b| !b.pilot_workspace_access())
+    {
+        "Your account does not have Phemus pilot workspace access."
     } else {
         response
             .extensions()
@@ -822,6 +842,52 @@ pub fn router(app: App) -> Router {
         .route("/admin/principals/{id}/enable", post(admin::enable))
         .route("/admin/tokens", get(admin::tokens).post(admin::mint))
         .route("/admin/tokens/{id}/revoke", post(admin::revoke))
+        .route("/pilots/workspace", get(pilots::workspace_home))
+        .route("/pilots/workspace/{slug}", get(pilots::workspace_detail))
+        .route(
+            "/pilots/workspace/{slug}/deliverables/{id}",
+            get(pilots::workspace_deliverable_download),
+        )
+        .route("/phemus/pilot", get(pilots::phemus_pilot_home))
+        .route(
+            "/api/v1/pilots/workspaces",
+            get(pilots::api_list_workspaces),
+        )
+        .route(
+            "/api/v1/pilots/workspaces/{slug}",
+            get(pilots::api_get_workspace),
+        )
+        .route(
+            "/api/v1/pilots/workspaces/{slug}/deliverables/{id}",
+            get(pilots::api_download_deliverable),
+        )
+        .route("/admin/pilots", get(pilots::admin_index))
+        .route(
+            "/admin/pilots/workspaces",
+            post(pilots::admin_upsert_workspace),
+        )
+        .route(
+            "/admin/pilots/workspaces/{slug}/members",
+            post(pilots::admin_bind_member),
+        )
+        .route(
+            "/admin/pilots/workspaces/{slug}/members/remove",
+            post(pilots::admin_unbind_member),
+        )
+        .route(
+            "/admin/pilots/workspaces/{slug}/deliverables/{id}/delete",
+            post(pilots::admin_delete_deliverable),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/admin/pilots/workspaces/{slug}/deliverables",
+                    post(pilots::admin_attach_deliverable),
+                )
+                .route_layer(DefaultBodyLimit::max(
+                    crate::db::pilots::MAX_PILOT_DELIVERABLE_BYTES * 2 + 64 * 1024,
+                )),
+        )
         .route("/api/v1/whoami", get(api::whoami));
     #[cfg(feature = "brick-subject-review")]
     let routes = routes.merge(

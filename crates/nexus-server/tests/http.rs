@@ -11,6 +11,8 @@ mod feedback_projection;
 mod highlights;
 #[path = "http/live.rs"]
 mod live;
+#[path = "http/pilots.rs"]
+mod pilots;
 
 use axum::{
     Router,
@@ -917,6 +919,9 @@ async fn session_self_service(store: Arc<dyn NexusStore>) {
         principal_id: caller.principal_id.clone(),
         csrf: "expired-csrf".into(),
         reviewer: false,
+        pilot: false,
+        phemus_user: false,
+        verified_email: None,
         expires_at: now,
     };
     store.create_session(expired.clone(), now).await.unwrap();
@@ -4744,6 +4749,9 @@ async fn stale_credentials(store: &dyn NexusStore) {
                 principal_id: principal_id.to_owned(),
                 csrf: "test".into(),
                 reviewer: true,
+                pilot: false,
+                phemus_user: false,
+                verified_email: None,
                 expires_at: now() + 60,
             },
             now(),
@@ -6812,6 +6820,9 @@ async fn postgres_audit(store: &Arc<PgStore>) {
                     principal_id: principal_id.to_owned(),
                     csrf: "test".into(),
                     reviewer: true,
+                    pilot: false,
+                    phemus_user: false,
+                    verified_email: None,
                     expires_at: now() + 60,
                 },
                 now(),

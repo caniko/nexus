@@ -4,7 +4,7 @@ use super::{
     render,
 };
 use crate::{
-    auth::{Browser, TakenPending, sanitize_return_to, token_matches},
+    auth::{Browser, TakenPending, sanitize_explicit_return_to, sanitize_return_to, token_matches},
     db::{
         Action, AdminEntryQuery, AdminPage, AdminTokenQuery, Entry, Principal, PublicationApproval,
         Token,
@@ -63,11 +63,16 @@ pub async fn login(
     Query(q): Query<LoginQuery>,
 ) -> Result<Response> {
     let auth = app.auth()?;
-    let return_to = sanitize_return_to(q.next.as_deref());
-    if let Ok(Some(_)) = auth.browser(&headers).await {
-        return Ok(Redirect::to(&return_to).into_response());
+    let explicit = sanitize_explicit_return_to(q.next.as_deref());
+    let return_to = explicit.clone().unwrap_or_else(|| "/".to_owned());
+    if let Ok(Some(browser)) = auth.browser(&headers).await {
+        let target = explicit.unwrap_or_else(|| browser.default_landing().to_owned());
+        return Ok(Redirect::to(&target).into_response());
     }
-    let (url, binding) = match auth.begin(&headers, return_to.clone()).await {
+    let (url, binding) = match auth
+        .begin(&headers, return_to.clone(), explicit.is_some())
+        .await
+    {
         Ok(login) => login,
         Err(Error::Unavailable) => {
             let (status, message) = Error::Unavailable.status_and_message();
@@ -113,9 +118,9 @@ pub async fn callback(
     let (clear_binding, mut response) = match (q.error.as_deref(), code, taken) {
         (None, Some(code), TakenPending::Live(pending)) => {
             let response = match auth.callback(&headers, code, &pending).await {
-                Ok(session_cookie) => (
+                Ok((session_cookie, landing)) => (
                     [(header::SET_COOKIE, session_cookie)],
-                    Redirect::to(&sanitize_return_to(Some(pending.return_to()))),
+                    Redirect::to(&landing),
                 )
                     .into_response(),
                 Err(error) => {
@@ -517,7 +522,13 @@ pub(super) async fn require_login(
     next: Next,
 ) -> Result<Response> {
     let path = uri.path();
-    if request.method() != Method::GET || !(path == "/admin" || path.starts_with("/admin/")) {
+    let protected = path == "/admin"
+        || path.starts_with("/admin/")
+        || path == "/pilots"
+        || path.starts_with("/pilots/")
+        || path == "/phemus/pilot"
+        || path.starts_with("/phemus/pilot/");
+    if request.method() != Method::GET || !protected {
         return Ok(next.run(request).await);
     }
     let auth = app.auth()?;

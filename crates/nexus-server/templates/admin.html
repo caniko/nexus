@@ -2,7 +2,7 @@
 {% import "pagination.html" as pagination %}
 {% block content %}
 <h1>Reviewer console</h1>
-<p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a> · <a href="/auth/sessions">Manage sessions</a></p>
+<p class="aside">Principal ID: <code class="hash">{{ principal_id }}</code> · <a href="/admin/tokens">Workload tokens</a>{% if admin %} · <a href="/admin/pilots">Pilot workspaces</a>{% endif %} · <a href="/auth/sessions">Manage sessions</a></p>
 <nav aria-label="Review tracks"><ul>
   {% for track in track_links %}<li><a href="{{ track.link.url }}"{% if track.link.active %} aria-current="page"{% endif %}>{{ track.link.label }}</a></li>{% endfor %}
 </ul></nav>

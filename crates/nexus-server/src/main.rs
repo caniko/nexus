@@ -3,7 +3,10 @@ use clap::{Args, Parser, Subcommand};
 use nexus_core::NexusConfig;
 use nexus_server::{
     auth::{Auth, AuthConfig},
-    db::{MemoryStore, NexusStore, PgStore},
+    db::{
+        MemoryStore, NexusStore, PgStore, PilotDeliverableInput, PilotMatchKind, PilotStore,
+        PilotWorkspaceInput,
+    },
     federation::{client as ship_client, ship_once},
     highlights::{HighlightsCache, HighlightsSinkConfig, clear_best_effort_sinks},
     web::{App, RateLimit, router},
@@ -53,6 +56,11 @@ enum Command {
         #[command(subcommand)]
         command: TokensCommand,
     },
+    /// Provision and inspect private Phemus pilot workspaces.
+    Pilots {
+        #[command(subcommand)]
+        command: PilotsCommand,
+    },
 }
 
 #[derive(Args)]
@@ -87,6 +95,10 @@ struct ServeArgs {
     public_url: Option<Url>,
     #[arg(long, env = "NEXUS_REVIEWER_GROUP")]
     reviewer_group: Option<String>,
+    #[arg(long, env = "NEXUS_PILOT_GROUP")]
+    pilot_group: Option<String>,
+    #[arg(long, env = "NEXUS_PILOT_BASE_GROUP")]
+    pilot_base_group: Option<String>,
     #[arg(long, env = "NEXUS_ADMIN_SUBJECTS", value_delimiter = ',')]
     admin_subjects: Option<Vec<String>>,
     #[arg(long, env = "NEXUS_OTLP_ENDPOINT")]
@@ -143,6 +155,11 @@ impl ServeArgs {
             .reviewer_group
             .clone()
             .unwrap_or(config.auth.reviewer_group);
+        config.auth.pilot_group = self.pilot_group.clone().unwrap_or(config.auth.pilot_group);
+        config.auth.pilot_base_group = self
+            .pilot_base_group
+            .clone()
+            .unwrap_or(config.auth.pilot_base_group);
         if let Some(subjects) = &self.admin_subjects {
             config.auth.admin_subjects = if subjects.as_slice() == [""] {
                 vec![]
@@ -395,6 +412,84 @@ enum TokensCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PilotsCommand {
+    /// Create or update a scoped pilot workspace.
+    Upsert {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        organization: String,
+        #[arg(long, default_value = "provisioned")]
+        status: String,
+        #[arg(long, default_value = "")]
+        onboarding_summary: String,
+        #[arg(long, default_value = "")]
+        scope_notes: String,
+    },
+    /// Bind an OIDC subject or verified email to a pilot workspace.
+    Bind {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long, conflicts_with = "email")]
+        subject: Option<String>,
+        #[arg(long, conflicts_with = "subject")]
+        email: Option<String>,
+        #[arg(long, default_value = "pilot")]
+        role_label: String,
+    },
+    /// Remove an OIDC subject or verified email binding from a pilot workspace.
+    Unbind {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long, conflicts_with = "email")]
+        subject: Option<String>,
+        #[arg(long, conflicts_with = "subject")]
+        email: Option<String>,
+    },
+    /// Attach or replace a private deliverable file in a pilot workspace.
+    Attach {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        filename: Option<String>,
+        #[arg(long, default_value = "")]
+        content_type: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+    },
+    /// Delete a deliverable from a pilot workspace.
+    DeleteDeliverable {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        id: String,
+    },
+    /// List all provisioned pilot workspaces, bindings, and deliverables.
+    List {
+        #[arg(long, env = "NEXUS_DATABASE_URL", hide_env_values = true)]
+        database_url: String,
+    },
+}
+
 fn credential(path: Option<PathBuf>, name: &str) -> Result<Option<Vec<u8>>> {
     if let Some(path) = path {
         return Ok(Some(
@@ -561,6 +656,151 @@ async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
             );
             flush_tracing();
         }
+        Command::Pilots { command } => match command {
+            PilotsCommand::Upsert {
+                database_url,
+                slug,
+                title,
+                organization,
+                status,
+                onboarding_summary,
+                scope_notes,
+            } => {
+                let store = PgStore::connect(&database_url).await?;
+                let ws = store
+                    .upsert_workspace(
+                        None,
+                        PilotWorkspaceInput {
+                            slug,
+                            title,
+                            organization,
+                            status,
+                            onboarding_summary,
+                            scope_notes,
+                        },
+                        nexus_core::now(),
+                    )
+                    .await?;
+                println!(
+                    "workspace {} ({}) status={}",
+                    ws.slug, ws.organization, ws.status
+                );
+            }
+            PilotsCommand::Bind {
+                database_url,
+                slug,
+                subject,
+                email,
+                role_label,
+            } => {
+                let (kind, value) = match (subject, email) {
+                    (Some(sub), None) => (PilotMatchKind::Subject, sub),
+                    (None, Some(addr)) => (PilotMatchKind::Email, addr),
+                    _ => anyhow::bail!("pass exactly one of --subject or --email"),
+                };
+                let store = PgStore::connect(&database_url).await?;
+                let member = store
+                    .bind_member(None, &slug, kind, &value, &role_label, nexus_core::now())
+                    .await?;
+                println!(
+                    "bound {}:{} to {}",
+                    member.match_kind.as_str(),
+                    member.match_value,
+                    member.workspace_slug
+                );
+            }
+            PilotsCommand::Unbind {
+                database_url,
+                slug,
+                subject,
+                email,
+            } => {
+                let (kind, value) = match (subject, email) {
+                    (Some(sub), None) => (PilotMatchKind::Subject, sub),
+                    (None, Some(addr)) => (PilotMatchKind::Email, addr),
+                    _ => anyhow::bail!("pass exactly one of --subject or --email"),
+                };
+                let store = PgStore::connect(&database_url).await?;
+                let removed = store.unbind_member(None, &slug, kind, &value).await?;
+                println!(
+                    "{} {}:{} on {}",
+                    if removed { "unbound" } else { "not found" },
+                    kind.as_str(),
+                    value,
+                    slug
+                );
+            }
+            PilotsCommand::Attach {
+                database_url,
+                slug,
+                id,
+                title,
+                file,
+                filename,
+                content_type,
+                summary,
+            } => {
+                let data = std::fs::read(&file)
+                    .with_context(|| format!("read deliverable {}", file.display()))?;
+                let filename = match filename {
+                    Some(name) => name,
+                    None => file
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .context("deliverable file has no valid UTF-8 filename")?
+                        .to_owned(),
+                };
+                let store = PgStore::connect(&database_url).await?;
+                let meta = store
+                    .put_deliverable(
+                        None,
+                        PilotDeliverableInput {
+                            workspace_slug: slug,
+                            id,
+                            title,
+                            summary,
+                            filename,
+                            content_type,
+                            data,
+                        },
+                        nexus_core::now(),
+                    )
+                    .await?;
+                println!(
+                    "attached {}/{} ({} bytes, sha256={})",
+                    meta.workspace_slug, meta.id, meta.size_bytes, meta.sha256
+                );
+            }
+            PilotsCommand::DeleteDeliverable {
+                database_url,
+                slug,
+                id,
+            } => {
+                let store = PgStore::connect(&database_url).await?;
+                let deleted = store.delete_deliverable(None, &slug, &id).await?;
+                println!(
+                    "{} {}/{}",
+                    if deleted { "deleted" } else { "not found" },
+                    slug,
+                    id
+                );
+            }
+            PilotsCommand::List { database_url } => {
+                let store = PgStore::connect(&database_url).await?;
+                for ws in store.list_all_workspaces().await? {
+                    let members = store.list_memberships(&ws.slug).await?;
+                    let deliverables = store.list_deliverables(&ws.slug).await?;
+                    println!(
+                        "{}\t{}\t{}\tmembers={}\tdeliverables={}",
+                        ws.slug,
+                        ws.status,
+                        ws.organization,
+                        members.len(),
+                        deliverables.len()
+                    );
+                }
+            }
+        },
         Command::Serve(mut args) => {
             let cleanup_addrs =
                 serve_cleanup_addrs(args.listen, std::env::var_os("NEXUS_LISTEN").as_deref());
@@ -673,6 +913,8 @@ async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
                         session_key,
                         insecure_cookies: insecure,
                         reviewer_group: config.auth.reviewer_group.clone(),
+                        pilot_group: config.auth.pilot_group.clone(),
+                        pilot_base_group: config.auth.pilot_base_group.clone(),
                         admin_subjects: config
                             .auth
                             .admin_subjects
@@ -759,14 +1001,22 @@ fn explicit_flags_override_only_their_config_fields() {
         upload_client_id = "file-upload"
         upload_scope = "file:write"
         reviewer_group = "file-reviewers"
+        pilot_group = "file-pilots"
+        pilot_base_group = "file-phemus-users"
         admin_subjects = ["file-admin"]
     "#,
     )
     .unwrap();
-    let Command::Serve(args) =
-        Cli::try_parse_from(["nexus-server", "serve", "--web-client-id", "cli-web"])
-            .unwrap()
-            .command
+    let Command::Serve(args) = Cli::try_parse_from([
+        "nexus-server",
+        "serve",
+        "--web-client-id",
+        "cli-web",
+        "--pilot-group",
+        "cli-pilots",
+    ])
+    .unwrap()
+    .command
     else {
         unreachable!()
     };
@@ -779,6 +1029,8 @@ fn explicit_flags_override_only_their_config_fields() {
     assert_eq!(merged.auth.upload_client_id, "file-upload");
     assert_eq!(merged.auth.upload_scope, "file:write");
     assert_eq!(merged.auth.reviewer_group, "file-reviewers");
+    assert_eq!(merged.auth.pilot_group, "cli-pilots");
+    assert_eq!(merged.auth.pilot_base_group, "file-phemus-users");
     assert_eq!(merged.auth.admin_subjects, ["file-admin"]);
 }
 

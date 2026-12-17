@@ -86,6 +86,8 @@ impl NexusConfig {
             &self.auth.upload_client_id,
             &self.auth.upload_scope,
             &self.auth.reviewer_group,
+            &self.auth.pilot_group,
+            &self.auth.pilot_base_group,
         ]
         .into_iter()
         .any(|value| value.trim().is_empty())
@@ -400,6 +402,8 @@ pub struct AuthSettings {
     pub upload_client_id: String,
     pub upload_scope: String,
     pub reviewer_group: String,
+    pub pilot_group: String,
+    pub pilot_base_group: String,
     pub admin_subjects: Vec<String>,
 }
 
@@ -411,6 +415,8 @@ impl Default for AuthSettings {
             upload_client_id: "nexus-upload".into(),
             upload_scope: "reviews:write".into(),
             reviewer_group: "nexus-reviewers".into(),
+            pilot_group: "phemus-pilot".into(),
+            pilot_base_group: "phemus-users".into(),
             admin_subjects: Vec::new(),
         }
     }

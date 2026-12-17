@@ -27,6 +27,15 @@ use std::{
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 
+#[derive(Clone, Default)]
+pub struct CustomBrowserClaims {
+    pub sub: String,
+    pub groups: Vec<String>,
+    pub roles: Vec<String>,
+    pub email: Option<String>,
+    pub email_verified: Option<bool>,
+}
+
 pub struct Mock {
     pub issuer: String,
     pub exchange_count: AtomicUsize,
@@ -35,6 +44,7 @@ pub struct Mock {
     pub alternate_uploader: AtomicBool,
     pub ordinary_browser: AtomicBool,
     pub alternate_reviewer: AtomicBool,
+    pub custom_browser: Mutex<Option<CustomBrowserClaims>>,
     pub nonce: Mutex<Option<(String, String)>>,
     pub stalled_exchange: tokio::sync::Notify,
 }
@@ -117,7 +127,19 @@ async fn exchange(
         c["azp"] = json!("nexus-web");
         c["typ"] = json!("Id");
         c["nonce"] = json!(nonce);
-        if s.ordinary_browser.load(Ordering::Relaxed) {
+        if let Some(custom) = s.custom_browser.lock().unwrap().clone() {
+            c["sub"] = json!(custom.sub);
+            c["groups"] = json!(custom.groups);
+            if !custom.roles.is_empty() {
+                c["roles"] = json!(custom.roles);
+            }
+            if let Some(email) = custom.email {
+                c["email"] = json!(email);
+            }
+            if let Some(verified) = custom.email_verified {
+                c["email_verified"] = json!(verified);
+            }
+        } else if s.ordinary_browser.load(Ordering::Relaxed) {
             c["sub"] = json!("ordinary-person");
             c["groups"] = json!([]);
         } else {
@@ -151,6 +173,7 @@ pub async fn mock_oidc() -> (Arc<Mock>, JoinHandle<()>) {
         alternate_uploader: AtomicBool::new(false),
         ordinary_browser: AtomicBool::new(false),
         alternate_reviewer: AtomicBool::new(false),
+        custom_browser: Mutex::new(None),
         nonce: Mutex::new(None),
         stalled_exchange: tokio::sync::Notify::new(),
     });
@@ -225,6 +248,8 @@ pub async fn configured_app(
             web_client_secret: None,
             redirect: "http://127.0.0.1:8780/auth/callback".parse().unwrap(),
             reviewer_group: "nexus-reviewers".into(),
+            pilot_group: config.auth.pilot_group.clone(),
+            pilot_base_group: config.auth.pilot_base_group.clone(),
             admin_subjects: BTreeSet::from_iter(
                 std::iter::once("test-person".into())
                     .chain(config.auth.admin_subjects.iter().cloned()),
