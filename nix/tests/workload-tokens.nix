@@ -114,6 +114,21 @@ in
   assert retiring.systemd.timers.nexus-workload-tokens.timerConfig == timer;
   assert failures (evalWith settings {audit = token;} {manageWorkloadTokens = false;}) != [];
   assert failures (evalWith {tracks = [(auditTrack // {id = "admin";})];} {} {}) != [];
+  assert failures (evalWith {tracks = [(auditTrack // {id = "pilots";})];} {} {}) != [];
+  assert (evalWith settings {} {
+    pilotGroup = "phemus-pilot";
+    pilotBaseGroup = "phemus-users";
+  }).systemd.services.nexus.environment.NEXUS_PILOT_GROUP
+  == "phemus-pilot";
+  assert (evalWith settings {} {
+    pilotGroup = "phemus-pilot";
+    pilotBaseGroup = "phemus-users";
+  }).systemd.services.nexus.environment.NEXUS_PILOT_BASE_GROUP
+  == "phemus-users";
+  assert (evalWith settings {} {
+    webScopes = "openid groups email";
+  }).systemd.services.nexus.environment.NEXUS_WEB_SCOPES
+  == "openid groups email";
   assert rejects {Bad = token;};
   assert rejects {audit.tracks = [];};
   assert rejects {audit.tracks = ["unknown"];};

@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="crumb"><a href="/admin">Reviewer console</a> / Pilot workspaces</p>
+<h1>Pilot workspace provisioning</h1>
+<p class="aside">Administrator console · <a href="/admin">Back to reviewer console</a> · <a href="/pilots/workspace">Pilot landing view</a></p>
+
+<section aria-labelledby="create-workspace-heading">
+  <h2 id="create-workspace-heading">Create or update pilot workspace</h2>
+  <form method="post" action="/admin/pilots/workspaces">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <p><label>Slug (lowercase URL slug) <input name="slug" required pattern="[a-z0-9][a-z0-9-]*"></label></p>
+    <p><label>Title <input name="title" required></label></p>
+    <p><label>Organization <input name="organization" required></label></p>
+    <p><label>Status
+      <select name="status">
+        <option value="provisioned">provisioned</option>
+        <option value="active">active</option>
+        <option value="delivering">delivering</option>
+        <option value="completed">completed</option>
+        <option value="archived">archived</option>
+      </select>
+    </label></p>
+    <p><label>Onboarding summary <textarea name="onboarding_summary" rows="3"></textarea></label></p>
+    <p><label>Scope notes <textarea name="scope_notes" rows="4"></textarea></label></p>
+    <button>Save workspace</button>
+  </form>
+</section>
+
+<section aria-labelledby="existing-workspaces-heading">
+  <h2 id="existing-workspaces-heading">Provisioned pilot workspaces</h2>
+  {% for item in workspaces %}
+  <article class="fullnote">
+    <h3>{{ item.workspace.title }} (<code class="hash">{{ item.workspace.slug }}</code>) · <span class="tag ok">{{ item.workspace.status }}</span></h3>
+    <p>{{ item.workspace.organization }} · <a href="/pilots/workspace/{{ item.workspace.slug }}">Open workspace view</a></p>
+    {% if !item.workspace.onboarding_summary.is_empty() %}<p>{{ item.workspace.onboarding_summary }}</p>{% endif %}
+
+    <h4>Bound principals</h4>
+    <ul>
+      {% for member in item.members %}
+      <li>
+        <span class="tag">{{ member.match_kind.as_str() }}</span>
+        <code class="hash">{{ member.match_value }}</code> ({{ member.role_label }})
+        <form method="post" action="/admin/pilots/workspaces/{{ item.workspace.slug }}/members/remove">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="match_kind" value="{{ member.match_kind.as_str() }}">
+          <input type="hidden" name="match_value" value="{{ member.match_value }}">
+          <button>Unbind</button>
+        </form>
+      </li>
+      {% else %}
+      <li>No principals bound yet.</li>
+      {% endfor %}
+    </ul>
+
+    <form method="post" action="/admin/pilots/workspaces/{{ item.workspace.slug }}/members">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Match kind
+        <select name="match_kind">
+          <option value="subject">OIDC subject (sub)</option>
+          <option value="email">Verified email</option>
+        </select>
+      </label>
+      <label>Value <input name="match_value" required></label>
+      <label>Role label <input name="role_label" value="pilot"></label>
+      <button>Bind principal</button>
+    <p class="hint">Subject bindings work with default <code>openid groups</code> login; verified-email bindings require the OIDC web client and <code>auth.web_scopes</code> to request <code>email</code> and return <code>email_verified: true</code>.</p>
+    </form>
+
+    <h4>Deliverables</h4>
+    <ul>
+      {% for deliverable in item.deliverables %}
+      <li>
+        <strong>{{ deliverable.title }}</strong> (<code>{{ deliverable.id }}</code> · <code>{{ deliverable.filename }}</code> · {{ deliverable.size_bytes }} B)
+        · <a href="/pilots/workspace/{{ item.workspace.slug }}/deliverables/{{ deliverable.id }}">Download</a>
+        <form method="post" action="/admin/pilots/workspaces/{{ item.workspace.slug }}/deliverables/{{ deliverable.id }}/delete">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button>Remove</button>
+        </form>
+      </li>
+      {% else %}
+      <li>No deliverables attached yet.</li>
+      {% endfor %}
+    </ul>
+
+    <form method="post" action="/admin/pilots/workspaces/{{ item.workspace.slug }}/deliverables">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <p><label>Deliverable ID <input name="id" required pattern="[a-z0-9][a-z0-9._-]*"></label></p>
+      <p><label>Title <input name="title" required></label></p>
+      <p><label>Filename <input name="filename" required></label></p>
+      <p><label>Content-Type (optional) <input name="content_type" placeholder="text/markdown"></label></p>
+      <p><label>Summary <input name="summary"></label></p>
+      <p><label>Encoding
+        <select name="encoding">
+          <option value="utf8">UTF-8 text</option>
+          <option value="base64">Base64 binary</option>
+        </select>
+      </label></p>
+      <p><label>Content <textarea name="content" rows="5" required></textarea></label></p>
+      <button>Attach deliverable</button>
+    </form>
+  </article>
+  {% else %}
+  <p>No pilot workspaces have been provisioned yet.</p>
+  {% endfor %}
+</section>
+{% endblock %}

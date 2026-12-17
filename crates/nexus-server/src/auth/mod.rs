@@ -22,7 +22,7 @@ const OIDC_CALLBACK_TIMEOUT: Duration = Duration::from_secs(7);
 const TOKEN_TOUCH_INTERVAL: i64 = 60;
 const TOKEN_TOUCH_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub(crate) fn sanitize_return_to(raw: Option<&str>) -> String {
+pub(crate) fn sanitize_explicit_return_to(raw: Option<&str>) -> Option<String> {
     let auth_route = |path: &str| {
         ["/auth/login", "/auth/callback", "/auth/logout"]
             .iter()
@@ -41,16 +41,21 @@ pub(crate) fn sanitize_return_to(raw: Option<&str>) -> String {
         && Url::parse(&format!("https://nexus.invalid{path}"))
             .is_ok_and(|url| !auth_route(url.path()))
     {
-        path.to_owned()
+        Some(path.to_owned())
     } else {
-        "/".to_owned()
+        None
     }
+}
+
+pub(crate) fn sanitize_return_to(raw: Option<&str>) -> String {
+    sanitize_explicit_return_to(raw).unwrap_or_else(|| "/".to_owned())
 }
 
 pub struct AuthConfig {
     pub token_prefix: String,
     pub issuer: String,
     pub web_client_id: String,
+    pub web_scopes: String,
     pub upload_client_id: String,
     pub upload_scope: String,
     pub web_client_secret: Option<String>,
@@ -58,6 +63,8 @@ pub struct AuthConfig {
     pub session_key: Vec<u8>,
     pub insecure_cookies: bool,
     pub reviewer_group: String,
+    pub pilot_group: String,
+    pub pilot_base_group: String,
     pub admin_subjects: BTreeSet<String>,
 }
 
@@ -115,6 +122,26 @@ impl Browser {
 
     pub fn reviewer(&self) -> bool {
         self.admin || self.session.reviewer
+    }
+
+    pub fn pilot(&self) -> bool {
+        self.session.pilot
+    }
+
+    pub fn phemus_user(&self) -> bool {
+        self.session.phemus_user
+    }
+
+    pub fn pilot_workspace_access(&self) -> bool {
+        self.admin || self.session.pilot
+    }
+
+    pub fn default_landing(&self) -> &'static str {
+        if self.session.pilot && !self.reviewer() {
+            "/pilots/workspace"
+        } else {
+            "/"
+        }
     }
 
     pub fn csrf(&self, supplied: &str) -> Result<(), Error> {
@@ -211,10 +238,17 @@ impl Auth {
                 && config.web_client_id != config.upload_client_id,
             "OIDC web and upload clients must be distinct"
         );
+        let web_scopes: Vec<_> = config.web_scopes.split_whitespace().collect();
         ensure!(
             !config.upload_scope.is_empty()
                 && config.upload_scope.bytes().all(|b| b.is_ascii_graphic())
-                && !config.reviewer_group.trim().is_empty(),
+                && web_scopes.contains(&"openid")
+                && web_scopes
+                    .iter()
+                    .all(|scope| scope.bytes().all(|b| b.is_ascii_graphic()))
+                && !config.reviewer_group.trim().is_empty()
+                && !config.pilot_group.trim().is_empty()
+                && !config.pilot_base_group.trim().is_empty(),
             "invalid authorization configuration"
         );
         nexus_core::endpoint(config.redirect.as_str(), config.insecure_cookies)?;
@@ -294,10 +328,16 @@ impl Auth {
         &self,
         headers: &HeaderMap,
         return_to: String,
+        explicit_return_to: bool,
     ) -> Result<(Url, HeaderValue), Error> {
         let (url, binding) = self
             .oidc
-            .begin(&self.config, self.binding(headers), return_to)
+            .begin(
+                &self.config,
+                self.binding(headers),
+                return_to,
+                explicit_return_to,
+            )
             .await
             .map_err(|err| {
                 tracing::error!(error = ?err, "could not start OIDC login");
@@ -337,7 +377,7 @@ impl Auth {
         headers: &HeaderMap,
         code: &str,
         pending: &oidc::Pending,
-    ) -> Result<HeaderValue, Error> {
+    ) -> Result<(HeaderValue, String), Error> {
         let claims = tokio::time::timeout(
             OIDC_CALLBACK_TIMEOUT,
             self.oidc.callback(&self.config, code, pending),
@@ -367,13 +407,22 @@ impl Auth {
         mac.update(raw.as_bytes());
         let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
         let now = now();
+        let admin = self.config.admin_subjects.contains(&principal.subject);
+        let reviewer = claims.groups.contains(&self.config.reviewer_group);
+        let pilot = claims.groups.contains(&self.config.pilot_group)
+            || claims.roles.contains(&self.config.pilot_group);
+        let phemus_user = claims.groups.contains(&self.config.pilot_base_group) || pilot;
+        let verified_email = claims.verified_email();
         self.store
             .create_session(
                 Session {
                     id: sha256(raw.as_bytes()),
                     principal_id: principal.id,
                     csrf: random().map_err(Error::internal)?,
-                    reviewer: claims.groups.contains(&self.config.reviewer_group),
+                    reviewer,
+                    pilot,
+                    phemus_user,
+                    verified_email,
                     expires_at: now + SESSION_TTL,
                 },
                 now,
@@ -382,10 +431,20 @@ impl Auth {
         if let Some(previous) = self.session_id(headers) {
             self.store.delete_session(&previous).await?;
         }
-        Ok(self.header_cookie(
-            self.session_name(),
-            &format!("{raw}.{signature}"),
-            SESSION_TTL,
+        let landing = if pending.explicit_return_to() {
+            sanitize_return_to(Some(pending.return_to()))
+        } else if pilot && !reviewer && !admin {
+            "/pilots/workspace".to_owned()
+        } else {
+            "/".to_owned()
+        };
+        Ok((
+            self.header_cookie(
+                self.session_name(),
+                &format!("{raw}.{signature}"),
+                SESSION_TTL,
+            ),
+            landing,
         ))
     }
 

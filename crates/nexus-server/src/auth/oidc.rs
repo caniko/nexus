@@ -37,11 +37,16 @@ pub(crate) struct Pending {
     binding: String,
     expires: Instant,
     return_to: String,
+    explicit_return_to: bool,
 }
 
 impl Pending {
     pub(crate) fn return_to(&self) -> &str {
         &self.return_to
+    }
+
+    pub(crate) fn explicit_return_to(&self) -> bool {
+        self.explicit_return_to
     }
 }
 
@@ -110,6 +115,22 @@ pub(super) struct Claims {
     pub scope: Option<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub email: Option<String>,
+    pub email_verified: Option<bool>,
+}
+
+impl Claims {
+    pub fn verified_email(&self) -> Option<String> {
+        (self.email_verified == Some(true))
+            .then(|| {
+                self.email
+                    .as_deref()
+                    .and_then(crate::db::pilots::normalize_verified_email)
+            })
+            .flatten()
+    }
 }
 
 fn present_claim<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -360,6 +381,7 @@ impl Oidc {
         config: &AuthConfig,
         existing_binding: Option<&str>,
         return_to: String,
+        explicit_return_to: bool,
     ) -> Result<(Url, String)> {
         let mut pending = self.pending.lock().await;
         let now = Instant::now();
@@ -384,7 +406,7 @@ impl Oidc {
             ("response_type", "code"),
             ("client_id", config.web_client_id.as_str()),
             ("redirect_uri", config.redirect.as_str()),
-            ("scope", "openid groups"),
+            ("scope", config.web_scopes.as_str()),
             ("state", &state),
             ("nonce", &nonce),
             ("code_challenge", &challenge),
@@ -398,6 +420,7 @@ impl Oidc {
                 binding: binding.clone(),
                 expires: now + STATE_TTL,
                 return_to,
+                explicit_return_to,
             },
         );
         Ok((url, binding))
@@ -477,6 +500,7 @@ mod tests {
             token_prefix: "nexus".into(),
             issuer: endpoint.to_string(),
             web_client_id: "web".into(),
+            web_scopes: "openid groups".into(),
             upload_client_id: "upload".into(),
             upload_scope: "upload".into(),
             web_client_secret: None,
@@ -484,6 +508,8 @@ mod tests {
             session_key: Vec::new(),
             insecure_cookies: false,
             reviewer_group: "reviewers".into(),
+            pilot_group: "phemus-pilot".into(),
+            pilot_base_group: "phemus-users".into(),
             admin_subjects: Default::default(),
         };
         let entry = |i, expires| Pending {
@@ -492,6 +518,7 @@ mod tests {
             binding: format!("binding-{i}"),
             expires,
             return_to: "/".into(),
+            explicit_return_to: false,
         };
         let oidc = Oidc {
             client: reqwest::Client::new(),
@@ -512,11 +539,14 @@ mod tests {
         };
 
         for binding in [None, Some("unknown"), Some("binding-1024")] {
-            let error = oidc.begin(&config, binding, "/".into()).await.unwrap_err();
+            let error = oidc
+                .begin(&config, binding, "/".into(), false)
+                .await
+                .unwrap_err();
             assert_eq!(error.to_string(), "OIDC login queue full");
         }
         let (url, binding) = oidc
-            .begin(&config, Some("binding-0"), "/admin/sorrel".into())
+            .begin(&config, Some("binding-0"), "/admin/sorrel".into(), true)
             .await
             .unwrap();
         assert_eq!(binding, "binding-0");
@@ -550,6 +580,7 @@ mod tests {
             binding: "bound".into(),
             expires,
             return_to: "/admin/sorrel?state=pending".into(),
+            explicit_return_to: true,
         };
         let endpoint = Url::parse("https://oidc.example").unwrap();
         let oidc = Oidc {

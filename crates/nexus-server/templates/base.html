@@ -51,6 +51,7 @@
     {% if !page.static_mode %}
     {% if page.signed_in %}
     {% if page.reviewer %}<a href="/admin"{% if page.active == "admin" %} aria-current="location"{% endif %}>Reviewer console</a>{% endif %}
+    {% if page.pilot_workspace %}<a href="/pilots/workspace"{% if page.active == "pilot" %} aria-current="location"{% endif %}>Pilot workspace</a>{% endif %}
     <a href="/auth/sessions"{% if page.active == "sessions" %} aria-current="page"{% endif %}>Sessions</a>
     <a href="/auth/logout">Sign out</a>
     {% else %}

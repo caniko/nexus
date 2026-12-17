@@ -72,7 +72,7 @@ self: {
         ) ("/" + lib.concatStringsSep "/" (lib.init parts))
     )
     tokenPartLists);
-  reservedRoutes = ["healthz" "readyz" "admin" "auth" "api" "principals" "tokens" "method" "fonts"];
+  reservedRoutes = ["healthz" "readyz" "admin" "auth" "api" "principals" "tokens" "method" "fonts" "pilots"];
   effectiveTracks =
     if (cfg.settings.tracks or []) == []
     then [
@@ -147,7 +147,7 @@ in {
       description = "Exact OIDC issuer, including trailing slash. Overrides settings.auth.oidc_issuer.";
     };
     settings = mkOption {
-      type = toml.type;
+      inherit (toml) type;
       default = {};
       description = "Nexus TOML settings, including ship_targets and accepted_peers as lists of attribute sets. Use token_file paths for shipping credentials; never put token contents here because the file is stored in the Nix store.";
     };
@@ -171,6 +171,11 @@ in {
       default = null;
       description = "Browser OIDC client ID. Overrides settings.auth.web_client_id.";
     };
+    webScopes = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Space-separated OIDC scopes requested during browser login (include 'email' when using verified-email pilot memberships). Overrides settings.auth.web_scopes.";
+    };
     uploadClientId = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -185,6 +190,16 @@ in {
       type = types.nullOr types.str;
       default = null;
       description = "Signed OIDC group for moderation. Overrides settings.auth.reviewer_group.";
+    };
+    pilotGroup = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Signed OIDC group or role granting scoped pilot workspace access. Overrides settings.auth.pilot_group.";
+    };
+    pilotBaseGroup = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Signed OIDC base membership group for Phemus users (does not grant pilot workspace access alone). Overrides settings.auth.pilot_base_group.";
     };
     adminSubjects = mkOption {
       type = types.nullOr (types.listOf (types.strMatching "[^,[:space:]]+"));
@@ -426,9 +441,12 @@ in {
           NEXUS_LISTEN = "127.0.0.1:${toString cfg.port}";
         }
         // lib.optionalAttrs (cfg.webClientId != null) {NEXUS_WEB_CLIENT_ID = cfg.webClientId;}
+        // lib.optionalAttrs (cfg.webScopes != null) {NEXUS_WEB_SCOPES = cfg.webScopes;}
         // lib.optionalAttrs (cfg.uploadClientId != null) {NEXUS_UPLOAD_CLIENT_ID = cfg.uploadClientId;}
         // lib.optionalAttrs (cfg.uploadScope != null) {NEXUS_UPLOAD_SCOPE = cfg.uploadScope;}
         // lib.optionalAttrs (cfg.reviewerGroup != null) {NEXUS_REVIEWER_GROUP = cfg.reviewerGroup;}
+        // lib.optionalAttrs (cfg.pilotGroup != null) {NEXUS_PILOT_GROUP = cfg.pilotGroup;}
+        // lib.optionalAttrs (cfg.pilotBaseGroup != null) {NEXUS_PILOT_BASE_GROUP = cfg.pilotBaseGroup;}
         // lib.optionalAttrs (cfg.adminSubjects != null) {NEXUS_ADMIN_SUBJECTS = lib.concatStringsSep "," cfg.adminSubjects;}
         // lib.optionalAttrs (cfg.publicUrl != null) {NEXUS_PUBLIC_URL = cfg.publicUrl;}
         // lib.optionalAttrs (cfg.oidcIssuer != null) {NEXUS_OIDC_ISSUER = cfg.oidcIssuer;}

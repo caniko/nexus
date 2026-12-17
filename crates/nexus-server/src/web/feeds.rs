@@ -101,7 +101,7 @@ pub async fn robots(State(app): State<App>) -> Response {
     document(
         TEXT,
         format!(
-            "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /auth\nDisallow: /api\nSitemap: {}/sitemap.xml\n",
+            "User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /auth\nDisallow: /api\nDisallow: /pilots\nDisallow: /phemus/pilot\nSitemap: {}/sitemap.xml\n",
             origin(&app)
         ),
     )

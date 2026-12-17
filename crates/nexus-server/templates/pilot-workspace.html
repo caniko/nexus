@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="crumb"><a href="/">Overview</a> / Private pilot workspace</p>
+<h1>Phemus pilot workspace</h1>
+<p class="aside">Signed in as <code class="hash">{{ subject }}</code>{% if let Some(email) = verified_email %} ({{ email }}){% endif %} · <span class="tag ok">phemus-pilot</span>{% if is_admin %} · <a href="/admin/pilots">Manage pilot workspaces</a>{% endif %} · <a href="/auth/sessions">Sessions</a></p>
+
+{% if let Some(ws) = selected %}
+{% if workspaces.len() > 1 %}
+<nav aria-label="Assigned pilot workspaces">
+  {% for item in workspaces %}
+  <a href="/pilots/workspace/{{ item.slug }}"{% if item.slug == ws.slug %} aria-current="page"{% endif %}>{{ item.title }}</a>
+  {% endfor %}
+</nav>
+{% endif %}
+
+<section aria-labelledby="pilot-workspace-heading">
+  <h2 id="pilot-workspace-heading">{{ ws.title }}</h2>
+  <dl class="kv">
+    <dt>Organization</dt><dd>{{ ws.organization }}</dd>
+    <dt>Workspace slug</dt><dd><code class="hash">{{ ws.slug }}</code></dd>
+    <dt>Status</dt><dd><span class="tag ok">{{ ws.status }}</span></dd>
+    <dt>Last updated</dt><dd><time datetime="{{ updated_at }}">{{ updated_at }}</time></dd>
+  </dl>
+
+  {% if !ws.onboarding_summary.is_empty() %}
+  <h3>Onboarding overview</h3>
+  <p class="prose">{{ ws.onboarding_summary }}</p>
+  {% endif %}
+
+  {% if !ws.scope_notes.is_empty() %}
+  <h3>Pilot scope</h3>
+  <pre>{{ ws.scope_notes }}</pre>
+  {% endif %}
+</section>
+
+<section aria-labelledby="pilot-deliverables-heading">
+  <h2 id="pilot-deliverables-heading">Private deliverables</h2>
+  {% if deliverables.is_empty() %}
+  <div class="aside">
+    <p><strong>Workspace provisioned — awaiting first delivery artifact.</strong></p>
+    <p>Your private pilot workspace is active and isolated to your account. As soon as Beloda attaches your first scoped audit report, metric table, or verification package, it will appear here for download.</p>
+  </div>
+  {% else %}
+  <div class="scroll" tabindex="0" role="region" aria-label="Scoped pilot deliverables">
+    <table class="ledger">
+      <thead>
+        <tr>
+          <th scope="col">Deliverable</th>
+          <th scope="col">File</th>
+          <th scope="col" class="num">Size</th>
+          <th scope="col">Published</th>
+          <th scope="col">Download</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in deliverables %}
+        <tr>
+          <th scope="row">
+            {{ item.title }}
+            {% if !item.summary.is_empty() %}<p>{{ item.summary }}</p>{% endif %}
+            <details><summary>SHA-256</summary><code class="hash">{{ item.sha256 }}</code></details>
+          </th>
+          <td><code>{{ item.filename }}</code></td>
+          <td class="num">{{ item.size_label }}</td>
+          <td><time datetime="{{ item.created_at }}">{{ item.created_at }}</time></td>
+          <td><a href="{{ item.download_url }}">Download</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</section>
+{% else if !workspaces.is_empty() %}
+<section aria-labelledby="pilot-list-heading">
+  <h2 id="pilot-list-heading">Assigned pilot workspaces</h2>
+  <div class="cardrow tartan-responsive-grid">
+    {% for item in workspaces %}
+    <article class="mini tartan-surface">
+      <h3><a href="/pilots/workspace/{{ item.slug }}">{{ item.title }}</a></h3>
+      <p>{{ item.organization }} · <span class="tag ok">{{ item.status }}</span></p>
+      {% if !item.onboarding_summary.is_empty() %}<p>{{ item.onboarding_summary }}</p>{% endif %}
+      <p><a href="/pilots/workspace/{{ item.slug }}">Open workspace</a></p>
+    </article>
+    {% endfor %}
+  </div>
+</section>
+{% else %}
+<section class="aside" aria-labelledby="pilot-provisioned-heading">
+  <h2 id="pilot-provisioned-heading">Workspace provisioned — awaiting first delivery artifact</h2>
+  <p>Your <code>phemus-pilot</code> account is verified and signed in. No private deliverables or tenant workspace bindings have been attached to your principal yet.</p>
+  <p>Once your onboarding scope is finalized, your private pilot artifacts will appear directly on this page. Meanwhile, you can review the public <a href="/phemus">Phemus benchmark ledger</a> or manage your <a href="/auth/sessions">browser sessions</a>.</p>
+</section>
+{% endif %}
+{% endblock %}

@@ -4,12 +4,17 @@ mod impact;
 mod live;
 mod memory;
 mod pg;
+pub mod pilots;
 mod projection;
 
 pub use admin::{AdminEntryQuery, AdminPage, AdminTokenQuery};
 pub use live::{LiveStore, LiveWrite};
 pub use memory::MemoryStore;
 pub use pg::PgStore;
+pub use pilots::{
+    PilotDeliverable, PilotDeliverableInput, PilotDeliverableMeta, PilotMatchKind, PilotMembership,
+    PilotStore, PilotWorkspace, PilotWorkspaceInput,
+};
 
 pub const WORKLOAD_PRINCIPAL_ISSUER: &str = "urn:nexus:workload";
 
@@ -202,6 +207,9 @@ pub struct Session {
     pub principal_id: String,
     pub csrf: String,
     pub reviewer: bool,
+    pub pilot: bool,
+    pub phemus_user: bool,
+    pub verified_email: Option<String>,
     pub expires_at: i64,
 }
 
@@ -436,6 +444,9 @@ pub trait TokenReconcileSession: Send {
 #[async_trait]
 pub trait NexusStore: Send + Sync {
     fn live(&self) -> Option<&dyn LiveStore> {
+        None
+    }
+    fn pilots(&self) -> Option<&dyn PilotStore> {
         None
     }
 

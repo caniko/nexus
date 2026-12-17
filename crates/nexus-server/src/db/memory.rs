@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use tokio::sync::{Mutex, RwLock};
 
 mod live;
+mod pilots;
 
 use super::admin::{
     Bounds, audit_title, entry_sort_key, entry_state, matches, principal_fields, principal_status,
@@ -151,6 +152,7 @@ impl TokenReconcileSession for MemoryReconcileSession<'_> {
 #[derive(Default)]
 struct Data {
     live: live::Data,
+    pilots: pilots::Data,
     principals: HashMap<String, Principal>,
     by_subject: HashMap<(String, String), String>,
     sessions: HashMap<String, Session>,
@@ -333,6 +335,10 @@ impl MemoryStore {
 
 #[async_trait]
 impl NexusStore for MemoryStore {
+    fn pilots(&self) -> Option<&dyn PilotStore> {
+        Some(self)
+    }
+
     async fn admin_review_page(&self, query: &AdminEntryQuery<'_>) -> Result<AdminPage<Entry>> {
         Ok(self.admin_entry_page(query, false).await)
     }
