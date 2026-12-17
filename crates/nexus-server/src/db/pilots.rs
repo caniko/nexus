@@ -4,6 +4,11 @@ use nexus_core::sha256;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PILOT_DELIVERABLE_BYTES: usize = 16 * 1024 * 1024;
+/// Worst-case `application/x-www-form-urlencoded` body size for a deliverable up to
+/// `MAX_PILOT_DELIVERABLE_BYTES`: base64 expands by 4/3 and percent-encoding can triple
+/// `+`, `/`, and `=` characters (up to 4x raw bytes), plus form field metadata overhead.
+pub const MAX_PILOT_DELIVERABLE_FORM_BYTES: usize =
+    MAX_PILOT_DELIVERABLE_BYTES.div_ceil(3) * 4 * 3 + 256 * 1024;
 pub const MAX_PILOT_TEXT_BYTES: usize = 32 * 1024;
 pub const MAX_PILOT_SHORT_BYTES: usize = 256;
 

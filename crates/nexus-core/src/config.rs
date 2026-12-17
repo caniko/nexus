@@ -81,6 +81,7 @@ impl NexusConfig {
                 endpoint(url, true).map_err(|_| ConfigError::Invalid(field))?;
             }
         }
+        let web_scopes: Vec<_> = self.auth.web_scopes.split_whitespace().collect();
         if [
             &self.auth.web_client_id,
             &self.auth.upload_client_id,
@@ -91,6 +92,10 @@ impl NexusConfig {
         ]
         .into_iter()
         .any(|value| value.trim().is_empty())
+            || !web_scopes.contains(&"openid")
+            || !web_scopes
+                .iter()
+                .all(|scope| scope.bytes().all(|b| b.is_ascii_graphic()))
             || self.auth.web_client_id == self.auth.upload_client_id
             || self
                 .auth
@@ -399,6 +404,7 @@ impl AuditTrackSpec {
 pub struct AuthSettings {
     pub oidc_issuer: Option<String>,
     pub web_client_id: String,
+    pub web_scopes: String,
     pub upload_client_id: String,
     pub upload_scope: String,
     pub reviewer_group: String,
@@ -412,6 +418,7 @@ impl Default for AuthSettings {
         Self {
             oidc_issuer: None,
             web_client_id: "nexus-web".into(),
+            web_scopes: "openid groups".into(),
             upload_client_id: "nexus-upload".into(),
             upload_scope: "reviews:write".into(),
             reviewer_group: "nexus-reviewers".into(),

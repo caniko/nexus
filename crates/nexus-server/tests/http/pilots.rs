@@ -26,8 +26,13 @@ async fn login_with_claims(
     assert_eq!(start.status(), StatusCode::SEE_OTHER);
     let authorize = url::Url::parse(start.headers()[header::LOCATION].to_str().unwrap()).unwrap();
     let params: std::collections::HashMap<_, _> = authorize.query_pairs().into_owned().collect();
-    assert_eq!(params["scope"], "openid groups");
+    let scopes: Vec<String> = params["scope"]
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert!(scopes.iter().any(|s| s == "openid"));
     assert_eq!(params["code_challenge_method"], "S256");
+    *oidc.requested_scopes.lock().unwrap() = scopes;
     *oidc.nonce.lock().unwrap() = Some((params["nonce"].clone(), params["code_challenge"].clone()));
     let binding = start.headers()[header::SET_COOKIE]
         .to_str()
@@ -555,17 +560,9 @@ async fn pilot_entitlement_isolation_post_login_and_logout() {
 }
 
 #[tokio::test]
-async fn pilot_email_binding_requires_verified_email_claim() {
+async fn pilot_email_binding_requires_email_scope_and_verified_email_claim() {
     let store = Arc::new(MemoryStore::default());
     let (oidc, provider) = mock_oidc().await;
-    let nexus = app_with(
-        store.clone(),
-        &oidc,
-        false,
-        beloda_phemus_config(),
-        RateLimit::default(),
-    )
-    .await;
 
     let pilots = store.pilots().unwrap();
     pilots
@@ -595,7 +592,53 @@ async fn pilot_email_binding_requires_verified_email_claim() {
         .await
         .unwrap();
 
-    // Unverified email claim MUST NOT grant access to gamma-org!
+    // With default web_scopes ("openid groups"), the provider withholds email claims so
+    // email-only bindings fail closed until web_scopes includes "email".
+    let default_nexus = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        beloda_phemus_config(),
+        RateLimit::default(),
+    )
+    .await;
+    let (no_email_scope_cookie, _) = login_with_claims(
+        &default_nexus,
+        &oidc,
+        "/auth/login",
+        Some(CustomBrowserClaims {
+            sub: "gamma-no-scope-sub".into(),
+            groups: vec!["phemus-users".into(), "phemus-pilot".into()],
+            email: Some("Lead@Gamma.EXAMPLE".into()),
+            email_verified: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert_eq!(
+        get(
+            &default_nexus,
+            "/api/v1/pilots/workspaces/gamma-org",
+            Some(&no_email_scope_cookie)
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Enabling "email" in auth.web_scopes causes Nexus to request the email scope on login.
+    let mut email_config = beloda_phemus_config();
+    email_config.auth.web_scopes = "openid groups email".into();
+    let nexus = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        email_config,
+        RateLimit::default(),
+    )
+    .await;
+
+    // Unverified email claim MUST STILL fail closed even when email scope is requested!
     let (unverified_cookie, _) = login_with_claims(
         &nexus,
         &oidc,
@@ -620,7 +663,7 @@ async fn pilot_email_binding_requires_verified_email_claim() {
         StatusCode::NOT_FOUND
     );
 
-    // Verified email claim (case-insensitive) grants access to gamma-org!
+    // Verified email claim (case-insensitive) grants access to gamma-org when email scope is requested.
     let (verified_cookie, _) = login_with_claims(
         &nexus,
         &oidc,
@@ -643,6 +686,98 @@ async fn pilot_email_binding_requires_verified_email_claim() {
     assert_eq!(resp.status(), StatusCode::OK);
     let doc: Value = serde_json::from_str(&text(resp).await).unwrap();
     assert_eq!(doc["workspace"]["slug"], json!("gamma-org"));
+
+    provider.abort();
+}
+
+#[tokio::test]
+async fn admin_base64_deliverable_handles_worst_case_url_encoding_and_enforces_decoded_limit() {
+    let store = Arc::new(MemoryStore::default());
+    let (oidc, provider) = mock_oidc().await;
+    let nexus = app_with(
+        store.clone(),
+        &oidc,
+        false,
+        beloda_phemus_config(),
+        RateLimit::default(),
+    )
+    .await;
+
+    let (admin_cookie, _) = login_with_claims(&nexus, &oidc, "/auth/login", None).await;
+    let csrf = hidden(
+        &text(get(&nexus, "/admin/pilots", Some(&admin_cookie)).await).await,
+        "name=\"csrf\" value=\"",
+        '"',
+    );
+    assert_eq!(
+        form(
+            &nexus,
+            "/admin/pilots/workspaces",
+            &admin_cookie,
+            &[
+                ("csrf", &csrf),
+                ("slug", "binary-pilot"),
+                ("title", "Binary Pilot"),
+                ("organization", "Binary Org"),
+                ("status", "delivering"),
+            ],
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // 12 MiB of 0xff bytes base64-encodes to 16 MiB of '/' characters, which expands to ~48 MiB
+    // under application/x-www-form-urlencoded (%2F). Must succeed under the form wire limit.
+    let payload = vec![0xffu8; 12 * 1024 * 1024];
+    let encoded = STANDARD.encode(&payload);
+    let attach = form(
+        &nexus,
+        "/admin/pilots/workspaces/binary-pilot/deliverables",
+        &admin_cookie,
+        &[
+            ("csrf", &csrf),
+            ("id", "dense-bin"),
+            ("title", "Dense Binary Artifact"),
+            ("filename", "dense.bin"),
+            ("content_type", "application/octet-stream"),
+            ("encoding", "base64"),
+            ("content", &encoded),
+        ],
+    )
+    .await;
+    assert_eq!(attach.status(), StatusCode::SEE_OTHER);
+
+    let stored = store
+        .pilots()
+        .unwrap()
+        .deliverable("binary-pilot", "dense-bin")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.meta.size_bytes, payload.len() as i64);
+    assert_eq!(stored.data, payload);
+
+    // 16 MiB + 1 byte of 0x00 bytes base64-encodes to ~21.3 MiB of 'A' (fits inside the form wire
+    // limit) and MUST still be rejected by the 16 MiB decoded size check with 413 Payload Too Large.
+    let oversized = vec![0x00u8; nexus_server::db::pilots::MAX_PILOT_DELIVERABLE_BYTES + 1];
+    let oversized_encoded = STANDARD.encode(&oversized);
+    let too_large = form(
+        &nexus,
+        "/admin/pilots/workspaces/binary-pilot/deliverables",
+        &admin_cookie,
+        &[
+            ("csrf", &csrf),
+            ("id", "oversized-bin"),
+            ("title", "Oversized Artifact"),
+            ("filename", "oversized.bin"),
+            ("content_type", "application/octet-stream"),
+            ("encoding", "base64"),
+            ("content", &oversized_encoded),
+        ],
+    )
+    .await;
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     provider.abort();
 }

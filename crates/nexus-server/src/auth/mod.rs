@@ -55,6 +55,7 @@ pub struct AuthConfig {
     pub token_prefix: String,
     pub issuer: String,
     pub web_client_id: String,
+    pub web_scopes: String,
     pub upload_client_id: String,
     pub upload_scope: String,
     pub web_client_secret: Option<String>,
@@ -237,9 +238,14 @@ impl Auth {
                 && config.web_client_id != config.upload_client_id,
             "OIDC web and upload clients must be distinct"
         );
+        let web_scopes: Vec<_> = config.web_scopes.split_whitespace().collect();
         ensure!(
             !config.upload_scope.is_empty()
                 && config.upload_scope.bytes().all(|b| b.is_ascii_graphic())
+                && web_scopes.contains(&"openid")
+                && web_scopes
+                    .iter()
+                    .all(|scope| scope.bytes().all(|b| b.is_ascii_graphic()))
                 && !config.reviewer_group.trim().is_empty()
                 && !config.pilot_group.trim().is_empty()
                 && !config.pilot_base_group.trim().is_empty(),

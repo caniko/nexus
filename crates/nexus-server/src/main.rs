@@ -87,6 +87,8 @@ struct ServeArgs {
     issuer: Option<String>,
     #[arg(long, env = "NEXUS_WEB_CLIENT_ID")]
     web_client_id: Option<String>,
+    #[arg(long, env = "NEXUS_WEB_SCOPES")]
+    web_scopes: Option<String>,
     #[arg(long, env = "NEXUS_UPLOAD_CLIENT_ID")]
     upload_client_id: Option<String>,
     #[arg(long, env = "NEXUS_UPLOAD_SCOPE")]
@@ -143,6 +145,7 @@ impl ServeArgs {
             .web_client_id
             .clone()
             .unwrap_or(config.auth.web_client_id);
+        config.auth.web_scopes = self.web_scopes.clone().unwrap_or(config.auth.web_scopes);
         config.auth.upload_client_id = self
             .upload_client_id
             .clone()
@@ -905,6 +908,7 @@ async fn run(listen_guard: &mut Option<std::net::TcpListener>) -> Result<()> {
                             .clone()
                             .context("set auth.oidc_issuer or NEXUS_OIDC_ISSUER")?,
                         web_client_id: config.auth.web_client_id.clone(),
+                        web_scopes: config.auth.web_scopes.clone(),
                         upload_client_id: config.auth.upload_client_id.clone(),
                         upload_scope: config.auth.upload_scope.clone(),
                         token_prefix: config.site.token_prefix.clone(),
@@ -998,6 +1002,7 @@ fn explicit_flags_override_only_their_config_fields() {
         [auth]
         oidc_issuer = "https://oidc.example.test/"
         web_client_id = "file-web"
+        web_scopes = "openid groups email"
         upload_client_id = "file-upload"
         upload_scope = "file:write"
         reviewer_group = "file-reviewers"
@@ -1026,6 +1031,7 @@ fn explicit_flags_override_only_their_config_fields() {
         Some("https://oidc.example.test/")
     );
     assert_eq!(merged.auth.web_client_id, "cli-web");
+    assert_eq!(merged.auth.web_scopes, "openid groups email");
     assert_eq!(merged.auth.upload_client_id, "file-upload");
     assert_eq!(merged.auth.upload_scope, "file:write");
     assert_eq!(merged.auth.reviewer_group, "file-reviewers");

@@ -125,6 +125,10 @@ in
     pilotBaseGroup = "phemus-users";
   }).systemd.services.nexus.environment.NEXUS_PILOT_BASE_GROUP
   == "phemus-users";
+  assert (evalWith settings {} {
+    webScopes = "openid groups email";
+  }).systemd.services.nexus.environment.NEXUS_WEB_SCOPES
+  == "openid groups email";
   assert rejects {Bad = token;};
   assert rejects {audit.tracks = [];};
   assert rejects {audit.tracks = ["unknown"];};

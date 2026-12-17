@@ -63,6 +63,7 @@
       <label>Value <input name="match_value" required></label>
       <label>Role label <input name="role_label" value="pilot"></label>
       <button>Bind principal</button>
+    <p class="hint">Subject bindings work with default <code>openid groups</code> login; verified-email bindings require the OIDC web client and <code>auth.web_scopes</code> to request <code>email</code> and return <code>email_verified: true</code>.</p>
     </form>
 
     <h4>Deliverables</h4>

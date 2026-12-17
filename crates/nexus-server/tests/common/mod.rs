@@ -45,6 +45,7 @@ pub struct Mock {
     pub ordinary_browser: AtomicBool,
     pub alternate_reviewer: AtomicBool,
     pub custom_browser: Mutex<Option<CustomBrowserClaims>>,
+    pub requested_scopes: Mutex<Vec<String>>,
     pub nonce: Mutex<Option<(String, String)>>,
     pub stalled_exchange: tokio::sync::Notify,
 }
@@ -127,17 +128,21 @@ async fn exchange(
         c["azp"] = json!("nexus-web");
         c["typ"] = json!("Id");
         c["nonce"] = json!(nonce);
+        let requested_scopes = s.requested_scopes.lock().unwrap().clone();
+        let email_requested = requested_scopes.iter().any(|scope| scope == "email");
         if let Some(custom) = s.custom_browser.lock().unwrap().clone() {
             c["sub"] = json!(custom.sub);
             c["groups"] = json!(custom.groups);
             if !custom.roles.is_empty() {
                 c["roles"] = json!(custom.roles);
             }
-            if let Some(email) = custom.email {
-                c["email"] = json!(email);
-            }
-            if let Some(verified) = custom.email_verified {
-                c["email_verified"] = json!(verified);
+            if email_requested {
+                if let Some(email) = custom.email {
+                    c["email"] = json!(email);
+                }
+                if let Some(verified) = custom.email_verified {
+                    c["email_verified"] = json!(verified);
+                }
             }
         } else if s.ordinary_browser.load(Ordering::Relaxed) {
             c["sub"] = json!("ordinary-person");
@@ -174,6 +179,7 @@ pub async fn mock_oidc() -> (Arc<Mock>, JoinHandle<()>) {
         ordinary_browser: AtomicBool::new(false),
         alternate_reviewer: AtomicBool::new(false),
         custom_browser: Mutex::new(None),
+        requested_scopes: Mutex::new(Vec::new()),
         nonce: Mutex::new(None),
         stalled_exchange: tokio::sync::Notify::new(),
     });
@@ -243,6 +249,7 @@ pub async fn configured_app(
             token_prefix: config.site.token_prefix.clone(),
             issuer: oidc.issuer.clone(),
             web_client_id: "nexus-web".into(),
+            web_scopes: config.auth.web_scopes.clone(),
             upload_client_id: "nexus-upload".into(),
             upload_scope: "reviews:write".into(),
             web_client_secret: None,

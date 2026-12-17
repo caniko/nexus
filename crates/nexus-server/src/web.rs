@@ -885,7 +885,7 @@ pub fn router(app: App) -> Router {
                     post(pilots::admin_attach_deliverable),
                 )
                 .route_layer(DefaultBodyLimit::max(
-                    crate::db::pilots::MAX_PILOT_DELIVERABLE_BYTES * 2 + 64 * 1024,
+                    crate::db::pilots::MAX_PILOT_DELIVERABLE_FORM_BYTES,
                 )),
         )
         .route("/api/v1/whoami", get(api::whoami));

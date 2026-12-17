@@ -171,6 +171,11 @@ in {
       default = null;
       description = "Browser OIDC client ID. Overrides settings.auth.web_client_id.";
     };
+    webScopes = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Space-separated OIDC scopes requested during browser login (include 'email' when using verified-email pilot memberships). Overrides settings.auth.web_scopes.";
+    };
     uploadClientId = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -436,6 +441,7 @@ in {
           NEXUS_LISTEN = "127.0.0.1:${toString cfg.port}";
         }
         // lib.optionalAttrs (cfg.webClientId != null) {NEXUS_WEB_CLIENT_ID = cfg.webClientId;}
+        // lib.optionalAttrs (cfg.webScopes != null) {NEXUS_WEB_SCOPES = cfg.webScopes;}
         // lib.optionalAttrs (cfg.uploadClientId != null) {NEXUS_UPLOAD_CLIENT_ID = cfg.uploadClientId;}
         // lib.optionalAttrs (cfg.uploadScope != null) {NEXUS_UPLOAD_SCOPE = cfg.uploadScope;}
         // lib.optionalAttrs (cfg.reviewerGroup != null) {NEXUS_REVIEWER_GROUP = cfg.reviewerGroup;}
